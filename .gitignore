@@ -7,3 +7,4 @@ coverage/
 ui-preview.png
 desktop/node_modules/
 desktop/src-tauri/target/
+desktop/src-tauri/gen/
