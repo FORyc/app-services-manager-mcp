@@ -50,6 +50,9 @@
           <span class="view-subtitle mono" id="viewSubtitle"></span>
         </div>
         <div class="topbar-actions">
+          <button class="btn btn-ghost syslogs-btn" id="btnOpenSysLogs" title="查看软件自身运行日志与 Agent 调用记录">
+            系统日志<span class="syslogs-err-badge hidden" id="sysLogsErrBadge">0</span>
+          </button>
           <button class="btn btn-ghost" id="btnRefresh">刷新状态</button>
           <button class="btn btn-secondary" id="btnCopyMcp">复制 MCP 配置</button>
         </div>
@@ -215,6 +218,73 @@
           <span class="meta-line">支持 macOS (.dmg) 与 Windows (.exe / .msi) 桌面安装包</span>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- System Logs & Agent Call Audit Modal -->
+  <div class="modal-backdrop hidden" id="sysLogsModal">
+    <div class="modal syslogs-modal">
+      <div class="modal-header">
+        <div class="syslogs-title">
+          <h2>系统日志与 Agent 调用记录</h2>
+          <div class="log-tabs">
+            <button class="tab-btn active" id="tabSysLogs" data-sys-tab="system">软件运行日志</button>
+            <button class="tab-btn" id="tabAgentCalls" data-sys-tab="agent">
+              Agent 调用记录 <span class="count-badge" id="agentCallsCountBadge">0</span>
+            </button>
+          </div>
+          <span class="log-meta mono" id="sysLogsMeta"></span>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btnCloseSysLogs">✕</button>
+      </div>
+      <div class="syslogs-toolbar" id="sysLogsToolbarSystem">
+        <select id="sysSourceFilter" class="select select-sm">
+          <option value="">全部来源</option>
+          <option value="daemon">Daemon</option>
+          <option value="mcp">MCP</option>
+          <option value="ui">UI</option>
+          <option value="tauri">Tauri</option>
+          <option value="discovery">Discovery</option>
+          <option value="runtime">Runtime</option>
+        </select>
+        <select id="sysLevelFilter" class="select select-sm">
+          <option value="">全部级别</option>
+          <option value="ERROR">ERROR</option>
+          <option value="WARN">WARN</option>
+          <option value="INFO">INFO</option>
+          <option value="DEBUG">DEBUG</option>
+        </select>
+        <input type="text" id="sysKeywordFilter" class="input input-sm" placeholder="关键词 / 正则搜索事件、消息、堆栈..." />
+      </div>
+      <div class="syslogs-toolbar hidden" id="sysLogsToolbarAgent">
+        <select id="agentToolFilter" class="select select-sm">
+          <option value="">全部工具</option>
+          <option value="list_services">list_services</option>
+          <option value="start_service">start_service</option>
+          <option value="stop_service">stop_service</option>
+          <option value="restart_service">restart_service</option>
+          <option value="get_logs">get_logs</option>
+          <option value="check_health">check_health</option>
+        </select>
+        <select id="agentStatusFilter" class="select select-sm">
+          <option value="">全部状态</option>
+          <option value="ok">成功</option>
+          <option value="error">失败</option>
+        </select>
+        <input type="text" id="agentKeywordFilter" class="input input-sm" placeholder="关键词搜索入参、摘要、错误..." />
+        <span class="syslogs-stats mono" id="agentCallsStats"></span>
+      </div>
+      <div class="syslogs-actions">
+        <label class="checkbox-label"><input type="checkbox" id="sysLogsLive" checked /> 实时更新</label>
+        <span class="flex-1"></span>
+        <button class="btn btn-xs btn-ghost" id="btnRefreshSysLogs">刷新</button>
+        <button class="btn btn-xs btn-ghost" id="btnExportSysLogs">导出 (.jsonl)</button>
+        <button class="btn btn-xs btn-ghost" id="btnCopySysLogs">复制排查信息</button>
+        <button class="btn btn-xs btn-ghost danger-text" id="btnClearSysLogs">清空</button>
+      </div>
+      <div class="syslogs-body" id="sysLogsBody"></div>
+      <div class="syslogs-body hidden" id="agentCallsBody"></div>
+      <div class="syslogs-footer mono" id="sysLogsDiskInfo"></div>
     </div>
   </div>
 

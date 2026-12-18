@@ -962,6 +962,363 @@ document.getElementById("btnSaveRepo").addEventListener("click", async () => {
   }
 });
 
+
+// ===== Software System Logs & Agent Call Audit Panel =====
+const sysState = {
+  tab: "system",
+  entries: [],
+  calls: [],
+  es: null,
+  refreshTimer: null,
+};
+
+function sysNoSse() {
+  return new URLSearchParams(location.search).has("nosse");
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return String(ts);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()) + "." + p(d.getMilliseconds(), 3);
+}
+
+function updateSysErrBadge(count) {
+  const badge = document.getElementById("sysLogsErrBadge");
+  if (!badge) return;
+  badge.textContent = String(count || 0);
+  badge.classList.toggle("hidden", !count);
+}
+
+async function refreshSysErrBadge() {
+  try {
+    const res = await api("/api/system-logs?level=ERROR&limit=1");
+    updateSysErrBadge(res.errorCount);
+  } catch {
+    // ignore
+  }
+}
+
+function detailBlock(label, value, cls) {
+  if (value == null || value === "") return "";
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  return '<div class="detail-label">' + escapeHtml(label) + '</div><pre class="' + (cls || "") + '">' + escapeHtml(text) + "</pre>";
+}
+
+function renderSystemLogs() {
+  const body = document.getElementById("sysLogsBody");
+  const list = sysState.entries;
+  if (!list.length) {
+    body.innerHTML = '<div class="syslogs-empty">暂无匹配的软件运行日志</div>';
+    return;
+  }
+  body.innerHTML = list
+    .slice()
+    .reverse()
+    .map((e) => {
+      const hasDetail = e.stack || (e.meta && Object.keys(e.meta).length);
+      return (
+        '<div class="syslog-row lvl-' + escapeHtml(e.level) + (e.level === "ERROR" && e.stack ? " open" : "") + '">' +
+        '<div class="syslog-head" data-toggle-detail="1">' +
+        '<span class="syslog-time mono">' + escapeHtml(fmtTime(e.timestamp)) + "</span>" +
+        '<span class="syslog-tag tag-' + escapeHtml(e.level) + '">' + escapeHtml(e.level) + "</span>" +
+        '<span class="syslog-tag src-tag">' + escapeHtml(e.source) + "</span>" +
+        '<span class="syslog-event">' + escapeHtml(e.event) + "</span>" +
+        '<span class="syslog-msg">' + escapeHtml(e.message) + "</span>" +
+        (hasDetail ? '<span class="syslog-time">详情 ▾</span>' : "") +
+        "</div>" +
+        (hasDetail ? '<div class="syslog-detail">' + detailBlock("Stack", e.stack, "syslog-error-text") + detailBlock("Meta", e.meta) + "</div>" : "") +
+        "</div>"
+      );
+    })
+    .join("");
+}
+
+function renderAgentCalls() {
+  const body = document.getElementById("agentCallsBody");
+  const list = sysState.calls;
+  if (!list.length) {
+    body.innerHTML = '<div class="syslogs-empty">暂无匹配的 Agent 调用记录</div>';
+    return;
+  }
+  body.innerHTML = list
+    .slice()
+    .reverse()
+    .map((c) => {
+      const argsText = JSON.stringify(c.args ?? {});
+      return (
+        '<div class="syslog-row ' + (c.ok ? "" : "call-error") + (!c.ok ? " open" : "") + '">' +
+        '<div class="syslog-head" data-toggle-detail="1">' +
+        '<span class="syslog-time mono">' + escapeHtml(fmtTime(c.timestamp)) + "</span>" +
+        '<span class="syslog-tag ' + (c.ok ? "tag-ok" : "tag-ERROR") + '">' + (c.ok ? "成功" : "失败") + "</span>" +
+        '<span class="syslog-tag tool-tag">' + escapeHtml(c.tool) + "</span>" +
+        '<span class="syslog-tag src-tag">' + escapeHtml(c.client) + "</span>" +
+        '<span class="syslog-msg mono">' + escapeHtml(argsText) + " → " + escapeHtml(c.ok ? c.resultSummary : c.error || c.resultSummary) + "</span>" +
+        '<span class="syslog-tag dur-badge">' + escapeHtml(String(c.durationMs)) + " ms</span>" +
+        "</div>" +
+        '<div class="syslog-detail">' +
+        detailBlock("入参 Args", c.args) +
+        detailBlock("返回摘要", c.resultSummary) +
+        detailBlock("错误", c.error, "syslog-error-text") +
+        detailBlock("Stack", c.stack, "syslog-error-text") +
+        "</div></div>"
+      );
+    })
+    .join("");
+}
+
+async function fetchSystemLogs() {
+  const qs = new URLSearchParams({ limit: "500" });
+  const source = document.getElementById("sysSourceFilter").value;
+  const level = document.getElementById("sysLevelFilter").value;
+  const keyword = document.getElementById("sysKeywordFilter").value.trim();
+  if (source) qs.set("source", source);
+  if (level) qs.set("level", level);
+  if (keyword) qs.set("keyword", keyword);
+  try {
+    const res = await api("/api/system-logs?" + qs.toString());
+    sysState.entries = res.entries || [];
+    updateSysErrBadge(res.errorCount);
+    renderSystemLogs();
+    if (sysState.tab === "system") {
+      document.getElementById("sysLogsMeta").textContent = "匹配 " + res.total + " 条 · ERROR " + (res.errorCount || 0);
+      document.getElementById("sysLogsDiskInfo").textContent =
+        "磁盘: " + (res.disk?.currentFile || "") + " · " + formatBytes(res.disk?.bytes || 0) + " · " + (res.disk?.files || 0) + " 个文件";
+    }
+  } catch (e) {
+    document.getElementById("sysLogsBody").innerHTML = '<div class="syslogs-empty">加载失败: ' + escapeHtml(e.message) + "</div>";
+  }
+}
+
+async function fetchAgentCalls() {
+  const qs = new URLSearchParams({ limit: "500" });
+  const tool = document.getElementById("agentToolFilter").value;
+  const status = document.getElementById("agentStatusFilter").value;
+  const keyword = document.getElementById("agentKeywordFilter").value.trim();
+  if (tool) qs.set("tool", tool);
+  if (status) qs.set("status", status);
+  if (keyword) qs.set("keyword", keyword);
+  try {
+    const res = await api("/api/system-logs/agent-calls?" + qs.toString());
+    sysState.calls = res.entries || [];
+    document.getElementById("agentCallsCountBadge").textContent = String(res.stats?.total ?? sysState.calls.length);
+    const st = res.stats || {};
+    document.getElementById("agentCallsStats").textContent =
+      "总计 " + (st.total || 0) + " · 失败 " + (st.errors || 0) + " · 平均耗时 " + (st.avgDurationMs || 0) + " ms";
+    renderAgentCalls();
+    if (sysState.tab === "agent") {
+      document.getElementById("sysLogsMeta").textContent = "";
+      document.getElementById("sysLogsDiskInfo").textContent =
+        "磁盘: " + (res.disk?.currentFile || "") + " · " + formatBytes(res.disk?.bytes || 0) + " · " + (res.disk?.files || 0) + " 个文件";
+    }
+  } catch (e) {
+    document.getElementById("agentCallsBody").innerHTML = '<div class="syslogs-empty">加载失败: ' + escapeHtml(e.message) + "</div>";
+  }
+}
+
+function refreshSysLogsPanel() {
+  if (sysState.tab === "agent") void fetchAgentCalls();
+  else void fetchSystemLogs();
+}
+
+function setSysTab(tab) {
+  sysState.tab = tab;
+  document.getElementById("tabSysLogs").classList.toggle("active", tab === "system");
+  document.getElementById("tabAgentCalls").classList.toggle("active", tab === "agent");
+  document.getElementById("sysLogsToolbarSystem").classList.toggle("hidden", tab !== "system");
+  document.getElementById("sysLogsToolbarAgent").classList.toggle("hidden", tab !== "agent");
+  document.getElementById("sysLogsBody").classList.toggle("hidden", tab !== "system");
+  document.getElementById("agentCallsBody").classList.toggle("hidden", tab !== "agent");
+  refreshSysLogsPanel();
+}
+
+function scheduleSysRefresh() {
+  if (!document.getElementById("sysLogsLive").checked) return;
+  clearTimeout(sysState.refreshTimer);
+  sysState.refreshTimer = setTimeout(refreshSysLogsPanel, 250);
+}
+
+function connectSysLogStream() {
+  if (sysNoSse() || sysState.es || typeof EventSource === "undefined") return;
+  try {
+    const es = new EventSource("/api/system-logs/stream");
+    es.addEventListener("system_log", (ev) => {
+      try {
+        const e = JSON.parse(ev.data);
+        if (e.level === "ERROR") refreshSysErrBadge();
+      } catch {}
+      scheduleSysRefresh();
+    });
+    es.addEventListener("agent_call", () => scheduleSysRefresh());
+    sysState.es = es;
+  } catch {
+    // ignore
+  }
+}
+
+function openSysLogsModal(tab) {
+  document.getElementById("sysLogsModal").classList.remove("hidden");
+  setSysTab(tab === "agent" ? "agent" : "system");
+  void fetchSystemLogs();
+  void fetchAgentCalls();
+  connectSysLogStream();
+}
+
+function closeSysLogsModal() {
+  document.getElementById("sysLogsModal").classList.add("hidden");
+  if (sysState.es) {
+    sysState.es.close();
+    sysState.es = null;
+  }
+}
+
+document.getElementById("btnOpenSysLogs").addEventListener("click", () => openSysLogsModal("system"));
+document.getElementById("btnCloseSysLogs").addEventListener("click", closeSysLogsModal);
+document.getElementById("tabSysLogs").addEventListener("click", () => setSysTab("system"));
+document.getElementById("tabAgentCalls").addEventListener("click", () => setSysTab("agent"));
+["sysSourceFilter", "sysLevelFilter", "agentToolFilter", "agentStatusFilter"].forEach((id) =>
+  document.getElementById(id).addEventListener("change", refreshSysLogsPanel)
+);
+["sysKeywordFilter", "agentKeywordFilter"].forEach((id) =>
+  document.getElementById(id).addEventListener("input", refreshSysLogsPanel)
+);
+document.getElementById("btnRefreshSysLogs").addEventListener("click", () => {
+  void fetchSystemLogs();
+  void fetchAgentCalls();
+});
+document.getElementById("btnExportSysLogs").addEventListener("click", () => {
+  window.open("/api/system-logs/download?kind=" + sysState.tab, "_blank");
+});
+document.getElementById("btnClearSysLogs").addEventListener("click", async () => {
+  const label = sysState.tab === "agent" ? "Agent 调用记录" : "软件运行日志";
+  if (!window.confirm("确定清空" + label + "吗？")) return;
+  await api("/api/system-logs/clear", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ kind: sysState.tab }),
+  });
+  showToast("已清空" + label);
+  void fetchSystemLogs();
+  void fetchAgentCalls();
+});
+document.getElementById("btnCopySysLogs").addEventListener("click", async () => {
+  try {
+    const [sys, calls] = await Promise.all([
+      api("/api/system-logs?limit=200"),
+      api("/api/system-logs/agent-calls?limit=100"),
+    ]);
+    const lines = [];
+    lines.push("# Spring Boot MCP 排查信息 (" + new Date().toISOString() + ")");
+    lines.push("Daemon: " + (state.stats ? "v" + state.stats.version + " PID " + state.stats.pid : location.host));
+    lines.push("UA: " + navigator.userAgent);
+    lines.push("", "## 软件运行日志 ERROR/WARN (最近)");
+    for (const e of (sys.entries || []).filter((x) => x.level === "ERROR" || x.level === "WARN").slice(-50)) {
+      lines.push("[" + e.timestamp + "] [" + e.level + "] [" + e.source + "] " + e.event + " - " + e.message);
+      if (e.stack) lines.push(e.stack);
+    }
+    lines.push("", "## 软件运行日志 (最近 50 条)");
+    for (const e of (sys.entries || []).slice(-50)) {
+      lines.push("[" + e.timestamp + "] [" + e.level + "] [" + e.source + "] " + e.event + " - " + e.message);
+    }
+    lines.push("", "## Agent 调用记录 (最近 50 条)");
+    for (const c of (calls.entries || []).slice(-50)) {
+      lines.push("[" + c.timestamp + "] " + c.tool + " " + (c.ok ? "OK" : "FAIL") + " " + c.durationMs + "ms args=" + JSON.stringify(c.args) + " => " + (c.ok ? c.resultSummary : c.error));
+    }
+    await navigator.clipboard.writeText(lines.join("\n"));
+    showToast("已复制排查信息到剪贴板");
+  } catch {
+    showToast("复制失败");
+  }
+});
+["sysLogsBody", "agentCallsBody"].forEach((id) =>
+  document.getElementById(id).addEventListener("click", (ev) => {
+    const head = ev.target.closest("[data-toggle-detail]");
+    if (head) head.parentElement.classList.toggle("open");
+  })
+);
+document.getElementById("sysLogsModal").addEventListener("click", (ev) => {
+  if (ev.target.id === "sysLogsModal") closeSysLogsModal();
+});
+
+// ===== UI error reporting (with recursion guard) =====
+let uiReporting = false;
+const uiReportRecent = new Map();
+function reportUiError(payload) {
+  if (uiReporting) return;
+  const key = (payload.event || "") + "|" + (payload.message || "");
+  const now = Date.now();
+  if ((uiReportRecent.get(key) || 0) > now - 5000) return;
+  uiReportRecent.set(key, now);
+  if (uiReportRecent.size > 200) uiReportRecent.clear();
+  uiReporting = true;
+  try {
+    fetch("/api/system-logs/report", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(Object.assign({ source: "ui", level: "ERROR" }, payload)),
+      keepalive: true,
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        uiReporting = false;
+      });
+  } catch {
+    uiReporting = false;
+  }
+}
+
+window.addEventListener("error", (ev) => {
+  reportUiError({
+    event: "ui.window_error",
+    message: ev.message || "Script error",
+    stack: ev.error && ev.error.stack ? ev.error.stack : undefined,
+    meta: { filename: ev.filename, lineno: ev.lineno, colno: ev.colno, url: location.href },
+  });
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  const r = ev.reason;
+  reportUiError({
+    event: "ui.unhandled_rejection",
+    message: r && r.message ? r.message : String(r),
+    stack: r && r.stack ? r.stack : undefined,
+    meta: { url: location.href },
+  });
+});
+
+(function installFetchReporting() {
+  if (typeof window.fetch !== "function") return;
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    const url = typeof input === "string" ? input : input && input.url ? input.url : String(input);
+    const isReport = url.indexOf("/api/system-logs/report") !== -1;
+    const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+    try {
+      const res = await nativeFetch(input, init);
+      if (!isReport && !res.ok && url.indexOf("/api/") !== -1) {
+        reportUiError({
+          event: "ui.api_error",
+          level: res.status >= 500 ? "ERROR" : "WARN",
+          message: method + " " + url + " -> HTTP " + res.status,
+          meta: { status: res.status, method, url },
+        });
+      }
+      return res;
+    } catch (err) {
+      if (!isReport) {
+        reportUiError({
+          event: "ui.api_network_error",
+          message: method + " " + url + " failed: " + (err && err.message ? err.message : String(err)),
+          meta: { method, url },
+        });
+      }
+      throw err;
+    }
+  };
+})();
+
+setTimeout(() => void refreshSysErrBadge(), 300);
+
 window.openImportModal = openImportModal;
 if (window.__INITIAL_STATE__) {
   state.projects = window.__INITIAL_STATE__.projects || [];
@@ -978,6 +1335,9 @@ if (window.__INITIAL_STATE__) {
   refreshAll();
 }
 const qsInit = new URLSearchParams(location.search);
+if (qsInit.has("openSysLogs")) {
+  openSysLogsModal(qsInit.get("sysTab") === "agent" ? "agent" : "system");
+}
 const openLogsParam = qsInit.get("openLogs");
 if (openLogsParam && state.services.length > 0) {
   const target = state.services.find(

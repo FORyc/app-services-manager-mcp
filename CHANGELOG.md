@@ -3,6 +3,17 @@
 All notable changes to **spring-boot-mcp** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **软件自身运行日志与审计记录**：
+  - 新增 `src/runtime/systemLogger.ts`：结构化、滚动 JSONL 日志（`<stateDir>/system-logs/system.jsonl` 与 `agent-calls.jsonl`，单文件默认 5 MB、最多 3 份轮转）+ 内存环形缓冲（默认 1000 条），启动时从磁盘恢复。
+  - Daemon 记录启动/端口绑定/停止、项目导入/注册/移除/扫描、服务启停/重启/失败、HTTP 5xx，以及 `uncaughtException` / `unhandledRejection`；MCP 进程同样捕获未捕获异常并上报 Daemon，不可达时直接落盘。
+  - MCP 6 个工具全部接入调用审计：记录调用方、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误。
+  - 桌面 UI 捕获前端错误、Promise 拒绝与接口请求失败并上报；Tauri 壳层将启动与 Daemon 拉起相关事件写入系统日志（Daemon 已运行时经 HTTP 上报）。
+  - 新增 API：`GET /api/system-logs`、`GET /api/system-logs/agent-calls`、`GET /api/system-logs/stream`（SSE）、`GET /api/system-logs/download`、`POST /api/system-logs/clear`、`POST /api/system-logs/report`、`POST /api/system-logs/agent-call`。
+  - 桌面端新增「系统日志」入口（含 ERROR 角标）与「系统日志与 Agent 调用记录」面板（筛选、实时更新、导出、清空、复制排查信息）。
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

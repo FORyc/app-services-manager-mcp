@@ -16,6 +16,12 @@ import { ProjectRegistry } from "../runtime/projectRegistry.js";
 import { ServiceLogStore } from "../runtime/logStore.js";
 import { VersionManager } from "../runtime/versionManager.js";
 import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
+import {
+  SystemLogger,
+  installProcessErrorHooks,
+  type AgentCallInput,
+  type SystemLogInput,
+} from "../runtime/systemLogger.js";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
@@ -84,6 +90,9 @@ export interface DaemonServerOptions {
   maxLogFileBytes?: number;
   maxRotatedLogs?: number;
   initialProjects?: string[];
+  persistSystemLogs?: boolean;
+  /** Install uncaughtException/unhandledRejection hooks (default: only for real daemons that write daemon.json). */
+  captureProcessErrors?: boolean;
 }
 
 export class DaemonServer {
@@ -91,11 +100,15 @@ export class DaemonServer {
   public readonly registry: ProjectRegistry;
   public readonly logStore: ServiceLogStore;
   public readonly versionManager: VersionManager;
+  public readonly systemLogger: SystemLogger;
   private readonly host: string;
+  private readonly systemLogStreams = new Set<http.ServerResponse>();
+  private removeProcessHooks?: () => void;
   private requestedPort: number;
   private actualPort: number;
   private readonly stateDir: string;
   private readonly shouldWriteStateFile: boolean;
+  private readonly captureProcessErrors: boolean;
   private readonly startedAt: number;
   private readonly sseClients = new Set<http.ServerResponse>();
   private readonly logStreams = new Map<string, Set<http.ServerResponse>>();
@@ -132,11 +145,43 @@ export class DaemonServer {
       persistSettings: persistProjects,
     });
 
+    const persistSystemLogs =
+      options.persistSystemLogs ?? ((options.writeStateFile ?? true) || Boolean(options.stateDir));
+    this.systemLogger = new SystemLogger({ stateDir: this.stateDir, persist: persistSystemLogs });
+    this.captureProcessErrors = options.captureProcessErrors ?? (options.writeStateFile ?? true);
+    this.systemLogger.onEntry((kind, entry) => {
+      if (this.systemLogStreams.size === 0) return;
+      const payload = `event: ${kind === "agent" ? "agent_call" : "system_log"}\ndata: ${JSON.stringify(entry)}\n\n`;
+      for (const client of this.systemLogStreams) {
+        try {
+          client.write(payload);
+        } catch {
+          this.systemLogStreams.delete(client);
+        }
+      }
+    });
+
     this.manager = new ServiceManager(options.initialProjects ?? [], {
       registry: this.registry,
       logStore: this.logStore,
       callbacks: {
         onStatusChange: (info) => {
+          if (info.status === "failed") {
+            this.systemLogger.error(
+              "runtime",
+              "service.failed",
+              `Service ${info.serviceId ?? info.serviceName} entered failed state`,
+              undefined,
+              { projectRoot: info.projectRoot, serviceName: info.serviceName, pid: info.pid, port: info.port }
+            );
+          } else if (info.status === "running" || info.status === "stopped") {
+            this.systemLogger.info(
+              "runtime",
+              `service.${info.status}`,
+              `Service ${info.serviceId ?? info.serviceName} is ${info.status}`,
+              { projectRoot: info.projectRoot, serviceName: info.serviceName, pid: info.pid }
+            );
+          }
           this.broadcastEvent({
             type: "service_status",
             timestamp: new Date().toISOString(),
@@ -412,6 +457,12 @@ export class DaemonServer {
         return;
       }
 
+      // Software System Logs & Agent Call Audit APIs
+      if (pathname.startsWith("/api/system-logs")) {
+        const handled = await this.handleSystemLogRoute(method, pathname, reqUrl, req, res);
+        if (handled) return;
+      }
+
       // Persistent Project Management APIs
       if (method === "GET" && pathname === "/api/projects") {
         const projects = await this.manager.getProjectSummaries();
@@ -427,6 +478,10 @@ export class DaemonServer {
           return;
         }
         const result = await this.manager.importProject(target, body.alias);
+        this.systemLogger.info("daemon", "project.import", `Imported project ${path.resolve(target)}`, {
+          path: path.resolve(target),
+          alias: body.alias,
+        });
         sendJson(res, 200, result);
         return;
       }
@@ -440,6 +495,7 @@ export class DaemonServer {
           return;
         }
         const result = await this.manager.unregisterProject(target, force);
+        this.systemLogger.info("daemon", "project.remove", `Removed project ${target}`, { target, force });
         sendJson(res, 200, result);
         return;
       }
@@ -452,6 +508,10 @@ export class DaemonServer {
           return;
         }
         const services = await this.manager.rescanProject(target);
+        this.systemLogger.info("discovery", "project.rescan", `Rescanned project ${path.resolve(target)}: ${services.length} services`, {
+          path: path.resolve(target),
+          services: services.length,
+        });
         sendJson(res, 200, { projectRoot: path.resolve(target), services });
         return;
       }
@@ -510,6 +570,7 @@ export class DaemonServer {
           return;
         }
         const registered = this.manager.registerProject(body.projectRoot);
+        this.systemLogger.info("daemon", "project.register", `Registered project ${registered}`, { path: registered });
         sendJson(res, 200, { projectRoot: registered });
         return;
       }
@@ -528,6 +589,7 @@ export class DaemonServer {
           return;
         }
         const result = await this.manager.startService(body);
+        this.logServiceAction("start", body.projectRoot, body.serviceName, result.ready, result.message);
         sendJson(res, 200, result);
         return;
       }
@@ -539,6 +601,7 @@ export class DaemonServer {
           return;
         }
         const result = await this.manager.stopService(body.projectRoot, body.serviceName);
+        this.logServiceAction("stop", body.projectRoot, body.serviceName, result.stopped, result.message);
         sendJson(res, 200, result);
         return;
       }
@@ -550,6 +613,7 @@ export class DaemonServer {
           return;
         }
         const result = await this.manager.restartService(body);
+        this.logServiceAction("restart", body.projectRoot, body.serviceName, result.ready, result.message);
         sendJson(res, 200, result);
         return;
       }
@@ -603,8 +667,138 @@ export class DaemonServer {
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
+      this.systemLogger.error("daemon", "http.error", `${method} ${pathname} failed: ${message}`, err, {
+        method,
+        path: pathname,
+      });
       sendJson(res, 500, { error: message });
     }
+  }
+
+  private logServiceAction(
+    action: "start" | "stop" | "restart",
+    projectRoot: string,
+    serviceName: string,
+    ok: boolean,
+    message: string
+  ): void {
+    const level = ok ? "INFO" : "WARN";
+    this.systemLogger.log({
+      level,
+      source: "runtime",
+      event: `service.${action}${ok ? "" : ".not_ok"}`,
+      message: `${action} ${serviceName}: ${message}`,
+      meta: { projectRoot: path.resolve(projectRoot), serviceName },
+    });
+  }
+
+  private async handleSystemLogRoute(
+    method: string,
+    pathname: string,
+    reqUrl: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): Promise<boolean> {
+    const logger = this.systemLogger;
+    const limitParam = reqUrl.searchParams.get("limit");
+    const limit = limitParam ? Number.parseInt(limitParam, 10) : undefined;
+
+    if (method === "GET" && pathname === "/api/system-logs") {
+      const result = logger.querySystem({
+        source: reqUrl.searchParams.get("source") || undefined,
+        level: reqUrl.searchParams.get("level") || undefined,
+        keyword: reqUrl.searchParams.get("keyword") || undefined,
+        limit: Number.isFinite(limit) ? limit : undefined,
+      });
+      const disk = await logger.systemFile.getDiskStats();
+      sendJson(res, 200, { ...result, disk });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/system-logs/agent-calls") {
+      const result = logger.queryAgentCalls({
+        tool: reqUrl.searchParams.get("tool") || undefined,
+        status: reqUrl.searchParams.get("status") || undefined,
+        keyword: reqUrl.searchParams.get("keyword") || undefined,
+        limit: Number.isFinite(limit) ? limit : undefined,
+      });
+      const disk = await logger.agentFile.getDiskStats();
+      sendJson(res, 200, { ...result, disk });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/system-logs/stream") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+      });
+      this.systemLogStreams.add(res);
+      res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+      req.once("close", () => {
+        this.systemLogStreams.delete(res);
+      });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/system-logs/download") {
+      const kind = reqUrl.searchParams.get("kind") === "agent" ? "agent" : "system";
+      const content = kind === "agent" ? await logger.agentFile.readAll() : await logger.systemFile.readAll();
+      const buf = Buffer.from(content, "utf8");
+      const filename = kind === "agent" ? "spring-mcp-agent-calls.jsonl" : "spring-mcp-system.jsonl";
+      res.writeHead(200, {
+        "content-type": "application/x-ndjson; charset=utf-8",
+        "content-disposition": `attachment; filename="${filename}"`,
+        "content-length": buf.byteLength,
+        "cache-control": "no-store",
+      });
+      res.end(buf);
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/system-logs/clear") {
+      const body = await readJsonBody<{ kind?: string }>(req);
+      const kind = body.kind ?? reqUrl.searchParams.get("kind") ?? "all";
+      if (!["system", "agent", "all"].includes(kind)) {
+        sendJson(res, 400, { error: "kind must be one of: system, agent, all" });
+        return true;
+      }
+      if (kind === "system" || kind === "all") await logger.systemFile.clear();
+      if (kind === "agent" || kind === "all") await logger.agentFile.clear();
+      sendJson(res, 200, { ok: true, kind });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/system-logs/report") {
+      const body = await readJsonBody<SystemLogInput & { reports?: SystemLogInput[] }>(req);
+      const items = Array.isArray(body.reports) ? body.reports.slice(0, 50) : [body];
+      const saved = [];
+      for (const item of items) {
+        if (!item || typeof item !== "object" || (!item.message && !item.event)) continue;
+        const source = ["ui", "tauri", "mcp"].includes(String(item.source)) ? item.source : "ui";
+        saved.push(logger.log({ ...item, source }));
+      }
+      if (saved.length === 0) {
+        sendJson(res, 400, { error: "message or event is required" });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, saved: saved.length, entries: saved });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/system-logs/agent-call") {
+      const body = await readJsonBody<AgentCallInput>(req);
+      if (!body.tool) {
+        sendJson(res, 400, { error: "tool is required" });
+        return true;
+      }
+      const entry = logger.recordAgentCall(body);
+      sendJson(res, 200, { ok: true, entry });
+      return true;
+    }
+
+    sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
+    return true;
   }
 
   public async start(): Promise<DaemonStateFile> {
@@ -618,7 +812,15 @@ export class DaemonServer {
       };
     }
 
+    this.systemLogger.hydrate();
+    if (this.captureProcessErrors && !this.removeProcessHooks) {
+      this.removeProcessHooks = installProcessErrorHooks("daemon", (entry) => {
+        this.systemLogger.log(entry);
+      });
+    }
+
     await this.manager.loadPersistedProjects();
+    this.systemLogger.info("daemon", "projects.loaded", `Loaded ${this.manager.getRegisteredProjects().length} registered project(s)`);
 
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
@@ -631,6 +833,8 @@ export class DaemonServer {
         resolve();
       });
     });
+
+    this.systemLogger.info("daemon", "daemon.port_bound", `Daemon bound to ${this.host}:${this.requestedPort || "ephemeral"}`);
 
     const addr = this.server.address() as AddressInfo | null;
     if (addr && typeof addr.port === "number") {
@@ -647,6 +851,20 @@ export class DaemonServer {
       }
     }, 3000);
     this.heartbeatTimer.unref();
+
+    this.systemLogger.info(
+      "daemon",
+      "daemon.start",
+      `Daemon v${DAEMON_VERSION} started on http://${this.host}:${this.actualPort} (PID ${process.pid})`,
+      {
+        pid: process.pid,
+        port: this.actualPort,
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        stateDir: this.stateDir,
+      }
+    );
 
     const state: DaemonStateFile = {
       pid: process.pid,
@@ -665,6 +883,19 @@ export class DaemonServer {
   }
 
   public async stop(): Promise<void> {
+    this.systemLogger.info("daemon", "daemon.stop", `Daemon stopping (PID ${process.pid})`);
+    if (this.removeProcessHooks) {
+      this.removeProcessHooks();
+      this.removeProcessHooks = undefined;
+    }
+    for (const client of this.systemLogStreams) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.systemLogStreams.clear();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;

@@ -50,6 +50,28 @@ export class DaemonClient {
     this.autoStart = options.autoStart ?? true;
   }
 
+  public get stateDirectory(): string {
+    return this.stateDir;
+  }
+
+  /**
+   * Fire-and-forget style POST that never auto-starts the daemon and never throws.
+   * Returns true when the daemon accepted the payload.
+   */
+  public async postIfReachable(endpoint: string, body: unknown, timeoutMs = 1500): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.baseUrl}${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   public get baseUrl(): string {
     return `http://${this.host}:${this.port}`;
   }

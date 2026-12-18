@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -103,13 +106,147 @@ fn locate_cli_script(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Tauri shell system logging: writes JSONL entries compatible with the Daemon's
+// <stateDir>/system-logs/system.jsonl so shell startup problems are captured on disk
+// even when the Daemon never comes up.
+// ---------------------------------------------------------------------------
+
+fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("SPRING_MCP_STATE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let home = std::env::var("USERPROFILE").ok();
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var("HOME").ok();
+    PathBuf::from(home.unwrap_or_else(|| ".".to_string())).join(".spring-mcp")
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// ISO-8601 UTC timestamp without external crates (civil-from-days algorithm).
+fn iso_timestamp() -> String {
+    let ms = now_millis();
+    let secs = (ms / 1000) as i64;
+    let millis = (ms % 1000) as u32;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        y, mo, d, h, m, s, millis
+    )
+}
+
+static DAEMON_PORT_FOR_LOG: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+fn tauri_log(level: &str, event: &str, message: &str, meta_json: Option<&str>) -> String {
+    let id = format!("tauri-{:x}-{:x}", now_millis(), std::process::id());
+    let mut line = format!(
+        "{{\"id\":\"{}\",\"timestamp\":\"{}\",\"level\":\"{}\",\"source\":\"tauri\",\"event\":\"{}\",\"message\":\"{}\"",
+        id,
+        iso_timestamp(),
+        json_escape(level),
+        json_escape(event),
+        json_escape(message)
+    );
+    if let Some(meta) = meta_json {
+        line.push_str(",\"meta\":");
+        line.push_str(meta);
+    }
+    line.push('}');
+
+    // If the Daemon is already up, forward through HTTP so it lands in the Daemon's
+    // in-memory ring + disk exactly once; otherwise persist directly to disk.
+    let port = DAEMON_PORT_FOR_LOG.load(std::sync::atomic::Ordering::Relaxed);
+    if port != 0 && is_daemon_reachable(port) {
+        let body = line.replacen("\"source\":\"tauri\"", "\"source\":\"tauri\"", 1);
+        if post_to_daemon(port, "/api/system-logs/report", &body) {
+            return line;
+        }
+    }
+
+    let dir = state_dir().join("system-logs");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("system.jsonl"))
+    {
+        let _ = writeln!(f, "{}", line);
+    }
+    line
+}
+
+/// Best-effort HTTP POST of a JSON body to the local Daemon (no external crates).
+fn post_to_daemon(port: u16, path: &str, body: &str) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        port,
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).is_ok()
+}
+
 fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
     if is_daemon_reachable(port) {
+        tauri_log("INFO", "tauri.daemon_already_running", "Daemon already reachable", None);
         return;
     }
 
     let node_bin = resolve_node_binary();
-    let mut cmd = if let Some(cli) = locate_cli_script(resource_dir) {
+    let cli_script = locate_cli_script(resource_dir);
+    if cli_script.is_none() {
+        tauri_log(
+            "WARN",
+            "tauri.cli_not_found",
+            "Bundled dist/cli.js not found; falling back to 'spring-mcp' on PATH",
+            None,
+        );
+    }
+    let mut cmd = if let Some(cli) = cli_script.clone() {
         let mut c = Command::new(&node_bin);
         c.arg(cli).arg("daemon").arg("--port").arg(port.to_string());
         c
@@ -128,26 +265,79 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let _ = cmd.spawn();
+    match cmd.spawn() {
+        Ok(child) => {
+            let meta = format!(
+                "{{\"node\":\"{}\",\"cli\":\"{}\",\"pid\":{},\"port\":{}}}",
+                json_escape(&node_bin.display().to_string()),
+                json_escape(&cli_script.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "spring-mcp".to_string())),
+                child.id(),
+                port
+            );
+            tauri_log("INFO", "tauri.daemon_spawned", "Spawned background Node daemon", Some(&meta));
+        }
+        Err(err) => {
+            let meta = format!(
+                "{{\"node\":\"{}\",\"error\":\"{}\"}}",
+                json_escape(&node_bin.display().to_string()),
+                json_escape(&err.to_string())
+            );
+            tauri_log(
+                "ERROR",
+                "tauri.daemon_spawn_failed",
+                &format!("Failed to spawn Node daemon (is Node.js installed and on PATH?): {}", err),
+                Some(&meta),
+            );
+            return;
+        }
+    }
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if is_daemon_reachable(port) {
-            break;
+            let line = tauri_log("INFO", "tauri.daemon_ready", "Daemon became reachable after spawn", None);
+            // Forward the ready marker to the Daemon as well (already persisted on disk above).
+            let _ = line;
+            return;
         }
         thread::sleep(Duration::from_millis(120));
     }
+    tauri_log(
+        "ERROR",
+        "tauri.daemon_unreachable",
+        &format!("Daemon did not become reachable on port {} within 6s", port),
+        None,
+    );
 }
 
 fn main() {
     let port = daemon_port();
+    DAEMON_PORT_FOR_LOG.store(port, std::sync::atomic::Ordering::Relaxed);
 
     tauri::Builder::default()
         .setup(move |app| {
             let res_dir = app.path().resource_dir().ok();
+            tauri_log(
+                "INFO",
+                "tauri.start",
+                "Tauri desktop shell starting",
+                Some(&format!(
+                    "{{\"os\":\"{}\",\"arch\":\"{}\",\"port\":{}}}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    port
+                )),
+            );
             ensure_daemon_running(port, res_dir);
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running Spring Boot MCP desktop application");
+        .unwrap_or_else(|err| {
+            tauri_log(
+                "ERROR",
+                "tauri.run_failed",
+                &format!("Tauri application failed: {}", err),
+                None,
+            );
+        });
 }

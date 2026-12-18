@@ -4,6 +4,14 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { DaemonClient } from "../daemon/client.js";
 import type { LogLevel, ServiceRuntimeInfo } from "../types.js";
+import {
+  appendAgentCallToDisk,
+  appendSystemLogToDisk,
+  installProcessErrorHooks,
+  sanitizeForLog,
+  type AgentCallInput,
+  type SystemLogInput,
+} from "../runtime/systemLogger.js";
 
 export interface SpringMcpServerOptions {
   client: DaemonClient;
@@ -34,6 +42,53 @@ function formatErrorResult(err: unknown) {
   };
 }
 
+type ToolResultLike = {
+  isError?: boolean;
+  content?: Array<{ type: string; text?: string }>;
+};
+
+function summarizeToolResult(result: ToolResultLike | undefined): { ok: boolean; summary: string; error?: string } {
+  const text = (result?.content ?? [])
+    .filter((c) => c && c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text as string)
+    .join("\n");
+  if (result?.isError) {
+    return { ok: false, summary: "error", error: text.replace(/^Error:\s*/, "").slice(0, 2000) };
+  }
+  try {
+    const data = JSON.parse(text) as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof data.count === "number") parts.push(`services=${data.count}`);
+    if (typeof data.projectCount === "number") parts.push(`projects=${data.projectCount}`);
+    const svc = data.service as Record<string, unknown> | undefined;
+    const sid = (data.serviceId as string) ?? (svc?.serviceId as string) ?? (data.serviceName as string);
+    if (sid) parts.push(`service=${sid}`);
+    const status = (svc?.status as string) ?? (data.status as string);
+    if (status) parts.push(`status=${status}`);
+    if (typeof data.ready === "boolean") parts.push(`ready=${data.ready}`);
+    if (typeof data.stopped === "boolean") parts.push(`stopped=${data.stopped}`);
+    if (typeof data.returnedCount === "number") parts.push(`lines=${data.returnedCount}`);
+    const es = data.errorSummary as { uniqueErrors?: number } | undefined;
+    if (es && typeof es.uniqueErrors === "number") parts.push(`uniqueErrors=${es.uniqueErrors}`);
+    if (typeof data.message === "string") parts.push(data.message.slice(0, 200));
+    return { ok: true, summary: parts.length ? parts.join(", ") : text.slice(0, 200) };
+  } catch {
+    return { ok: true, summary: text.slice(0, 200) };
+  }
+}
+
+/** Report an MCP-internal error to the Daemon, falling back to a direct disk write. */
+export async function reportMcpSystemLog(client: DaemonClient, input: SystemLogInput): Promise<void> {
+  const payload = { ...input, source: "mcp" };
+  const delivered = await client.postIfReachable("/api/system-logs/report", payload);
+  if (!delivered) appendSystemLogToDisk(client.stateDirectory, payload);
+}
+
+async function reportAgentCall(client: DaemonClient, entry: AgentCallInput): Promise<void> {
+  const delivered = await client.postIfReachable("/api/system-logs/agent-call", entry);
+  if (!delivered) appendAgentCallToDisk(client.stateDirectory, entry);
+}
+
 export function createSpringMcpServer(options: SpringMcpServerOptions): McpServer {
   const { client } = options;
   const defaultProjects = (options.defaultProjects ?? []).map((p) => path.resolve(p));
@@ -62,6 +117,67 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     name: "spring-boot-mcp",
     version: "0.2.0",
   });
+
+  // Agent call audit: wrap every registered tool handler to record who called what, with which
+  // (sanitized) arguments, how long it took, and whether it succeeded.
+  const pendingAudits = new Set<Promise<void>>();
+  const resolveClientName = (): string => {
+    if (process.env.SPRING_MCP_CLIENT?.trim()) return process.env.SPRING_MCP_CLIENT.trim();
+    try {
+      const info = server.server.getClientVersion();
+      if (info?.name) return info.version ? `${info.name}/${info.version}` : info.name;
+    } catch {
+      // ignore
+    }
+    return "mcp-client";
+  };
+  const originalTool = server.tool.bind(server) as (...a: unknown[]) => unknown;
+  (server as unknown as { tool: (...a: unknown[]) => unknown }).tool = (...toolArgs: unknown[]) => {
+    const toolName = String(toolArgs[0]);
+    const idx = toolArgs.length - 1;
+    const handler = toolArgs[idx];
+    if (typeof handler === "function") {
+      toolArgs[idx] = async (...callArgs: unknown[]) => {
+        const started = Date.now();
+        const timestamp = new Date(started).toISOString();
+        const rawArgs = callArgs.length > 0 && callArgs[0] && typeof callArgs[0] === "object" ? callArgs[0] : {};
+        const finish = (ok: boolean, summary: string, error?: string, stack?: string) => {
+          const entry: AgentCallInput = {
+            timestamp,
+            tool: toolName,
+            client: resolveClientName(),
+            args: sanitizeForLog(rawArgs),
+            durationMs: Date.now() - started,
+            ok,
+            resultSummary: summary,
+            error,
+            stack,
+          };
+          const p = reportAgentCall(client, entry).catch(() => undefined);
+          pendingAudits.add(p);
+          void p.finally(() => pendingAudits.delete(p));
+        };
+        try {
+          const result = (await (handler as (...a: unknown[]) => Promise<ToolResultLike>)(...callArgs)) as ToolResultLike;
+          const s = summarizeToolResult(result);
+          finish(s.ok, s.summary, s.error);
+          return result;
+        } catch (err) {
+          const e = err instanceof Error ? err : new Error(String(err));
+          finish(false, "exception", e.message, e.stack);
+          void reportMcpSystemLog(client, {
+            level: "ERROR",
+            event: "mcp.tool_exception",
+            message: `Tool ${toolName} threw: ${e.message}`,
+            stack: e.stack,
+            meta: { tool: toolName },
+          });
+          throw err;
+        }
+      };
+    }
+    return originalTool(...toolArgs);
+  };
 
   // 1. list_services
   server.tool(
@@ -382,6 +498,13 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 }
 
 export async function runStdioMcpServer(options: SpringMcpServerOptions): Promise<void> {
+  installProcessErrorHooks("mcp", (entry) => reportMcpSystemLog(options.client, entry));
+  void reportMcpSystemLog(options.client, {
+    level: "INFO",
+    event: "mcp.start",
+    message: `Stdio MCP server started (PID ${process.pid})`,
+    meta: { pid: process.pid, nodeVersion: process.version },
+  });
   const server = createSpringMcpServer(options);
   const transport = new StdioServerTransport();
   await server.connect(transport);

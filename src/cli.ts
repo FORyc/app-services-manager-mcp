@@ -2,9 +2,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { DaemonServer, DEFAULT_DAEMON_PORT } from "./daemon/server.js";
+import { DaemonServer, DEFAULT_DAEMON_PORT, getDefaultStateDir } from "./daemon/server.js";
 import { DaemonClient } from "./daemon/client.js";
 import { runStdioMcpServer } from "./mcp/server.js";
+import { appendSystemLogToDisk } from "./runtime/systemLogger.js";
 
 interface ParsedCliArgs {
   command: "serve" | "daemon" | "list" | "ui" | "stop-daemon" | "help";
@@ -220,5 +221,19 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error("[spring-mcp] Fatal error:", err);
+  try {
+    const e = err instanceof Error ? err : new Error(String(err));
+    const isMcp = !["daemon", "ui", "list", "stop-daemon"].includes(process.argv[2] ?? "serve");
+    appendSystemLogToDisk(getDefaultStateDir(), {
+      level: "ERROR",
+      source: isMcp ? "mcp" : "daemon",
+      event: "cli.fatal",
+      message: e.message,
+      stack: e.stack,
+      meta: { argv: process.argv.slice(2), pid: process.pid },
+    });
+  } catch {
+    // ignore logging failure
+  }
   process.exit(1);
 });

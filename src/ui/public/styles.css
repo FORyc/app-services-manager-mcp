@@ -828,3 +828,43 @@ html, body {
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* System Logs & Agent Call Audit Modal */
+.syslogs-btn { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+.syslogs-err-badge {
+  background: var(--red, #ef4444); color: #fff; border-radius: 999px; font-size: 10px;
+  padding: 0 6px; line-height: 16px; font-weight: 600;
+}
+.syslogs-modal { max-width: 1120px; width: calc(100vw - 64px); height: min(820px, calc(100vh - 64px)); display: flex; flex-direction: column; }
+.syslogs-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.syslogs-toolbar, .syslogs-actions {
+  display: flex; align-items: center; gap: 8px; padding: 10px 18px; border-bottom: 1px solid var(--border, #1f2937);
+}
+.syslogs-toolbar input { flex: 1; min-width: 180px; }
+.syslogs-actions { padding-top: 6px; padding-bottom: 6px; }
+.syslogs-stats { color: var(--text-muted, #94a3b8); font-size: 12px; }
+.syslogs-body { flex: 1; overflow: auto; padding: 8px 12px; background: #0a0f1a; }
+.syslogs-footer { padding: 6px 18px; font-size: 11px; color: var(--text-muted, #94a3b8); border-top: 1px solid var(--border, #1f2937); }
+.syslog-row { border: 1px solid #1e293b; border-radius: 6px; margin-bottom: 6px; background: #0f172a; }
+.syslog-row.lvl-ERROR, .syslog-row.call-error { border-color: rgba(239, 68, 68, 0.45); background: rgba(127, 29, 29, 0.16); }
+.syslog-row.lvl-WARN { border-color: rgba(245, 158, 11, 0.35); }
+.syslog-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
+.syslog-head .syslog-msg { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e2e8f0; }
+.syslog-time { color: #64748b; font-size: 11px; white-space: nowrap; }
+.syslog-tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; font-weight: 600; letter-spacing: .3px; }
+.tag-DEBUG { background: #1e293b; color: #94a3b8; }
+.tag-INFO { background: rgba(56, 189, 248, .15); color: #38bdf8; }
+.tag-WARN { background: rgba(245, 158, 11, .15); color: #fbbf24; }
+.tag-ERROR { background: rgba(239, 68, 68, .18); color: #f87171; }
+.tag-ok { background: rgba(34, 197, 94, .15); color: #4ade80; }
+.src-tag { background: #1e293b; color: #cbd5e1; text-transform: uppercase; }
+.tool-tag { background: rgba(139, 92, 246, .18); color: #c4b5fd; font-family: ui-monospace, monospace; }
+.dur-badge { background: #1e293b; color: #93c5fd; font-family: ui-monospace, monospace; }
+.syslog-event { color: #a5b4fc; font-family: ui-monospace, monospace; white-space: nowrap; }
+.syslog-detail { display: none; padding: 6px 10px 8px; border-top: 1px dashed #1e293b; }
+.syslog-row.open .syslog-detail { display: block; }
+.syslog-detail pre { margin: 4px 0 0; font-size: 11px; color: #cbd5e1; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto; }
+.syslog-detail .detail-label { font-size: 10px; color: #64748b; text-transform: uppercase; margin-top: 4px; }
+.syslog-error-text { color: #fca5a5; }
+.syslogs-empty { color: #64748b; text-align: center; padding: 40px 0; font-size: 13px; }
+

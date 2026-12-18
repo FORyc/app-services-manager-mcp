@@ -7,6 +7,7 @@ export * from "./runtime/logBuffer.js";
 export * from "./runtime/logStore.js";
 export * from "./runtime/errorParser.js";
 export * from "./runtime/versionManager.js";
+export * from "./runtime/systemLogger.js";
 export * from "./runtime/projectRegistry.js";
 export * from "./runtime/fsBrowser.js";
 export * from "./runtime/processTree.js";
