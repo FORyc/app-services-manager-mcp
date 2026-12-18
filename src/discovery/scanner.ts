@@ -3,6 +3,7 @@ import path from "node:path";
 import type { BuildTool, DiscoveredService } from "../types.js";
 import { parseSpringResourcesDir } from "./configParser.js";
 import { loadProjectConfig } from "./projectConfig.js";
+import { expandIdeaMacros, loadIdeaRunConfigs, type IdeaRunConfig } from "./ideaConfig.js";
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
@@ -298,10 +299,115 @@ export async function discoverServices(projectRootInput: string): Promise<{
       actuatorBasePath: springConfig.actuatorBasePath ?? "/actuator",
       profiles: springConfig.profiles,
       mainClass,
+      configSource: "scan",
     };
 
     discoveredByKey.set(name, service);
     autoDiscoveredByModulePath.set(modulePath, service);
+  }
+
+  // Apply IntelliJ IDEA Run Configurations (.idea/runConfigurations/*.xml & .idea/workspace.xml)
+  // IDEA run configs take priority over default application.yml/.properties values.
+  const ideaConfigs = await loadIdeaRunConfigs(projectRoot);
+  if (ideaConfigs.length > 0) {
+    const baseScanned = Array.from(discoveredByKey.values());
+    const claimedBaseServices = new Set<DiscoveredService>();
+
+    const matchIdeaToService = (cfg: IdeaRunConfig): DiscoveredService | undefined => {
+      if (cfg.mainClass) {
+        const exact = baseScanned.find((s) => s.mainClass === cfg.mainClass);
+        if (exact) return exact;
+        const simple = cfg.mainClass.split(".").pop();
+        if (simple) {
+          const bySimple = baseScanned.filter(
+            (s) => s.mainClass && s.mainClass.endsWith(`.${simple}`)
+          );
+          if (bySimple.length === 1) return bySimple[0];
+        }
+      }
+      if (cfg.moduleName) {
+        const mod = cfg.moduleName;
+        const byMod = baseScanned.find((s) => {
+          const folder = path.basename(s.moduleDir);
+          return (
+            folder === mod ||
+            s.name === mod ||
+            s.modulePath === mod ||
+            mod.endsWith(`.${folder}`) ||
+            mod.endsWith(`/${folder}`)
+          );
+        });
+        if (byMod) return byMod;
+      }
+      if (cfg.workingDirectory && !cfg.workingDirectory.includes("$MODULE_DIR$")) {
+        const resolvedWd = path.resolve(cfg.workingDirectory);
+        const byWd = baseScanned.find((s) => path.resolve(s.moduleDir) === resolvedWd);
+        if (byWd) return byWd;
+      }
+      return undefined;
+    };
+
+    const applyIdeaToService = (target: DiscoveredService, cfg: IdeaRunConfig): void => {
+      target.configSource = "idea";
+      target.ideaConfigName = cfg.name;
+      if (cfg.mainClass && !target.mainClass) {
+        target.mainClass = cfg.mainClass;
+      }
+      if (cfg.activeProfiles) {
+        target.defaultProfile = cfg.activeProfiles;
+        for (const p of cfg.activeProfiles.split(",").map((s) => s.trim()).filter(Boolean)) {
+          if (!target.profiles.includes(p)) {
+            target.profiles = [...target.profiles, p].sort();
+          }
+        }
+      }
+      if (cfg.portOverride !== undefined) {
+        target.port = cfg.portOverride;
+      }
+      if (cfg.vmParameters.length > 0) {
+        target.jvmArgs = [...cfg.vmParameters];
+      }
+      if (cfg.programParameters.length > 0) {
+        target.programArgs = [...cfg.programParameters];
+      }
+      if (Object.keys(cfg.env).length > 0) {
+        target.env = { ...(target.env ?? {}), ...cfg.env };
+      }
+      if (cfg.workingDirectory) {
+        target.workingDirectory = expandIdeaMacros(
+          cfg.workingDirectory,
+          projectRoot,
+          target.moduleDir
+        );
+      }
+    };
+
+    for (const cfg of ideaConfigs) {
+      const matched = matchIdeaToService(cfg);
+      if (!matched) continue;
+
+      if (!claimedBaseServices.has(matched)) {
+        claimedBaseServices.add(matched);
+        applyIdeaToService(matched, cfg);
+      } else {
+        // Multiple IDEA run configs for the same module: preserve each as a distinct runnable entry
+        let variantName = cfg.name;
+        if (discoveredByKey.has(variantName)) {
+          variantName = `${matched.name} (${cfg.name})`;
+        }
+        const clone: DiscoveredService = {
+          ...matched,
+          name: variantName,
+          profiles: [...matched.profiles],
+          jvmArgs: undefined,
+          programArgs: undefined,
+          env: undefined,
+          workingDirectory: undefined,
+        };
+        applyIdeaToService(clone, cfg);
+        discoveredByKey.set(clone.name, clone);
+      }
+    }
   }
 
   // Merge optional .spring-mcp.yaml overrides and custom declarations
@@ -359,6 +465,7 @@ export async function discoverServices(projectRootInput: string): Promise<{
         readiness: override.readiness,
         dependsOn: override.dependsOn,
         command: override.command,
+        configSource: "spring-mcp-yaml",
       };
       discoveredByKey.set(overrideName, customService);
     }

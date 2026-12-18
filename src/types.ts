@@ -35,10 +35,14 @@ export interface ServiceConfigOverride {
   managementPort?: number;
   actuatorBasePath?: string;
   jvmArgs?: string[];
+  programArgs?: string[];
+  workingDirectory?: string;
   env?: Record<string, string>;
   readiness?: ReadinessConfig;
   dependsOn?: string[];
   command?: string | string[];
+  configSource?: "idea" | "scan" | "spring-mcp-yaml";
+  ideaConfigName?: string;
 }
 
 export interface ProjectConfigFile {
@@ -63,10 +67,14 @@ export interface DiscoveredService {
   defaultProfile?: string;
   mainClass?: string;
   jvmArgs?: string[];
+  programArgs?: string[];
+  workingDirectory?: string;
   env?: Record<string, string>;
   readiness?: ReadinessConfig;
   dependsOn?: string[];
   command?: string | string[];
+  configSource?: "idea" | "scan" | "spring-mcp-yaml";
+  ideaConfigName?: string;
 }
 
 export interface ExternalProcessInfo {
@@ -95,6 +103,11 @@ export interface ServiceRuntimeInfo {
   lastError?: string;
   externalProcess?: ExternalProcessInfo;
   dependsOn?: string[];
+  configSource?: "idea" | "scan" | "spring-mcp-yaml";
+  ideaConfigName?: string;
+  jvmArgs?: string[];
+  programArgs?: string[];
+  envKeys?: string[];
 }
 
 export interface StartServiceOptions {
@@ -165,3 +178,82 @@ export interface DaemonStateFile {
   startedAt: string;
   version: string;
 }
+
+export interface RegisteredProject {
+  path: string;
+  addedAt: string;
+  alias?: string;
+}
+
+export interface ProjectRegistryFile {
+  projects: RegisteredProject[];
+}
+
+export interface ProjectSummary {
+  path: string;
+  alias?: string;
+  name: string;
+  addedAt: string;
+  totalServices: number;
+  running: number;
+  starting: number;
+  stopped: number;
+  failed: number;
+  externalRunning: number;
+  buildTools: BuildTool[];
+}
+
+export interface BrowseEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  hasPomXml: boolean;
+  hasGradle: boolean;
+  hasSpringMcpConfig: boolean;
+  hasIdea: boolean;
+}
+
+export interface BrowseResult {
+  currentPath: string;
+  parentPath: string | null;
+  entries: BrowseEntry[];
+  roots?: string[];
+}
+
+export interface PickFolderResult {
+  path?: string;
+  canceled?: boolean;
+  error?: string;
+}
+
+export interface DaemonStats {
+  pid: number;
+  port: number;
+  host: string;
+  version: string;
+  uptimeSec: number;
+  memoryRssMB: number;
+  heapUsedMB: number;
+  projectCount: number;
+  serviceCounts: {
+    total: number;
+    running: number;
+    starting: number;
+    stopped: number;
+    failed: number;
+    externalRunning: number;
+  };
+}
+
+export type DaemonEvent =
+  | { type: "projects_changed"; timestamp: string; projects: string[] }
+  | {
+      type: "service_status";
+      timestamp: string;
+      projectRoot: string;
+      serviceName: string;
+      status: ServiceStatus;
+      pid?: number;
+      port?: number;
+    }
+  | { type: "daemon_stats"; timestamp: string; stats: DaemonStats };

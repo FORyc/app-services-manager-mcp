@@ -4,3 +4,6 @@ coverage/
 .spring-mcp-state/
 *.log
 .DS_Store
+ui-preview.png
+desktop/node_modules/
+desktop/src-tauri/target/

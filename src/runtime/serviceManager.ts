@@ -2,10 +2,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type {
+  BuildTool,
   DiscoveredService,
   HealthCheckResult,
   LogQueryOptions,
   LogQueryResult,
+  ProjectSummary,
   ServiceRuntimeInfo,
   ServiceStatus,
   StartServiceOptions,
@@ -14,6 +16,7 @@ import type {
 } from "../types.js";
 import { discoverServices } from "../discovery/scanner.js";
 import { RingLogBuffer } from "./logBuffer.js";
+import { ProjectRegistry } from "./projectRegistry.js";
 import {
   isProcessAlive,
   isWindows,
@@ -45,6 +48,17 @@ interface ManagedInstance {
   stderrRemainder: string;
 }
 
+export interface ServiceManagerCallbacks {
+  onStatusChange?: (info: {
+    projectRoot: string;
+    serviceName: string;
+    status: ServiceStatus;
+    pid?: number;
+    port?: number;
+  }) => void;
+  onProjectsChange?: (projects: string[]) => void;
+}
+
 async function fileExists(p: string): Promise<boolean> {
   try {
     await fs.access(p);
@@ -62,9 +76,19 @@ export class ServiceManager {
   private readonly registeredProjects = new Set<string>();
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly discoveryCache = new Map<string, DiscoveredService[]>();
+  private readonly registry?: ProjectRegistry;
+  private readonly callbacks: ServiceManagerCallbacks;
   private nextDebugPort = BASE_DEBUG_PORT;
 
-  constructor(initialProjects: string[] = []) {
+  constructor(
+    initialProjects: string[] = [],
+    options?: {
+      registry?: ProjectRegistry;
+      callbacks?: ServiceManagerCallbacks;
+    }
+  ) {
+    this.registry = options?.registry;
+    this.callbacks = options?.callbacks ?? {};
     for (const p of initialProjects) {
       if (p.trim()) {
         this.registeredProjects.add(path.resolve(p.trim()));
@@ -72,14 +96,217 @@ export class ServiceManager {
     }
   }
 
+  public async loadPersistedProjects(): Promise<void> {
+    if (!this.registry) return;
+    const saved = await this.registry.load();
+    for (const item of saved) {
+      this.registeredProjects.add(path.resolve(item.path));
+    }
+  }
+
+  private emitStatus(inst: ManagedInstance): void {
+    this.callbacks.onStatusChange?.({
+      projectRoot: inst.service.projectRoot,
+      serviceName: inst.service.name,
+      status: inst.status,
+      pid: inst.pid,
+      port: inst.service.port,
+    });
+  }
+
+  private emitProjects(): void {
+    this.callbacks.onProjectsChange?.(this.getRegisteredProjects());
+  }
+
   public registerProject(projectRoot: string): string {
     const resolved = path.resolve(projectRoot);
+    const isNew = !this.registeredProjects.has(resolved);
     this.registeredProjects.add(resolved);
+    if (isNew) {
+      void this.registry?.add(resolved);
+      this.emitProjects();
+    }
     return resolved;
+  }
+
+  public async importProject(
+    projectRootInput: string,
+    alias?: string
+  ): Promise<{
+    projectRoot: string;
+    services: ServiceRuntimeInfo[];
+    summary: ProjectSummary;
+  }> {
+    const resolved = path.resolve(projectRootInput);
+    let stat;
+    try {
+      stat = await fs.stat(resolved);
+    } catch {
+      throw new Error(`Directory does not exist: ${resolved}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`Path is not a directory: ${resolved}`);
+    }
+
+    this.registeredProjects.add(resolved);
+    if (this.registry) {
+      await this.registry.add(resolved, alias);
+    }
+
+    const services = await this.listServices(resolved);
+    const summaries = await this.getProjectSummaries();
+    const summary =
+      summaries.find((s) => s.path === resolved) ?? {
+        path: resolved,
+        alias,
+        name: alias || path.basename(resolved),
+        addedAt: new Date().toISOString(),
+        totalServices: services.length,
+        running: 0,
+        starting: 0,
+        stopped: services.length,
+        failed: 0,
+        externalRunning: 0,
+        buildTools: [],
+      };
+
+    this.emitProjects();
+    return { projectRoot: resolved, services, summary };
+  }
+
+  public async unregisterProject(
+    projectRootInput: string,
+    force = false
+  ): Promise<{ removed: boolean; stoppedServices: string[]; message: string }> {
+    const resolved = path.resolve(projectRootInput);
+
+    // Find any managed running/starting services under this project
+    const activeInstances: ManagedInstance[] = [];
+    for (const inst of this.instances.values()) {
+      if (
+        inst.service.projectRoot === resolved &&
+        inst.pid &&
+        isProcessAlive(inst.pid) &&
+        (inst.status === "running" || inst.status === "starting")
+      ) {
+        activeInstances.push(inst);
+      }
+    }
+
+    if (activeInstances.length > 0 && !force) {
+      const names = activeInstances.map((i) => i.service.name).join(", ");
+      throw new Error(
+        `Cannot remove project while managed services are running (${names}). Stop them first or pass force=true.`
+      );
+    }
+
+    const stoppedServices: string[] = [];
+    if (activeInstances.length > 0 && force) {
+      for (const inst of activeInstances) {
+        await this.stopService(resolved, inst.service.name);
+        stoppedServices.push(inst.service.name);
+      }
+    }
+
+    const existed = this.registeredProjects.delete(resolved);
+    this.discoveryCache.delete(resolved);
+    if (this.registry) {
+      await this.registry.remove(resolved);
+    }
+
+    if (existed) {
+      this.emitProjects();
+    }
+
+    return {
+      removed: existed,
+      stoppedServices,
+      message: existed
+        ? `Removed project ${resolved}${stoppedServices.length ? ` (stopped: ${stoppedServices.join(", ")})` : ""}.`
+        : `Project ${resolved} was not registered.`,
+    };
+  }
+
+  public async rescanProject(projectRootInput: string): Promise<ServiceRuntimeInfo[]> {
+    const resolved = path.resolve(projectRootInput);
+    this.discoveryCache.delete(resolved);
+    const services = await this.listServices(resolved);
+    this.emitProjects();
+    return services;
   }
 
   public getRegisteredProjects(): string[] {
     return Array.from(this.registeredProjects);
+  }
+
+  public async getProjectSummaries(): Promise<ProjectSummary[]> {
+    const projects = this.getRegisteredProjects();
+    const jpsCache = await scanJpsProcesses();
+    const summaries: ProjectSummary[] = [];
+
+    for (const projPath of projects) {
+      const meta = this.registry?.get(projPath);
+      let services: ServiceRuntimeInfo[] = [];
+      try {
+        const { services: discovered } = await discoverServices(projPath);
+        this.discoveryCache.set(projPath, discovered);
+        for (const svc of discovered) {
+          services.push(await this.buildRuntimeInfo(svc, jpsCache));
+        }
+      } catch {
+        services = [];
+      }
+
+      const buildTools = Array.from(new Set(services.map((s) => s.buildTool))) as BuildTool[];
+      summaries.push({
+        path: projPath,
+        alias: meta?.alias,
+        name: meta?.alias || path.basename(projPath),
+        addedAt: meta?.addedAt ?? new Date().toISOString(),
+        totalServices: services.length,
+        running: services.filter((s) => s.status === "running").length,
+        starting: services.filter((s) => s.status === "starting").length,
+        stopped: services.filter((s) => s.status === "stopped").length,
+        failed: services.filter((s) => s.status === "failed").length,
+        externalRunning: services.filter((s) => s.status === "external_running").length,
+        buildTools,
+      });
+    }
+
+    return summaries;
+  }
+
+  public getQuickServiceCounts(): {
+    total: number;
+    running: number;
+    starting: number;
+    stopped: number;
+    failed: number;
+    externalRunning: number;
+  } {
+    let total = 0;
+    let running = 0;
+    let starting = 0;
+    let stopped = 0;
+    let failed = 0;
+    let externalRunning = 0;
+
+    for (const proj of this.registeredProjects) {
+      const cached = this.discoveryCache.get(proj);
+      if (!cached) continue;
+      for (const svc of cached) {
+        total++;
+        const inst = this.instances.get(makeServiceKey(proj, svc.name));
+        const st = inst?.status ?? "stopped";
+        if (st === "running") running++;
+        else if (st === "starting") starting++;
+        else if (st === "failed") failed++;
+        else if (st === "external_running") externalRunning++;
+        else stopped++;
+      }
+    }
+
+    return { total, running, starting, stopped, failed, externalRunning };
   }
 
   private getOrCreateInstance(service: DiscoveredService): ManagedInstance {
@@ -198,6 +425,11 @@ export class ServiceManager {
       lastError: inst.lastError,
       externalProcess,
       dependsOn: service.dependsOn,
+      configSource: service.configSource,
+      ideaConfigName: service.ideaConfigName,
+      jvmArgs: service.jvmArgs,
+      programArgs: service.programArgs,
+      envKeys: service.env ? Object.keys(service.env) : undefined,
     };
   }
 
@@ -310,7 +542,6 @@ export class ServiceManager {
       );
     }
 
-    // Custom command override from .spring-mcp.yaml
     if (service.command) {
       if (options.profile) {
         mergedEnv.SPRING_PROFILES_ACTIVE = options.profile;
@@ -320,12 +551,13 @@ export class ServiceManager {
           .filter(Boolean)
           .join(" ");
       }
+      const extraProgArgs = service.programArgs ?? [];
       if (Array.isArray(service.command)) {
         const [cmd, ...args] = service.command;
         return {
           command: cmd,
-          args,
-          cwd: service.moduleDir,
+          args: [...args, ...extraProgArgs],
+          cwd: service.workingDirectory ?? service.moduleDir,
           env: mergedEnv,
           shell: false,
         };
@@ -333,7 +565,7 @@ export class ServiceManager {
       return {
         command: service.command,
         args: [],
-        cwd: service.moduleDir,
+        cwd: service.workingDirectory ?? service.moduleDir,
         env: mergedEnv,
         shell: true,
       };
@@ -346,8 +578,12 @@ export class ServiceManager {
           ? "bootRun"
           : `:${service.modulePath.split("/").join(":")}:bootRun`;
       const args = [task];
-      if (options.profile) {
-        args.push(`--args=--spring.profiles.active=${options.profile}`);
+      const gradleBootArgs: string[] = [...(service.programArgs ?? [])];
+      if (options.profile && !gradleBootArgs.some((a) => a.startsWith("--spring.profiles.active"))) {
+        gradleBootArgs.push(`--spring.profiles.active=${options.profile}`);
+      }
+      if (gradleBootArgs.length > 0) {
+        args.push(`--args=${gradleBootArgs.join(" ")}`);
       }
       if (jvmArgs.length > 0) {
         mergedEnv.JAVA_TOOL_OPTIONS = [mergedEnv.JAVA_TOOL_OPTIONS, ...jvmArgs]
@@ -363,7 +599,6 @@ export class ServiceManager {
       };
     }
 
-    // Default: Maven
     const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir);
     const args: string[] = [];
     if (service.modulePath !== ".") {
@@ -375,6 +610,12 @@ export class ServiceManager {
     }
     if (jvmArgs.length > 0) {
       args.push(`-Dspring-boot.run.jvmArguments=${jvmArgs.join(" ")}`);
+    }
+    if (service.programArgs && service.programArgs.length > 0) {
+      args.push(`-Dspring-boot.run.arguments=${service.programArgs.join(" ")}`);
+    }
+    if (service.workingDirectory) {
+      args.push(`-Dspring-boot.run.workingDirectory=${service.workingDirectory}`);
     }
 
     return {
@@ -433,6 +674,7 @@ export class ServiceManager {
     inst.stderrRemainder = "";
     inst.lastError = undefined;
     inst.status = "starting";
+    this.emitStatus(inst);
 
     const activeProfile = options.profile ?? service.defaultProfile;
     const debugPort =
@@ -450,6 +692,7 @@ export class ServiceManager {
         const msg = err instanceof Error ? err.message : String(err);
         inst.status = "failed";
         inst.lastError = msg;
+        this.emitStatus(inst);
         return {
           service: await this.buildRuntimeInfo(service),
           ready: false,
@@ -501,11 +744,13 @@ export class ServiceManager {
     inst.child = child;
     inst.pid = child.pid;
     inst.startedAt = new Date().toISOString();
+    this.emitStatus(inst);
 
     const onLine = (line: string) => {
       if (!settled && readyPattern.test(line)) {
         inst.status = "running";
         inst.logBuffer.setPhase("runtime");
+        this.emitStatus(inst);
         finishReady(true, "Matched startup log pattern");
       }
     };
@@ -519,11 +764,11 @@ export class ServiceManager {
       inst.pid = undefined;
       inst.child = undefined;
       inst.logBuffer.push(`[spring-mcp] Spawn error: ${err.message}`, "stderr");
+      this.emitStatus(inst);
       finishReady(false, `Process spawn error: ${err.message}`);
     });
 
     child.once("exit", (code, signal) => {
-      // Flush remainders
       if (inst.stdoutRemainder) {
         inst.logBuffer.push(inst.stdoutRemainder, "stdout");
         inst.stdoutRemainder = "";
@@ -542,6 +787,7 @@ export class ServiceManager {
         inst.status = "failed";
         inst.lastError = reason;
         inst.logBuffer.push(`[spring-mcp] ${reason}`, "stderr");
+        this.emitStatus(inst);
         finishReady(false, reason);
       } else if (inst.status === "running") {
         inst.status = code === 0 ? "stopped" : "failed";
@@ -552,6 +798,7 @@ export class ServiceManager {
           `[spring-mcp] Process exited (code=${code}, signal=${signal})`,
           code === 0 ? "stdout" : "stderr"
         );
+        this.emitStatus(inst);
       }
     });
 
@@ -563,7 +810,6 @@ export class ServiceManager {
       };
     }
 
-    // Background polling fallback: Actuator /health or configured healthUrl
     const healthUrl =
       service.readiness?.healthUrl ??
       `http://127.0.0.1:${service.managementPort ?? service.port}${service.actuatorBasePath}/health`;
@@ -575,6 +821,7 @@ export class ServiceManager {
         if (res.ok) {
           inst.status = "running";
           inst.logBuffer.setPhase("runtime");
+          this.emitStatus(inst);
           finishReady(true, `Health endpoint ${healthUrl} returned HTTP ${res.status}`);
         }
       } catch {
@@ -636,6 +883,7 @@ export class ServiceManager {
       inst.status = "stopped";
       inst.pid = undefined;
       inst.child = undefined;
+      this.emitStatus(inst);
       return {
         serviceName: service.name,
         projectRoot: service.projectRoot,
@@ -652,6 +900,7 @@ export class ServiceManager {
     const killed = await killProcessTree(targetPid);
     inst.pid = undefined;
     inst.child = undefined;
+    this.emitStatus(inst);
 
     return {
       serviceName: service.name,

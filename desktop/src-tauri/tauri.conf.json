@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Spring Boot MCP",
+  "version": "0.1.0",
+  "identifier": "com.springmcp.desktop",
+  "build": {
+    "devUrl": "http://127.0.0.1:47891",
+    "frontendDist": "http://127.0.0.1:47891"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Spring Boot MCP · 桌面控制台",
+        "width": 1320,
+        "height": 840,
+        "minWidth": 960,
+        "minHeight": 620,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all"
+  }
+}

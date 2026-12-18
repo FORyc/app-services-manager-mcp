@@ -1,0 +1,13 @@
+{
+  "name": "spring-boot-mcp-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native low-memory Tauri v2 desktop shell for spring-boot-mcp (uses OS WebView2/WKWebView/WebKitGTK)",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.4.0"
+  }
+}

@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spring Boot MCP · 桌面控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">SB</div>
+        <div>
+          <div class="brand-title">Spring Boot MCP</div>
+          <div class="brand-sub">本地微服务控制台</div>
+        </div>
+      </div>
+
+      <div class="daemon-pill" id="daemonPill">
+        <span class="dot dot-online" id="sseDot"></span>
+        <span id="daemonPillText">Daemon · -- MB</span>
+      </div>
+
+      <button class="btn btn-primary btn-block" id="btnOpenImport">
+        <span>+</span> 导入项目
+      </button>
+
+      <div class="sidebar-section-title">已导入项目</div>
+      <nav class="project-nav" id="projectNav">
+        <!-- Populated dynamically -->
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-line">实时同步至 MCP Server</div>
+        <div class="meta-line mono" id="daemonEndpoint">127.0.0.1:47891</div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="viewTitle">全部项目</h1>
+          <span class="view-subtitle mono" id="viewSubtitle"></span>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost" id="btnRefresh">刷新状态</button>
+          <button class="btn btn-secondary" id="btnCopyMcp">复制 MCP 配置</button>
+        </div>
+      </header>
+
+      <!-- KPI Summary Bar -->
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">已导入项目</div>
+          <div class="kpi-value" id="kpiProjects">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">受管服务总数</div>
+          <div class="kpi-value" id="kpiTotal">0</div>
+        </div>
+        <div class="kpi-card kpi-green">
+          <div class="kpi-label">运行中</div>
+          <div class="kpi-value" id="kpiRunning">0</div>
+        </div>
+        <div class="kpi-card kpi-amber">
+          <div class="kpi-label">外部运行</div>
+          <div class="kpi-value" id="kpiExternal">0</div>
+        </div>
+        <div class="kpi-card kpi-red">
+          <div class="kpi-label">启动失败</div>
+          <div class="kpi-value" id="kpiFailed">0</div>
+        </div>
+        <div class="kpi-card kpi-cyan">
+          <div class="kpi-label">Daemon 内存</div>
+          <div class="kpi-value mono" id="kpiMem">-- MB</div>
+        </div>
+      </section>
+
+      <!-- Services Panel -->
+      <section class="services-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            Spring Boot 服务列表
+            <span class="count-badge" id="serviceCountBadge">0</span>
+          </div>
+          <div class="panel-filter">
+            <input type="text" id="serviceSearch" class="input input-sm" placeholder="筛选服务名 / 端口 / 模块..." />
+          </div>
+        </div>
+
+        <div id="servicesContainer" class="services-list">
+          <!-- Populated dynamically -->
+        </div>
+      </section>
+
+      <!-- Live Log Drawer -->
+      <section class="log-drawer hidden" id="logDrawer">
+        <div class="log-header">
+          <div class="log-title">
+            <span class="dot dot-online"></span>
+            <strong id="logServiceName">服务日志</strong>
+            <span class="log-meta mono" id="logMeta"></span>
+          </div>
+          <div class="log-controls">
+            <select id="logLevelFilter" class="select select-sm">
+              <option value="">全部级别</option>
+              <option value="ERROR">ERROR</option>
+              <option value="WARN">WARN</option>
+              <option value="INFO">INFO</option>
+              <option value="DEBUG">DEBUG</option>
+            </select>
+            <input type="text" id="logKeywordFilter" class="input input-sm" placeholder="关键词 / 正则..." />
+            <label class="checkbox-label">
+              <input type="checkbox" id="logStartupOnly" /> 仅启动日志
+            </label>
+            <button class="btn btn-xs btn-ghost" id="btnCopyLogs">复制</button>
+            <button class="btn btn-xs btn-ghost" id="btnCloseLogs">关闭</button>
+          </div>
+        </div>
+        <pre class="log-body mono" id="logBody">暂无日志</pre>
+      </section>
+    </main>
+  </div>
+
+  <!-- Import Project Modal -->
+  <div class="modal-backdrop hidden" id="importModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>导入 Spring Boot 项目</h2>
+        <button class="btn btn-xs btn-ghost" id="btnCloseImport">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="import-hint">
+          优先自动识别 <strong>IntelliJ IDEA (.idea)</strong> 运行配置参数（Profile、VM 参数、程序参数、环境变量），并兼容 Maven / Gradle 多模块扫描。
+        </div>
+
+        <div class="import-row">
+          <button class="btn btn-secondary" id="btnNativePick">选择系统文件夹</button>
+          <input type="text" id="importPathInput" class="input flex-1 mono" placeholder="输入或选择项目根目录路径，如 D:\project\mall-cloud" />
+          <button class="btn btn-primary" id="btnSubmitImport">导入</button>
+        </div>
+        <div class="import-feedback hidden" id="importFeedback"></div>
+
+        <div class="browser-box">
+          <div class="browser-toolbar">
+            <button class="btn btn-xs btn-ghost" id="btnBrowseUp">↑ 上级目录</button>
+            <div class="browser-path mono" id="browseCurrentPath">加载中...</div>
+            <button class="btn btn-xs btn-primary" id="btnImportCurrentDir">导入当前目录</button>
+          </div>
+          <div class="browser-roots hidden" id="browseRoots"></div>
+          <div class="browser-list" id="browseList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

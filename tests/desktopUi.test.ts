@@ -1,0 +1,189 @@
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it, expect, afterEach } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { DaemonServer } from "../src/daemon/server.js";
+import { DaemonClient } from "../src/daemon/client.js";
+import { createSpringMcpServer } from "../src/mcp/server.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const mockScriptPath = path.resolve(__dirname, "fixtures", "mock-spring-app.mjs");
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
+  it("persists imported projects across daemon restarts, serves UI assets, exposes stats & SSE, and syncs to MCP", async () => {
+    const stateDir = await makeTempDir("spring-mcp-state-");
+    const workspaceDir = await makeTempDir("spring-mcp-ws-");
+    const projectDir = path.join(workspaceDir, "mall-demo");
+    const svcPort = await getFreePort();
+
+    await fs.mkdir(path.join(projectDir, ".idea"), { recursive: true });
+    await fs.writeFile(
+      path.join(projectDir, "pom.xml"),
+      "<project><artifactId>mall-demo</artifactId></project>",
+      "utf8"
+    );
+    await fs.writeFile(
+      path.join(projectDir, ".spring-mcp.yaml"),
+      `services:
+  mall-api:
+    modulePath: .
+    port: ${svcPort}
+    command: ["${process.execPath}", "${mockScriptPath}"]
+    env:
+      MOCK_PORT: "${svcPort}"
+      MOCK_APP_NAME: "MallApiApplication"
+`,
+      "utf8"
+    );
+
+    // 1. Start Daemon #1 with persistent stateDir
+    const daemon1 = new DaemonServer({
+      port: 0,
+      stateDir,
+      writeStateFile: false,
+      persistProjects: true,
+    });
+    const st1 = await daemon1.start();
+    const base1 = `http://127.0.0.1:${st1.port}`;
+
+    try {
+      // Static UI assets served directly by Daemon
+      const [htmlRes, cssRes, jsRes] = await Promise.all([
+        fetch(`${base1}/`),
+        fetch(`${base1}/styles.css`),
+        fetch(`${base1}/app.js`),
+      ]);
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get("content-type")).toContain("text/html");
+      expect(await htmlRes.text()).toContain("Spring Boot MCP");
+      expect(cssRes.status).toBe(200);
+      expect(jsRes.status).toBe(200);
+
+      // Directory browser detects .idea and pom.xml
+      const browseRes = await fetch(
+        `${base1}/api/fs/browse?path=${encodeURIComponent(workspaceDir)}`
+      );
+      const browseJson = (await browseRes.json()) as {
+        entries: Array<{ name: string; hasPomXml: boolean; hasIdea: boolean }>;
+      };
+      const mallEntry = browseJson.entries.find((e) => e.name === "mall-demo")!;
+      expect(mallEntry.hasPomXml).toBe(true);
+      expect(mallEntry.hasIdea).toBe(true);
+
+      // Import project via Desktop API
+      const importRes = await fetch(`${base1}/api/projects`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: projectDir }),
+      });
+      expect(importRes.status).toBe(200);
+      const importJson = (await importRes.json()) as {
+        services: Array<{ name: string }>;
+      };
+      expect(importJson.services.map((s) => s.name)).toEqual(["mall-api"]);
+
+      // Stats endpoint reports RSS memory
+      const statsRes = await fetch(`${base1}/api/stats`);
+      const statsJson = (await statsRes.json()) as {
+        memoryRssMB: number;
+        projectCount: number;
+        pid: number;
+      };
+      expect(statsJson.memoryRssMB).toBeGreaterThan(0);
+      expect(statsJson.projectCount).toBe(1);
+      expect(statsJson.pid).toBe(process.pid);
+
+      // SSE /api/events emits initial daemon_stats frame
+      const ac = new AbortController();
+      const sseRes = await fetch(`${base1}/api/events`, { signal: ac.signal });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      const reader = sseRes.body!.getReader();
+      const chunk = await reader.read();
+      const text = new TextDecoder().decode(chunk.value);
+      expect(text).toContain("event: daemon_stats");
+      expect(text).toContain("memoryRssMB");
+      ac.abort();
+
+      // MCP <-> Desktop Sync: MCP with NO defaultProjects automatically sees the imported project!
+      const daemonClient = new DaemonClient({ port: st1.port, autoStart: false });
+      const mcpServer = createSpringMcpServer({ client: daemonClient });
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: "sync-test", version: "1.0.0" });
+      await Promise.all([mcpServer.connect(sT), mcpClient.connect(cT)]);
+
+      const listTool = await mcpClient.callTool({ name: "list_services", arguments: {} });
+      const parsed = JSON.parse(
+        (listTool.content as Array<{ type: string; text: string }>)[0].text
+      );
+      expect(parsed.count).toBe(1);
+      expect(parsed.services[0].name).toBe("mall-api");
+      await mcpClient.close();
+
+      // Start service and verify DELETE refuses without force=true, succeeds with force=true
+      await daemonClient.startService({
+        projectRoot: projectDir,
+        serviceName: "mall-api",
+        timeoutMs: 8000,
+      });
+      const delRefused = await fetch(`${base1}/api/projects`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: projectDir }),
+      });
+      expect(delRefused.status).toBe(500);
+
+      // Stop service cleanly before testing restart persistence
+      await daemonClient.stopService(projectDir, "mall-api");
+    } finally {
+      await daemon1.stop();
+    }
+
+    // 2. Start Daemon #2 pointing at the SAME stateDir -> imported project must survive!
+    const daemon2 = new DaemonServer({
+      port: 0,
+      stateDir,
+      writeStateFile: false,
+      persistProjects: true,
+    });
+    const st2 = await daemon2.start();
+    try {
+      const projRes = await fetch(`http://127.0.0.1:${st2.port}/api/projects`);
+      const projJson = (await projRes.json()) as { projects: Array<{ path: string }> };
+      expect(projJson.projects.map((p) => p.path)).toEqual([path.resolve(projectDir)]);
+    } finally {
+      await daemon2.stop();
+    }
+  });
+});

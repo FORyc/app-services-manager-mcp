@@ -2,9 +2,18 @@ import http from "node:http";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
-import type { DaemonStateFile, LogLevel, StartServiceOptions } from "../types.js";
+import type {
+  DaemonEvent,
+  DaemonStateFile,
+  DaemonStats,
+  LogLevel,
+  StartServiceOptions,
+} from "../types.js";
 import { ServiceManager } from "../runtime/serviceManager.js";
+import { ProjectRegistry } from "../runtime/projectRegistry.js";
+import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
@@ -33,8 +42,34 @@ function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): 
   res.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store",
   });
   res.end(body);
+}
+
+const STATIC_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+};
+
+async function resolveUiPublicDir(): Promise<string> {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "..", "ui", "public"),
+    path.resolve(here, "..", "..", "src", "ui", "public"),
+  ];
+  for (const dir of candidates) {
+    try {
+      await fs.access(path.join(dir, "index.html"));
+      return dir;
+    } catch {
+      // try next
+    }
+  }
+  return candidates[0];
 }
 
 export interface DaemonServerOptions {
@@ -42,17 +77,22 @@ export interface DaemonServerOptions {
   port?: number;
   stateDir?: string;
   writeStateFile?: boolean;
+  persistProjects?: boolean;
   initialProjects?: string[];
 }
 
 export class DaemonServer {
   public readonly manager: ServiceManager;
+  public readonly registry: ProjectRegistry;
   private readonly host: string;
   private requestedPort: number;
   private actualPort: number;
   private readonly stateDir: string;
   private readonly shouldWriteStateFile: boolean;
   private readonly startedAt: number;
+  private readonly sseClients = new Set<http.ServerResponse>();
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private uiPublicDir?: string;
   private server?: http.Server;
 
   constructor(options: DaemonServerOptions = {}) {
@@ -65,7 +105,32 @@ export class DaemonServer {
     this.actualPort = this.requestedPort;
     this.stateDir = options.stateDir ?? getDefaultStateDir();
     this.shouldWriteStateFile = options.writeStateFile ?? true;
-    this.manager = new ServiceManager(options.initialProjects ?? []);
+    const persistProjects = options.persistProjects ?? options.writeStateFile ?? true;
+
+    this.registry = new ProjectRegistry({
+      stateDir: this.stateDir,
+      enabled: persistProjects,
+    });
+
+    this.manager = new ServiceManager(options.initialProjects ?? [], {
+      registry: this.registry,
+      callbacks: {
+        onStatusChange: (info) => {
+          this.broadcastEvent({
+            type: "service_status",
+            timestamp: new Date().toISOString(),
+            ...info,
+          });
+        },
+        onProjectsChange: (projects) => {
+          this.broadcastEvent({
+            type: "projects_changed",
+            timestamp: new Date().toISOString(),
+            projects,
+          });
+        },
+      },
+    });
     this.startedAt = Date.now();
   }
 
@@ -77,6 +142,80 @@ export class DaemonServer {
     return `http://${this.host}:${this.actualPort}`;
   }
 
+  public getStats(): DaemonStats {
+    const mem = process.memoryUsage();
+    return {
+      pid: process.pid,
+      port: this.actualPort,
+      host: this.host,
+      version: DAEMON_VERSION,
+      uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
+      memoryRssMB: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+      heapUsedMB: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+      projectCount: this.manager.getRegisteredProjects().length,
+      serviceCounts: this.manager.getQuickServiceCounts(),
+    };
+  }
+
+  private broadcastEvent(event: DaemonEvent): void {
+    if (this.sseClients.size === 0) return;
+    const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+    for (const client of this.sseClients) {
+      try {
+        client.write(payload);
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
+  }
+
+  private async serveStaticAsset(pathname: string, res: http.ServerResponse): Promise<boolean> {
+    if (!this.uiPublicDir) {
+      this.uiPublicDir = await resolveUiPublicDir();
+    }
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    // Prevent path traversal
+    if (rel.includes("..") || rel.includes("\\")) return false;
+    const fullPath = path.join(this.uiPublicDir, rel);
+    const ext = path.extname(fullPath);
+    const mime = STATIC_MIME[ext];
+    if (!mime) return false;
+
+    try {
+      if (rel === "index.html") {
+        let html = await fs.readFile(fullPath, "utf8");
+        const [projects, services] = await Promise.all([
+          this.manager.getProjectSummaries(),
+          this.manager.listServices(),
+        ]);
+        const initialState = { projects, services, stats: this.getStats() };
+        const safeJson = JSON.stringify(initialState).replace(/</g, "\\u003c");
+        html = html.replace(
+          '<script src="/app.js"></script>',
+          `<script>window.__INITIAL_STATE__ = ${safeJson};</script>\n  <script src="/app.js"></script>`
+        );
+        const buf = Buffer.from(html, "utf8");
+        res.writeHead(200, {
+          "content-type": mime,
+          "content-length": buf.byteLength,
+          "cache-control": "no-cache",
+        });
+        res.end(buf);
+        return true;
+      }
+      const content = await fs.readFile(fullPath);
+      res.writeHead(200, {
+        "content-type": mime,
+        "content-length": content.byteLength,
+        "cache-control": "no-cache",
+      });
+      res.end(content);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse
@@ -86,6 +225,19 @@ export class DaemonServer {
     const method = (req.method ?? "GET").toUpperCase();
 
     try {
+      // Static Desktop UI assets
+      if (
+        method === "GET" &&
+        (pathname === "/" ||
+          pathname === "/index.html" ||
+          pathname === "/styles.css" ||
+          pathname === "/app.js" ||
+          pathname === "/favicon.svg")
+      ) {
+        const served = await this.serveStaticAsset(pathname, res);
+        if (served) return;
+      }
+
       if (method === "GET" && pathname === "/ping") {
         sendJson(res, 200, {
           ok: true,
@@ -98,6 +250,90 @@ export class DaemonServer {
         return;
       }
 
+      // Real-time SSE stream
+      if (method === "GET" && pathname === "/api/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+        });
+        this.sseClients.add(res);
+        const initEvent: DaemonEvent = {
+          type: "daemon_stats",
+          timestamp: new Date().toISOString(),
+          stats: this.getStats(),
+        };
+        res.write(`event: daemon_stats\ndata: ${JSON.stringify(initEvent)}\n\n`);
+        req.once("close", () => {
+          this.sseClients.delete(res);
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/stats") {
+        sendJson(res, 200, this.getStats());
+        return;
+      }
+
+      // Persistent Project Management APIs
+      if (method === "GET" && pathname === "/api/projects") {
+        const projects = await this.manager.getProjectSummaries();
+        sendJson(res, 200, { projects });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/projects") {
+        const body = await readJsonBody<{ path?: string; projectRoot?: string; alias?: string }>(req);
+        const target = body.path || body.projectRoot;
+        if (!target) {
+          sendJson(res, 400, { error: "path (or projectRoot) is required" });
+          return;
+        }
+        const result = await this.manager.importProject(target, body.alias);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/projects") {
+        const body = await readJsonBody<{ path?: string; projectRoot?: string; force?: boolean }>(req);
+        const target = body.path || body.projectRoot || reqUrl.searchParams.get("path") || undefined;
+        const force = body.force ?? reqUrl.searchParams.get("force") === "true";
+        if (!target) {
+          sendJson(res, 400, { error: "path (or projectRoot) is required" });
+          return;
+        }
+        const result = await this.manager.unregisterProject(target, force);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/projects/rescan") {
+        const body = await readJsonBody<{ path?: string; projectRoot?: string }>(req);
+        const target = body.path || body.projectRoot;
+        if (!target) {
+          sendJson(res, 400, { error: "path (or projectRoot) is required" });
+          return;
+        }
+        const services = await this.manager.rescanProject(target);
+        sendJson(res, 200, { projectRoot: path.resolve(target), services });
+        return;
+      }
+
+      // Filesystem Browser & Native Folder Picker APIs
+      if (method === "POST" && pathname === "/api/fs/pick-folder") {
+        const result = await pickNativeFolder();
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/fs/browse") {
+        const target = reqUrl.searchParams.get("path") || undefined;
+        const result = await browseDirectory(target);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // Legacy / Core MCP Daemon APIs (kept 100% compatible)
       if (method === "GET" && pathname === "/projects") {
         sendJson(res, 200, { projects: this.manager.getRegisteredProjects() });
         return;
@@ -216,6 +452,8 @@ export class DaemonServer {
       };
     }
 
+    await this.manager.loadPersistedProjects();
+
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -232,6 +470,17 @@ export class DaemonServer {
     if (addr && typeof addr.port === "number") {
       this.actualPort = addr.port;
     }
+
+    this.heartbeatTimer = setInterval(() => {
+      if (this.sseClients.size > 0) {
+        this.broadcastEvent({
+          type: "daemon_stats",
+          timestamp: new Date().toISOString(),
+          stats: this.getStats(),
+        });
+      }
+    }, 3000);
+    this.heartbeatTimer.unref();
 
     const state: DaemonStateFile = {
       pid: process.pid,
@@ -250,6 +499,20 @@ export class DaemonServer {
   }
 
   public async stop(): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+
+    for (const client of this.sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.sseClients.clear();
+
     await this.manager.shutdownAll();
 
     if (this.server) {

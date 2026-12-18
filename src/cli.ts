@@ -1,11 +1,13 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { DaemonServer, DEFAULT_DAEMON_PORT } from "./daemon/server.js";
 import { DaemonClient } from "./daemon/client.js";
 import { runStdioMcpServer } from "./mcp/server.js";
 
 interface ParsedCliArgs {
-  command: "serve" | "daemon" | "list" | "stop-daemon" | "help";
+  command: "serve" | "daemon" | "list" | "ui" | "stop-daemon" | "help";
   projects: string[];
   port?: number;
 }
@@ -30,6 +32,7 @@ function parseArgs(argv: string[]): ParsedCliArgs {
       first === "serve" ||
       first === "daemon" ||
       first === "list" ||
+      first === "ui" ||
       first === "stop-daemon" ||
       first === "help"
     ) {
@@ -72,11 +75,74 @@ function parseArgs(argv: string[]): ParsedCliArgs {
   return { command, projects, port };
 }
 
+function findChromiumAppBinary(): string | null {
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const pf = process.env["ProgramFiles"] || "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const localApp = process.env["LOCALAPPDATA"] || "";
+    candidates.push(
+      path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(localApp, "Google", "Chrome", "Application", "chrome.exe")
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    );
+  } else {
+    candidates.push(
+      "/usr/bin/google-chrome",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/usr/bin/microsoft-edge"
+    );
+  }
+
+  for (const bin of candidates) {
+    if (bin && fs.existsSync(bin)) return bin;
+  }
+  return null;
+}
+
+function launchDesktopWindow(url: string): void {
+  const appBin = findChromiumAppBinary();
+  if (appBin) {
+    const child = spawn(appBin, [`--app=${url}`, "--window-size=1320,840"], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: false,
+    });
+    child.unref();
+    return;
+  }
+
+  // Fallback to OS default browser
+  if (process.platform === "win32") {
+    const child = spawn("cmd.exe", ["/c", "start", "", url], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+  } else if (process.platform === "darwin") {
+    const child = spawn("open", [url], { detached: true, stdio: "ignore" });
+    child.unref();
+  } else {
+    const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
+    child.unref();
+  }
+}
+
 function printHelp(): void {
   console.log(`spring-mcp - AI-friendly local Spring Boot service manager & MCP server
 
 Usage:
   spring-mcp serve [--project <path>] [--port <daemonPort>]       Run Stdio MCP server (default)
+  spring-mcp ui [--port <daemonPort>]                             Open low-memory Desktop UI window
   spring-mcp daemon [--port <daemonPort>] [--project <path>]      Run persistent background daemon
   spring-mcp list [--project <path>] [--port <daemonPort>]        List discovered services & status
   spring-mcp stop-daemon [--port <daemonPort>]                    Stop the running daemon
@@ -84,7 +150,7 @@ Usage:
 Environment Variables:
   SPRING_MCP_PROJECTS      Comma/semicolon-separated default project root paths
   SPRING_MCP_DAEMON_PORT   Daemon HTTP port (default: ${DEFAULT_DAEMON_PORT})
-  SPRING_MCP_STATE_DIR     State directory for daemon.json (default: ~/.spring-mcp)
+  SPRING_MCP_STATE_DIR     State directory for daemon.json & projects.json (default: ~/.spring-mcp)
 `);
 }
 
@@ -120,6 +186,17 @@ async function main(): Promise<void> {
   if (parsed.command === "stop-daemon") {
     await client.shutdownDaemon();
     console.log("Daemon shutdown requested.");
+    return;
+  }
+
+  if (parsed.command === "ui") {
+    await client.ensureDaemonRunning();
+    for (const proj of parsed.projects) {
+      await client.registerProject(proj);
+    }
+    const url = `${client.baseUrl}/`;
+    console.log(`[spring-mcp] Opening Desktop UI at ${url}`);
+    launchDesktopWindow(url);
     return;
   }
 
