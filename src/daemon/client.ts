@@ -1,0 +1,210 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import type {
+  DaemonStateFile,
+  HealthCheckResult,
+  LogQueryOptions,
+  LogQueryResult,
+  ServiceRuntimeInfo,
+  StartServiceOptions,
+  StartServiceResult,
+  StopServiceResult,
+} from "../types.js";
+import {
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  getDefaultStateDir,
+  getStateFilePath,
+} from "./server.js";
+
+export interface DaemonClientOptions {
+  host?: string;
+  port?: number;
+  stateDir?: string;
+  autoStart?: boolean;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class DaemonClient {
+  private host: string;
+  private port: number;
+  private readonly stateDir: string;
+  private readonly autoStart: boolean;
+
+  constructor(options: DaemonClientOptions = {}) {
+    this.host = options.host ?? DEFAULT_DAEMON_HOST;
+    this.port =
+      options.port ??
+      (process.env.SPRING_MCP_DAEMON_PORT
+        ? Number.parseInt(process.env.SPRING_MCP_DAEMON_PORT, 10)
+        : DEFAULT_DAEMON_PORT);
+    this.stateDir = options.stateDir ?? getDefaultStateDir();
+    this.autoStart = options.autoStart ?? true;
+  }
+
+  public get baseUrl(): string {
+    return `http://${this.host}:${this.port}`;
+  }
+
+  public async ping(): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.baseUrl}/ping`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  private async tryLoadStateFile(): Promise<DaemonStateFile | undefined> {
+    try {
+      const raw = await fs.readFile(getStateFilePath(this.stateDir), "utf8");
+      const parsed = JSON.parse(raw) as DaemonStateFile;
+      if (parsed && typeof parsed.port === "number" && parsed.host) {
+        return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return undefined;
+  }
+
+  public async ensureDaemonRunning(): Promise<void> {
+    if (await this.ping()) return;
+
+    // Check if daemon is running on a port recorded in state file
+    const state = await this.tryLoadStateFile();
+    if (state && (state.port !== this.port || state.host !== this.host)) {
+      const prevHost = this.host;
+      const prevPort = this.port;
+      this.host = state.host;
+      this.port = state.port;
+      if (await this.ping()) return;
+      this.host = prevHost;
+      this.port = prevPort;
+    }
+
+    if (!this.autoStart) {
+      throw new Error(`Spring MCP daemon is not reachable at ${this.baseUrl}`);
+    }
+
+    // Spawn detached daemon process
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const cliJs = path.resolve(currentDir, "..", "cli.js");
+    const cliTs = path.resolve(currentDir, "..", "cli.ts");
+
+    let command = process.execPath;
+    let args: string[];
+
+    try {
+      await fs.access(cliJs);
+      args = [cliJs, "daemon", "--port", String(this.port)];
+    } catch {
+      // Running from tsx / source during development
+      args = ["--import", "tsx", cliTs, "daemon", "--port", String(this.port)];
+    }
+
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        SPRING_MCP_DAEMON_PORT: String(this.port),
+        SPRING_MCP_STATE_DIR: this.stateDir,
+      },
+    });
+    child.unref();
+
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (await this.ping()) return;
+      await sleep(150);
+    }
+
+    throw new Error(`Timed out waiting for Spring MCP daemon to start at ${this.baseUrl}`);
+  }
+
+  private async requestJson<T>(
+    method: "GET" | "POST",
+    endpoint: string,
+    body?: unknown
+  ): Promise<T> {
+    await this.ensureDaemonRunning();
+    const res = await fetch(`${this.baseUrl}${endpoint}`, {
+      method,
+      headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = (await res.json()) as T & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `Daemon HTTP ${res.status} on ${method} ${endpoint}`);
+    }
+    return data;
+  }
+
+  public async registerProject(projectRoot: string): Promise<string> {
+    const res = await this.requestJson<{ projectRoot: string }>("POST", "/projects", {
+      projectRoot,
+    });
+    return res.projectRoot;
+  }
+
+  public async getProjects(): Promise<string[]> {
+    const res = await this.requestJson<{ projects: string[] }>("GET", "/projects");
+    return res.projects;
+  }
+
+  public async listServices(projectRoot?: string): Promise<ServiceRuntimeInfo[]> {
+    const qs = projectRoot ? `?projectRoot=${encodeURIComponent(projectRoot)}` : "";
+    const res = await this.requestJson<{ services: ServiceRuntimeInfo[] }>(
+      "GET",
+      `/services${qs}`
+    );
+    return res.services;
+  }
+
+  public async startService(options: StartServiceOptions): Promise<StartServiceResult> {
+    return this.requestJson<StartServiceResult>("POST", "/services/start", options);
+  }
+
+  public async stopService(projectRoot: string, serviceName: string): Promise<StopServiceResult> {
+    return this.requestJson<StopServiceResult>("POST", "/services/stop", {
+      projectRoot,
+      serviceName,
+    });
+  }
+
+  public async restartService(options: StartServiceOptions): Promise<StartServiceResult> {
+    return this.requestJson<StartServiceResult>("POST", "/services/restart", options);
+  }
+
+  public async getLogs(options: LogQueryOptions): Promise<LogQueryResult> {
+    const params = new URLSearchParams({
+      projectRoot: options.projectRoot,
+      serviceName: options.serviceName,
+    });
+    if (options.lines !== undefined) params.set("lines", String(options.lines));
+    if (options.level) params.set("level", options.level);
+    if (options.keyword) params.set("keyword", options.keyword);
+    if (options.startupOnly) params.set("startupOnly", "true");
+
+    return this.requestJson<LogQueryResult>("GET", `/services/logs?${params.toString()}`);
+  }
+
+  public async checkHealth(projectRoot: string, serviceName: string): Promise<HealthCheckResult> {
+    const params = new URLSearchParams({ projectRoot, serviceName });
+    return this.requestJson<HealthCheckResult>("GET", `/services/health?${params.toString()}`);
+  }
+
+  public async shutdownDaemon(): Promise<void> {
+    if (!(await this.ping())) return;
+    await fetch(`${this.baseUrl}/shutdown`, { method: "POST" }).catch(() => undefined);
+  }
+}

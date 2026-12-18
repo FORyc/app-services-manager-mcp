@@ -1,0 +1,157 @@
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { DaemonServer } from "../src/daemon/server.js";
+import { DaemonClient } from "../src/daemon/client.js";
+import { createSpringMcpServer } from "../src/mcp/server.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const mockScriptPath = path.resolve(__dirname, "fixtures", "mock-spring-app.mjs");
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+function parseToolText(result: Awaited<ReturnType<Client["callTool"]>>): any {
+  const content = result.content as Array<{ type: string; text?: string }>;
+  const text = content.find((c) => c.type === "text")?.text ?? "";
+  return JSON.parse(text);
+}
+
+describe("MCP Server End-to-End", () => {
+  let daemon: DaemonServer;
+  let mcpClient: Client;
+  let projectDir: string;
+  let servicePort: number;
+
+  beforeAll(async () => {
+    servicePort = await getFreePort();
+    projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "spring-mcp-e2e-"));
+
+    await fs.writeFile(
+      path.join(projectDir, ".spring-mcp.yaml"),
+      `services:
+  billing-service:
+    modulePath: .
+    port: ${servicePort}
+    command: ["${process.execPath}", "${mockScriptPath}"]
+    env:
+      MOCK_PORT: "${servicePort}"
+      MOCK_APP_NAME: "BillingApplication"
+`,
+      "utf8"
+    );
+
+    daemon = new DaemonServer({
+      port: 0,
+      writeStateFile: false,
+    });
+    const state = await daemon.start();
+    const daemonClient = new DaemonClient({ port: state.port, autoStart: false });
+
+    const mcpServer = createSpringMcpServer({
+      client: daemonClient,
+      defaultProjects: [projectDir],
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    mcpClient = new Client({ name: "vitest-client", version: "1.0.0" });
+
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      mcpClient.connect(clientTransport),
+    ]);
+  });
+
+  afterAll(async () => {
+    await mcpClient.close();
+    await daemon.stop();
+    await fs.rm(projectDir, { recursive: true, force: true });
+  });
+
+  it("lists all 6 concise MCP tools", async () => {
+    const res = await mcpClient.listTools();
+    const names = res.tools.map((t) => t.name).sort();
+    expect(names).toEqual([
+      "check_health",
+      "get_logs",
+      "list_services",
+      "restart_service",
+      "start_service",
+      "stop_service",
+    ]);
+  });
+
+  it("invokes all 6 MCP tools end-to-end using default project resolution", async () => {
+    // 1. list_services
+    const listRes = parseToolText(
+      await mcpClient.callTool({ name: "list_services", arguments: {} })
+    );
+    expect(listRes.count).toBe(1);
+    expect(listRes.services[0].name).toBe("billing-service");
+    expect(listRes.services[0].status).toBe("stopped");
+
+    // 2. start_service (omitting projectRoot to verify default project auto-resolution)
+    const startRes = parseToolText(
+      await mcpClient.callTool({
+        name: "start_service",
+        arguments: { serviceName: "billing-service", timeoutMs: 10000 },
+      })
+    );
+    expect(startRes.ready).toBe(true);
+    expect(startRes.service.status).toBe("running");
+
+    // 3. check_health
+    const healthRes = parseToolText(
+      await mcpClient.callTool({
+        name: "check_health",
+        arguments: { serviceName: "billing-service" },
+      })
+    );
+    expect(healthRes.portListening).toBe(true);
+    expect(healthRes.actuatorReachable).toBe(true);
+    expect(healthRes.actuatorStatus).toBe("UP");
+
+    // 4. get_logs
+    const logsRes = parseToolText(
+      await mcpClient.callTool({
+        name: "get_logs",
+        arguments: { serviceName: "billing-service", lines: 20, startupOnly: true },
+      })
+    );
+    expect(logsRes.returnedCount).toBeGreaterThan(0);
+    expect(logsRes.logs.some((l: string) => l.includes("BillingApplication"))).toBe(true);
+
+    // 5. restart_service
+    const restartRes = parseToolText(
+      await mcpClient.callTool({
+        name: "restart_service",
+        arguments: { serviceName: "billing-service", timeoutMs: 10000 },
+      })
+    );
+    expect(restartRes.ready).toBe(true);
+    expect(restartRes.service.status).toBe("running");
+
+    // 6. stop_service
+    const stopRes = parseToolText(
+      await mcpClient.callTool({
+        name: "stop_service",
+        arguments: { serviceName: "billing-service" },
+      })
+    );
+    expect(stopRes.stopped).toBe(true);
+  });
+});

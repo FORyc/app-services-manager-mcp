@@ -1,0 +1,377 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { BuildTool, DiscoveredService } from "../types.js";
+import { parseSpringResourcesDir } from "./configParser.js";
+import { loadProjectConfig } from "./projectConfig.js";
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function toPosixRelative(from: string, to: string): string {
+  const rel = path.relative(from, to);
+  if (!rel || rel === "") return ".";
+  return rel.split(path.sep).join("/");
+}
+
+/**
+ * Parse <modules><module>...</module></modules> and <artifactId> from pom.xml.
+ */
+function parsePomXml(content: string): {
+  artifactId?: string;
+  modules: string[];
+  hasSpringBoot: boolean;
+} {
+  // Strip XML comments first
+  const clean = content.replace(/<!--[\s\S]*?-->/g, "");
+
+  // Extract modules
+  const modules: string[] = [];
+  const modulesBlockRegex = /<modules>([\s\S]*?)<\/modules>/g;
+  let blockMatch: RegExpExecArray | null;
+  while ((blockMatch = modulesBlockRegex.exec(clean)) !== null) {
+    const modRegex = /<module>\s*([^<]+?)\s*<\/module>/g;
+    let modMatch: RegExpExecArray | null;
+    while ((modMatch = modRegex.exec(blockMatch[1])) !== null) {
+      const m = modMatch[1].trim();
+      if (m && !modules.includes(m)) {
+        modules.push(m);
+      }
+    }
+  }
+
+  // Extract module's own <artifactId> (ignore <parent>...</parent>)
+  const withoutParent = clean.replace(/<parent>[\s\S]*?<\/parent>/g, "");
+  const withoutDeps = withoutParent
+    .replace(/<dependencies>[\s\S]*?<\/dependencies>/g, "")
+    .replace(/<build>[\s\S]*?<\/build>/g, "");
+  const artifactMatch = /<artifactId>\s*([^<]+?)\s*<\/artifactId>/.exec(withoutDeps);
+  const artifactId = artifactMatch?.[1]?.trim();
+
+  const hasSpringBoot =
+    clean.includes("spring-boot-maven-plugin") ||
+    clean.includes("spring-boot-starter-parent") ||
+    clean.includes("spring-boot-starter-web") ||
+    clean.includes("spring-boot-starter-webflux");
+
+  return { artifactId, modules, hasSpringBoot };
+}
+
+/**
+ * Parse include(...) entries from settings.gradle or settings.gradle.kts.
+ */
+function parseGradleSettings(content: string): string[] {
+  const modules: string[] = [];
+  // Remove single-line and multi-line comments
+  const clean = content
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+
+  const includeRegex = /include\s*\(?([^\n)]+)\)?/g;
+  let match: RegExpExecArray | null;
+  while ((match = includeRegex.exec(clean)) !== null) {
+    const argsStr = match[1];
+    const stringLiteralRegex = /["']([^"']+)["']/g;
+    let litMatch: RegExpExecArray | null;
+    while ((litMatch = stringLiteralRegex.exec(argsStr)) !== null) {
+      const raw = litMatch[1].trim();
+      // Convert ":services:order-service" -> "services/order-service"
+      const relPath = raw.replace(/^:+/, "").replace(/:/g, "/");
+      if (relPath && !modules.includes(relPath)) {
+        modules.push(relPath);
+      }
+    }
+  }
+  return modules;
+}
+
+async function hasGradleSpringBoot(moduleDir: string): Promise<boolean> {
+  for (const name of ["build.gradle", "build.gradle.kts"]) {
+    const p = path.join(moduleDir, name);
+    try {
+      const content = await fs.readFile(p, "utf8");
+      if (
+        content.includes("org.springframework.boot") ||
+        content.includes("spring-boot-starter")
+      ) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+/**
+ * Recursively search src/main/java and src/main/kotlin for @SpringBootApplication
+ * and extract the fully qualified class name.
+ */
+async function findSpringBootMainClass(moduleDir: string): Promise<string | undefined> {
+  const sourceRoots = [
+    path.join(moduleDir, "src", "main", "java"),
+    path.join(moduleDir, "src", "main", "kotlin"),
+  ];
+
+  async function walk(dir: string): Promise<string | undefined> {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const found = await walk(fullPath);
+        if (found) return found;
+      } else if (entry.isFile() && (entry.name.endsWith(".java") || entry.name.endsWith(".kt"))) {
+        const content = await fs.readFile(fullPath, "utf8").catch(() => "");
+        if (!content.includes("@SpringBootApplication")) continue;
+
+        const pkgMatch = /^\s*package\s+([a-zA-Z0-9_.]+)/m.exec(content);
+        const classMatch = /(?:class|object)\s+([A-Za-z0-9_]+)/.exec(content);
+        const className = classMatch?.[1] ?? path.basename(entry.name, path.extname(entry.name));
+        return pkgMatch?.[1] ? `${pkgMatch[1]}.${className}` : className;
+      }
+    }
+    return undefined;
+  }
+
+  for (const srcRoot of sourceRoots) {
+    const found = await walk(srcRoot);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+interface CandidateModule {
+  moduleDir: string;
+  buildTool: BuildTool;
+  artifactId?: string;
+  hasSpringBootBuildMarker: boolean;
+}
+
+async function collectMavenModules(
+  dir: string,
+  visited: Set<string>,
+  out: CandidateModule[]
+): Promise<void> {
+  const resolved = path.resolve(dir);
+  if (visited.has(resolved)) return;
+  visited.add(resolved);
+
+  const pomPath = path.join(resolved, "pom.xml");
+  let content: string;
+  try {
+    content = await fs.readFile(pomPath, "utf8");
+  } catch {
+    return;
+  }
+
+  const parsed = parsePomXml(content);
+  if (parsed.modules.length > 0) {
+    for (const mod of parsed.modules) {
+      await collectMavenModules(path.join(resolved, mod), visited, out);
+    }
+  }
+
+  // Always check this dir itself too (could be a single-module app or a parent that also has src)
+  out.push({
+    moduleDir: resolved,
+    buildTool: "maven",
+    artifactId: parsed.artifactId,
+    hasSpringBootBuildMarker: parsed.hasSpringBoot,
+  });
+}
+
+async function collectGradleModules(
+  projectRoot: string,
+  out: CandidateModule[]
+): Promise<void> {
+  const resolvedRoot = path.resolve(projectRoot);
+  const visited = new Set<string>();
+
+  for (const settingsName of ["settings.gradle", "settings.gradle.kts"]) {
+    const settingsPath = path.join(resolvedRoot, settingsName);
+    try {
+      const content = await fs.readFile(settingsPath, "utf8");
+      const subModules = parseGradleSettings(content);
+      for (const rel of subModules) {
+        const modDir = path.resolve(resolvedRoot, rel);
+        if (visited.has(modDir)) continue;
+        visited.add(modDir);
+        const hasSb = await hasGradleSpringBoot(modDir);
+        out.push({
+          moduleDir: modDir,
+          buildTool: "gradle",
+          artifactId: path.basename(modDir),
+          hasSpringBootBuildMarker: hasSb,
+        });
+      }
+      break;
+    } catch {
+      // try next
+    }
+  }
+
+  // Also check root itself if it has build.gradle(.kts)
+  if (!visited.has(resolvedRoot)) {
+    const hasBuild =
+      (await fileExists(path.join(resolvedRoot, "build.gradle"))) ||
+      (await fileExists(path.join(resolvedRoot, "build.gradle.kts")));
+    if (hasBuild) {
+      const hasSb = await hasGradleSpringBoot(resolvedRoot);
+      out.push({
+        moduleDir: resolvedRoot,
+        buildTool: "gradle",
+        artifactId: path.basename(resolvedRoot),
+        hasSpringBootBuildMarker: hasSb,
+      });
+    }
+  }
+}
+
+export async function discoverServices(projectRootInput: string): Promise<{
+  projectRoot: string;
+  services: DiscoveredService[];
+  groups: Record<string, string[]>;
+  configPath?: string;
+}> {
+  const projectRoot = path.resolve(projectRootInput);
+  const candidates: CandidateModule[] = [];
+
+  if (await fileExists(path.join(projectRoot, "pom.xml"))) {
+    await collectMavenModules(projectRoot, new Set(), candidates);
+  }
+  if (
+    (await fileExists(path.join(projectRoot, "settings.gradle"))) ||
+    (await fileExists(path.join(projectRoot, "settings.gradle.kts"))) ||
+    (await fileExists(path.join(projectRoot, "build.gradle"))) ||
+    (await fileExists(path.join(projectRoot, "build.gradle.kts")))
+  ) {
+    await collectGradleModules(projectRoot, candidates);
+  }
+
+  const discoveredByKey = new Map<string, DiscoveredService>();
+  const autoDiscoveredByModulePath = new Map<string, DiscoveredService>();
+
+  for (const candidate of candidates) {
+    const mainClass = await findSpringBootMainClass(candidate.moduleDir);
+    const resourcesDir = path.join(candidate.moduleDir, "src", "main", "resources");
+    const hasResources = await fileExists(resourcesDir);
+
+    // Must have @SpringBootApplication OR (Spring Boot build marker + src/main/resources with app config)
+    const springConfig = hasResources
+      ? await parseSpringResourcesDir(resourcesDir)
+      : { profiles: [], profileConfigs: {} };
+
+    const hasAppConfig =
+      springConfig.applicationName !== undefined ||
+      springConfig.port !== undefined ||
+      springConfig.profiles.length > 0;
+
+    if (!mainClass && !(candidate.hasSpringBootBuildMarker && hasAppConfig)) {
+      continue;
+    }
+
+    const modulePath = toPosixRelative(projectRoot, candidate.moduleDir);
+    const fallbackName =
+      candidate.artifactId ||
+      (modulePath === "." ? path.basename(projectRoot) : path.basename(candidate.moduleDir));
+    const name = springConfig.applicationName || fallbackName;
+
+    const service: DiscoveredService = {
+      name,
+      projectRoot,
+      modulePath,
+      moduleDir: candidate.moduleDir,
+      buildTool: candidate.buildTool,
+      port: springConfig.port ?? 8080,
+      managementPort: springConfig.managementPort,
+      actuatorBasePath: springConfig.actuatorBasePath ?? "/actuator",
+      profiles: springConfig.profiles,
+      mainClass,
+    };
+
+    discoveredByKey.set(name, service);
+    autoDiscoveredByModulePath.set(modulePath, service);
+  }
+
+  // Merge optional .spring-mcp.yaml overrides and custom declarations
+  const projectConfig = await loadProjectConfig(projectRoot);
+  for (const [overrideName, override] of projectConfig.services.entries()) {
+    const normalizedModPath = override.modulePath
+      ? override.modulePath.replace(/\\/g, "/").replace(/^\.\//, "") || "."
+      : undefined;
+
+    // Match existing discovered service by name, or by modulePath (only for unclaimed auto-discovered services)
+    const matchedByName = discoveredByKey.get(overrideName);
+    const matchedByPath =
+      !matchedByName && normalizedModPath
+        ? autoDiscoveredByModulePath.get(normalizedModPath)
+        : undefined;
+    const existing = matchedByName ?? matchedByPath;
+
+    if (existing) {
+      if (matchedByPath && normalizedModPath) {
+        autoDiscoveredByModulePath.delete(normalizedModPath);
+      }
+      // If renamed via override, update map key
+      if (existing.name !== overrideName) {
+        discoveredByKey.delete(existing.name);
+        existing.name = overrideName;
+        discoveredByKey.set(overrideName, existing);
+      }
+      if (override.port !== undefined) existing.port = override.port;
+      if (override.managementPort !== undefined) existing.managementPort = override.managementPort;
+      if (override.actuatorBasePath !== undefined)
+        existing.actuatorBasePath = override.actuatorBasePath;
+      if (override.defaultProfile !== undefined) existing.defaultProfile = override.defaultProfile;
+      if (override.jvmArgs !== undefined) existing.jvmArgs = override.jvmArgs;
+      if (override.env !== undefined) existing.env = override.env;
+      if (override.readiness !== undefined) existing.readiness = override.readiness;
+      if (override.dependsOn !== undefined) existing.dependsOn = override.dependsOn;
+      if (override.command !== undefined) existing.command = override.command;
+    } else {
+      // Custom declared service (e.g. custom command or non-standard layout)
+      const modulePath = normalizedModPath ?? ".";
+      const moduleDir = path.resolve(projectRoot, modulePath);
+      const customService: DiscoveredService = {
+        name: overrideName,
+        projectRoot,
+        modulePath,
+        moduleDir,
+        buildTool: override.command ? "custom" : "maven",
+        port: override.port ?? 8080,
+        managementPort: override.managementPort,
+        actuatorBasePath: override.actuatorBasePath ?? "/actuator",
+        profiles: override.defaultProfile ? [override.defaultProfile] : [],
+        defaultProfile: override.defaultProfile,
+        jvmArgs: override.jvmArgs,
+        env: override.env,
+        readiness: override.readiness,
+        dependsOn: override.dependsOn,
+        command: override.command,
+      };
+      discoveredByKey.set(overrideName, customService);
+    }
+  }
+
+  const services = Array.from(discoveredByKey.values()).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+
+  return {
+    projectRoot,
+    services,
+    groups: projectConfig.groups,
+    configPath: projectConfig.configPath,
+  };
+}

@@ -1,0 +1,6 @@
+node_modules/
+dist/
+coverage/
+.spring-mcp-state/
+*.log
+.DS_Store
