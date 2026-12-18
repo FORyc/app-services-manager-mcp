@@ -50,6 +50,9 @@
           <span class="view-subtitle mono" id="viewSubtitle"></span>
         </div>
         <div class="topbar-actions">
+          <button class="btn btn-ghost syslogs-btn" id="btnOpenEnv" title="查看本机 JDK / Maven / Node 运行环境与依赖诊断">
+            运行环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
+          </button>
           <button class="btn btn-ghost syslogs-btn" id="btnOpenSysLogs" title="查看软件自身运行日志与 Agent 调用记录">
             系统日志<span class="syslogs-err-badge hidden" id="sysLogsErrBadge">0</span>
           </button>
@@ -90,7 +93,7 @@
       <section class="services-panel">
         <div class="panel-header">
           <div class="panel-title">
-            Spring Boot 服务列表
+            受管微服务与前端应用
             <span class="count-badge" id="serviceCountBadge">0</span>
           </div>
           <div class="panel-filter">
@@ -285,6 +288,48 @@
       <div class="syslogs-body" id="sysLogsBody"></div>
       <div class="syslogs-body hidden" id="agentCallsBody"></div>
       <div class="syslogs-footer mono" id="sysLogsDiskInfo"></div>
+    </div>
+  </div>
+
+  <!-- Runtime Environment Dependency Management Modal -->
+  <div class="modal-backdrop hidden" id="envModal">
+    <div class="modal syslogs-modal">
+      <div class="modal-header">
+        <div class="syslogs-title">
+          <h2>项目运行环境依赖管理</h2>
+          <span class="log-meta mono" id="envMetaText">正在扫描本机 JDK / Maven / Node...</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn btn-xs btn-secondary" id="btnRefreshEnv">重新扫描</button>
+          <button class="btn btn-xs btn-ghost" id="btnCloseEnv">✕</button>
+        </div>
+      </div>
+      <div class="env-modal-body">
+        <div class="env-section-label">本机已探测运行环境</div>
+        <div class="env-rt-grid" id="envRuntimesGrid"></div>
+
+        <div class="env-section-row">
+          <div class="env-section-label">下载镜像源与一键托管安装（安装至 ~/.spring-mcp/runtimes）</div>
+          <div class="env-mirror-bar">
+            <select id="envMirrorPreset" class="select select-sm">
+              <option value="official">官方源 (Adoptium / Apache / nodejs.org)</option>
+              <option value="china">国内镜像源 (清华 / 阿里云 / npmmirror)</option>
+            </select>
+            <button class="btn btn-xs btn-secondary" id="btnSaveMirror">保存镜像源</button>
+          </div>
+        </div>
+        <div class="env-install-bar">
+          <button class="btn btn-xs btn-ghost" data-env-install-kind="jdk" data-env-install-ver="17">+ 安装 Temurin JDK 17</button>
+          <button class="btn btn-xs btn-ghost" data-env-install-kind="jdk" data-env-install-ver="21">+ 安装 Temurin JDK 21</button>
+          <button class="btn btn-xs btn-ghost" data-env-install-kind="maven" data-env-install-ver="3.9.9">+ 安装 Maven 3.9.9</button>
+          <button class="btn btn-xs btn-ghost" data-env-install-kind="node" data-env-install-ver="20">+ 安装 Node.js 20 LTS</button>
+          <button class="btn btn-xs btn-ghost" data-env-install-kind="node" data-env-install-ver="22">+ 安装 Node.js 22 LTS</button>
+        </div>
+        <div class="env-jobs-box hidden" id="envInstallJobs"></div>
+
+        <div class="env-section-label" style="margin-top:12px;">已导入项目依赖诊断与多版本切换</div>
+        <div class="env-projects-list" id="envProjectsList"></div>
+      </div>
     </div>
   </div>
 

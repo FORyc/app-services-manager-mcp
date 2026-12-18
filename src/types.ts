@@ -1,4 +1,21 @@
-export type BuildTool = "maven" | "gradle" | "custom";
+export type BuildTool = "maven" | "gradle" | "custom" | "npm" | "pnpm" | "yarn" | "bun";
+
+export type ServiceKind = "spring-boot" | "frontend";
+
+export type FrontendFramework =
+  | "vite"
+  | "nextjs"
+  | "nuxt"
+  | "vue-cli"
+  | "cra"
+  | "angular"
+  | "webpack"
+  | "astro"
+  | "sveltekit"
+  | "node-web"
+  | "frontend";
+
+export type PackageManager = "pnpm" | "yarn" | "npm" | "bun";
 
 export type ServiceStatus =
   | "stopped"
@@ -29,8 +46,10 @@ export interface ReadinessConfig {
 
 export interface ServiceConfigOverride {
   name?: string;
+  kind?: ServiceKind;
   modulePath?: string;
   defaultProfile?: string;
+  script?: string;
   port?: number;
   managementPort?: number;
   actuatorBasePath?: string;
@@ -41,6 +60,8 @@ export interface ServiceConfigOverride {
   readiness?: ReadinessConfig;
   dependsOn?: string[];
   command?: string | string[];
+  javaHome?: string;
+  nodeHome?: string;
   configSource?: "idea" | "scan" | "spring-mcp-yaml";
   ideaConfigName?: string;
 }
@@ -53,6 +74,8 @@ export interface ProjectConfigFile {
 export interface DiscoveredService {
   /** Logical service name (unique within projectRoot) */
   name: string;
+  /** Service kind: Spring Boot backend or Frontend dev app (default: "spring-boot") */
+  kind?: ServiceKind;
   /** Absolute normalized path to project root */
   projectRoot: string;
   /** Relative path from projectRoot to module directory ("." for single-module root) */
@@ -75,6 +98,17 @@ export interface DiscoveredService {
   command?: string | string[];
   configSource?: "idea" | "scan" | "spring-mcp-yaml";
   ideaConfigName?: string;
+  /** Frontend-specific metadata */
+  framework?: FrontendFramework;
+  packageManager?: PackageManager;
+  scripts?: string[];
+  defaultScript?: string;
+  hasNodeModules?: boolean;
+  /** Inferred runtime version requirements & optional overrides */
+  requiredJavaVersion?: string;
+  requiredNodeVersion?: string;
+  javaHome?: string;
+  nodeHome?: string;
 }
 
 export interface ExternalProcessInfo {
@@ -86,6 +120,7 @@ export interface ExternalProcessInfo {
 
 export interface ServiceRuntimeInfo {
   name: string;
+  kind: ServiceKind;
   /** Unique display/lookup name of the owning project (alias or auto-disambiguated folder name) */
   projectName: string;
   /** Composite identity "${projectName}/${name}" — unique across all registered projects */
@@ -112,12 +147,23 @@ export interface ServiceRuntimeInfo {
   jvmArgs?: string[];
   programArgs?: string[];
   envKeys?: string[];
+  /** Frontend-specific runtime metadata */
+  framework?: FrontendFramework;
+  packageManager?: PackageManager;
+  scripts?: string[];
+  defaultScript?: string;
+  activeScript?: string;
+  hasNodeModules?: boolean;
+  requiredJavaVersion?: string;
+  requiredNodeVersion?: string;
+  envWarnings?: string[];
 }
 
 export interface StartServiceOptions {
   projectRoot: string;
   serviceName: string;
   profile?: string;
+  script?: string;
   debug?: boolean;
   debugPort?: number;
   buildUpstream?: boolean;
@@ -224,6 +270,7 @@ export interface BrowseEntry {
   hasGradle: boolean;
   hasSpringMcpConfig: boolean;
   hasIdea: boolean;
+  hasPackageJson?: boolean;
 }
 
 export interface BrowseResult {
@@ -258,6 +305,114 @@ export interface DaemonStats {
   };
 }
 
+export type RuntimeSource = "managed" | "env" | "system" | "sdkman" | "nvm" | "fnm" | "volta";
+
+export interface DetectedJdk {
+  version: string;
+  major: number;
+  vendor: string;
+  javaHome: string;
+  javaBin: string;
+  source: RuntimeSource;
+}
+
+export interface DetectedBuildTool {
+  kind: "maven" | "gradle";
+  version: string;
+  bin: string;
+  home?: string;
+  source: RuntimeSource;
+}
+
+export interface DetectedNode {
+  version: string;
+  major: number;
+  nodeHome: string;
+  nodeBin: string;
+  source: RuntimeSource;
+}
+
+export interface DetectedPackageManager {
+  name: PackageManager;
+  version: string;
+  bin: string;
+  available: boolean;
+}
+
+export interface EnvMirrorConfig {
+  preset?: "official" | "china" | "custom";
+  adoptiumBaseUrl?: string;
+  mavenBaseUrl?: string;
+  nodeBaseUrl?: string;
+  npmRegistry?: string;
+}
+
+export interface RuntimeOverride {
+  javaHome?: string;
+  mavenBin?: string;
+  gradleBin?: string;
+  nodeHome?: string;
+}
+
+export interface EnvConfigFile {
+  mirrors: EnvMirrorConfig;
+  defaults: RuntimeOverride;
+  projects: Record<string, RuntimeOverride>;
+  services: Record<string, RuntimeOverride>;
+}
+
+export type EnvHealthStatus = "ok" | "warning" | "missing";
+
+export interface ProjectEnvDiagnostic {
+  projectRoot: string;
+  projectName: string;
+  status: EnvHealthStatus;
+  hasJavaServices: boolean;
+  hasFrontendServices: boolean;
+  requiredJavaVersion?: string;
+  requiredNodeVersion?: string;
+  requiredBuildTool?: "maven" | "gradle";
+  hasWrapper?: boolean;
+  requiredPackageManager?: PackageManager;
+  hasNodeModules?: boolean;
+  selectedJavaHome?: string;
+  selectedNodeHome?: string;
+  issues: Array<{
+    severity: "missing" | "warning";
+    kind: "jdk" | "maven" | "gradle" | "node" | "packageManager" | "node_modules";
+    message: string;
+    hint: string;
+    installable?: { kind: "jdk" | "maven" | "node"; version: string };
+  }>;
+}
+
+export interface EnvInstallJob {
+  id: string;
+  kind: "jdk" | "maven" | "node";
+  version: string;
+  status: "downloading" | "extracting" | "done" | "failed";
+  progress: number;
+  message: string;
+  startedAt: string;
+  finishedAt?: string;
+  installedPath?: string;
+  error?: string;
+}
+
+export interface EnvInventory {
+  detectedAt: string;
+  platform: NodeJS.Platform;
+  arch: string;
+  jdks: DetectedJdk[];
+  mavens: DetectedBuildTool[];
+  gradles: DetectedBuildTool[];
+  nodes: DetectedNode[];
+  packageManagers: DetectedPackageManager[];
+  config: EnvConfigFile;
+  projects: ProjectEnvDiagnostic[];
+  installJobs: EnvInstallJob[];
+}
+
 export type DaemonEvent =
   | { type: "projects_changed"; timestamp: string; projects: string[] }
   | {
@@ -271,7 +426,8 @@ export type DaemonEvent =
       pid?: number;
       port?: number;
     }
-  | { type: "daemon_stats"; timestamp: string; stats: DaemonStats };
+  | { type: "daemon_stats"; timestamp: string; stats: DaemonStats }
+  | { type: "env_install_job"; timestamp: string; job: EnvInstallJob };
 
 export interface ProjectIdentity {
   projectRoot: string;

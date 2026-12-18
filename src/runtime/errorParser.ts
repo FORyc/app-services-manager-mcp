@@ -1,23 +1,27 @@
 import type { LogEntry, LogErrorGroup } from "../types.js";
 
 const EXCEPTION_LINE_RE =
-  /([a-zA-Z0-9_$.]+(?:Exception|Error|Throwable))(?::\s*(.*))?$/;
+  /((?:[a-zA-Z0-9_$.]+(?:Exception|Error|Throwable))|(?:SyntaxError|TypeError|ReferenceError|RangeError|URIError|EvalError|AggregateError|ERR_[A-Z0-9_]+|EADDRINUSE|ECONNREFUSED|ENOENT))(?::\s*(.*))?$/;
+const JS_FRONTEND_ERR_RE =
+  /(\[vite\]\s*Internal server error|Failed to compile|Module not found:|Build failed with \d+ error|SyntaxError:|TypeError:|ReferenceError:|ERR_MODULE_NOT_FOUND|EADDRINUSE)/i;
+const JS_STACK_FRAME_RE = /^\s+at\s+(?:.*\([^)]+:\d+:\d+\)|[^\s]+:\d+:\d+)/;
 const CAUSED_BY_RE =
   /^\s*Caused by:\s*([a-zA-Z0-9_$.]+(?:Exception|Error|Throwable)?)(?::\s*(.*))?/;
 const STACK_FRAME_RE = /^\s*(?:at\s+[a-zA-Z0-9_$.<>]+\(|\.\.\.\s+\d+\s+more|Suppressed:)/;
 
 function isErrorStart(entry: LogEntry): boolean {
-  if (STACK_FRAME_RE.test(entry.message) || CAUSED_BY_RE.test(entry.message)) {
+  if (STACK_FRAME_RE.test(entry.message) || JS_STACK_FRAME_RE.test(entry.message) || CAUSED_BY_RE.test(entry.message)) {
     return false;
   }
   if (entry.level === "ERROR") return true;
+  if (JS_FRONTEND_ERR_RE.test(entry.message)) return true;
   if (EXCEPTION_LINE_RE.test(entry.message)) return true;
   return false;
 }
 
 function isContinuationLine(entry: LogEntry): boolean {
   const msg = entry.message;
-  if (STACK_FRAME_RE.test(msg)) return true;
+  if (STACK_FRAME_RE.test(msg) || JS_STACK_FRAME_RE.test(msg)) return true;
   if (CAUSED_BY_RE.test(msg)) return true;
   // Indented continuation or nested exception line immediately following an ERROR header
   if (/^\s+/.test(msg) && entry.level !== "INFO" && entry.level !== "DEBUG") return true;

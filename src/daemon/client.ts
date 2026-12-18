@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type {
   DaemonStateFile,
+  EnvInventory,
   HealthCheckResult,
   LogErrorsResult,
   LogQueryOptions,
@@ -250,6 +251,11 @@ export class DaemonClient {
   public async checkHealth(projectRoot: string, serviceName: string): Promise<HealthCheckResult> {
     const params = new URLSearchParams({ projectRoot, serviceName });
     return this.requestJson<HealthCheckResult>("GET", `/services/health?${params.toString()}`);
+  }
+
+  public async getEnvironment(refresh = false): Promise<EnvInventory> {
+    const qs = refresh ? "?refresh=1" : "";
+    return this.requestJson<EnvInventory>("GET", `/api/env${qs}`);
   }
 
   public async shutdownDaemon(): Promise<void> {

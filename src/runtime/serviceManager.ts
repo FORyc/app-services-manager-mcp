@@ -22,6 +22,7 @@ import type {
 import { discoverServices } from "../discovery/scanner.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
+import { EnvManager, type EffectiveServiceEnv } from "./envManager.js";
 import { ProjectRegistry, computeProjectNames, normalizeAlias } from "./projectRegistry.js";
 import {
   isProcessAlive,
@@ -36,6 +37,8 @@ import {
 } from "./processScanner.js";
 
 const DEFAULT_READY_REGEX = /Started\s+.+\s+in\s+[0-9.]+\s+seconds/i;
+const FRONTEND_READY_REGEX =
+  /(?:Local:\s+https?:\/\/|Ready in\s+[0-9.]+|Compiled successfully|webpack compiled|listening on|server running at|started server on|http:\/\/(?:localhost|127\.0\.0\.1):\d+)/i;
 const DEFAULT_START_TIMEOUT_MS = 90_000;
 const BASE_DEBUG_PORT = 5005;
 
@@ -93,6 +96,7 @@ export class ServiceManager {
   private readonly discoveryCache = new Map<string, DiscoveredService[]>();
   private readonly registry?: ProjectRegistry;
   private readonly logStore?: ServiceLogStore;
+  private readonly envManager?: EnvManager;
   private readonly callbacks: ServiceManagerCallbacks;
   private nextDebugPort = BASE_DEBUG_PORT;
 
@@ -101,11 +105,13 @@ export class ServiceManager {
     options?: {
       registry?: ProjectRegistry;
       logStore?: ServiceLogStore;
+      envManager?: EnvManager;
       callbacks?: ServiceManagerCallbacks;
     }
   ) {
     this.registry = options?.registry;
     this.logStore = options?.logStore;
+    this.envManager = options?.envManager;
     this.callbacks = options?.callbacks ?? {};
     for (const p of initialProjects) {
       if (p.trim()) {
@@ -653,8 +659,13 @@ export class ServiceManager {
         : undefined;
 
     const identityProjectName = this.getProjectName(service.projectRoot);
+    const envWarnings: string[] = [];
+    if (service.kind === "frontend" && service.hasNodeModules === false) {
+      envWarnings.push("缺少 node_modules");
+    }
     return {
       name: service.name,
+      kind: service.kind ?? "spring-boot",
       projectName: identityProjectName,
       serviceId: `${identityProjectName}/${service.name}`,
       projectRoot: service.projectRoot,
@@ -679,7 +690,37 @@ export class ServiceManager {
       jvmArgs: service.jvmArgs,
       programArgs: service.programArgs,
       envKeys: service.env ? Object.keys(service.env) : undefined,
+      framework: service.framework,
+      packageManager: service.packageManager,
+      scripts: service.scripts,
+      defaultScript: service.defaultScript,
+      activeScript: service.kind === "frontend" ? (inst.activeProfile ?? service.defaultScript) : undefined,
+      hasNodeModules: service.hasNodeModules,
+      requiredJavaVersion: service.requiredJavaVersion,
+      requiredNodeVersion: service.requiredNodeVersion,
+      envWarnings: envWarnings.length > 0 ? envWarnings : undefined,
     };
+  }
+
+  public async getProjectsWithServices(): Promise<
+    Array<{ projectRoot: string; projectName: string; services: DiscoveredService[] }>
+  > {
+    const projects = this.getRegisteredProjects();
+    return Promise.all(
+      projects.map(async (projectRoot) => {
+        let services = this.discoveryCache.get(projectRoot);
+        if (!services) {
+          const discovered = await discoverServices(projectRoot);
+          services = discovered.services;
+          this.discoveryCache.set(projectRoot, services);
+        }
+        return {
+          projectRoot,
+          projectName: this.getProjectName(projectRoot),
+          services,
+        };
+      })
+    );
   }
 
   public async listServices(projectRootInput?: string): Promise<ServiceRuntimeInfo[]> {
@@ -705,33 +746,34 @@ export class ServiceManager {
     return this.attachProjectIdentity(results);
   }
 
-  private async resolveMavenExecutable(projectRoot: string, moduleDir: string): Promise<string> {
+  private async resolveMavenExecutable(projectRoot: string, moduleDir: string, overrideBin?: string): Promise<string> {
     const wrapper = isWindows() ? "mvnw.cmd" : "mvnw";
     const rootWrapper = path.join(projectRoot, wrapper);
     if (await fileExists(rootWrapper)) return rootWrapper;
     const modWrapper = path.join(moduleDir, wrapper);
     if (await fileExists(modWrapper)) return modWrapper;
-    return isWindows() ? "mvn.cmd" : "mvn";
+    return overrideBin || (isWindows() ? "mvn.cmd" : "mvn");
   }
 
-  private async resolveGradleExecutable(projectRoot: string, moduleDir: string): Promise<string> {
+  private async resolveGradleExecutable(projectRoot: string, moduleDir: string, overrideBin?: string): Promise<string> {
     const wrapper = isWindows() ? "gradlew.bat" : "gradlew";
     const rootWrapper = path.join(projectRoot, wrapper);
     if (await fileExists(rootWrapper)) return rootWrapper;
     const modWrapper = path.join(moduleDir, wrapper);
     if (await fileExists(modWrapper)) return modWrapper;
-    return isWindows() ? "gradle.bat" : "gradle";
+    return overrideBin || (isWindows() ? "gradle.bat" : "gradle");
   }
 
   private async runUpstreamBuild(
     service: DiscoveredService,
-    inst: ManagedInstance
+    inst: ManagedInstance,
+    effectiveEnv?: EffectiveServiceEnv
   ): Promise<void> {
     if (service.buildTool !== "maven" || service.modulePath === ".") {
       return;
     }
 
-    const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir);
+    const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir, effectiveEnv?.mavenBin);
     const args = ["-pl", service.modulePath, "-am", "test-compile", "-DskipTests"];
     inst.logBuffer.push(
       `[spring-mcp] Building upstream modules: ${mvn} ${args.join(" ")}`,
@@ -742,6 +784,7 @@ export class ServiceManager {
     await new Promise<void>((resolve, reject) => {
       const child = spawnManagedProcess(mvn, args, {
         cwd: service.projectRoot,
+        env: effectiveEnv?.env ?? process.env,
         shell: isWindows(),
       });
 
@@ -767,9 +810,11 @@ export class ServiceManager {
     service: DiscoveredService,
     options: {
       profile?: string;
+      script?: string;
       debugPort?: number;
       jvmArgs?: string[];
       env?: Record<string, string>;
+      effectiveEnv?: EffectiveServiceEnv;
     }
   ): Promise<{
     command: string;
@@ -779,7 +824,7 @@ export class ServiceManager {
     shell: boolean;
   }> {
     const mergedEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...(options.effectiveEnv?.env ?? process.env),
       ...(service.env ?? {}),
       ...(options.env ?? {}),
     };
@@ -820,8 +865,29 @@ export class ServiceManager {
       };
     }
 
+    if (service.kind === "frontend") {
+      const pm = service.packageManager ?? "npm";
+      const pmBin = options.effectiveEnv?.packageManagerBin ?? (isWindows() ? pm + ".cmd" : pm);
+      const script = options.script ?? options.profile ?? service.defaultScript ?? "dev";
+      const args = pm === "yarn" ? [script] : ["run", script];
+      if (!mergedEnv.PORT && service.port) {
+        mergedEnv.PORT = String(service.port);
+      }
+      return {
+        command: pmBin,
+        args,
+        cwd: service.workingDirectory ?? service.moduleDir,
+        env: mergedEnv,
+        shell: isWindows(),
+      };
+    }
+
     if (service.buildTool === "gradle") {
-      const gradle = await this.resolveGradleExecutable(service.projectRoot, service.moduleDir);
+      const gradle = await this.resolveGradleExecutable(
+        service.projectRoot,
+        service.moduleDir,
+        options.effectiveEnv?.gradleBin
+      );
       const task =
         service.modulePath === "."
           ? "bootRun"
@@ -848,7 +914,7 @@ export class ServiceManager {
       };
     }
 
-    const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir);
+    const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir, options.effectiveEnv?.mavenBin);
     const args: string[] = [];
     if (service.modulePath !== ".") {
       args.push("-pl", service.modulePath);
@@ -925,7 +991,31 @@ export class ServiceManager {
     inst.status = "starting";
     this.emitStatus(inst);
 
-    const activeProfile = options.profile ?? service.defaultProfile;
+    let effectiveEnv: EffectiveServiceEnv | undefined;
+    if (this.envManager) {
+      effectiveEnv = await this.envManager.resolveEffectiveEnv(service);
+      if (effectiveEnv.preflightErrors.length > 0) {
+        const reason = effectiveEnv.preflightErrors.join("；");
+        inst.status = "failed";
+        inst.lastError = reason;
+        inst.logBuffer.push("[spring-mcp] Pre-flight check failed: " + reason, "stderr", "startup");
+        this.emitStatus(inst);
+        return {
+          service: await this.buildRuntimeInfo(service),
+          ready: false,
+          message: "运行环境预检失败 (" + service.name + "): " + reason,
+          recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(15),
+        };
+      }
+      for (const w of effectiveEnv.warnings) {
+        inst.logBuffer.push("[spring-mcp] Env warning: " + w, "stdout", "startup");
+      }
+    }
+
+    const activeProfile =
+      service.kind === "frontend"
+        ? (options.script ?? options.profile ?? service.defaultScript ?? "dev")
+        : (options.profile ?? service.defaultProfile);
     const debugPort =
       options.debugPort ?? (options.debug ? this.allocateDebugPort() : undefined);
 
@@ -936,7 +1026,7 @@ export class ServiceManager {
 
     if (options.buildUpstream) {
       try {
-        await this.runUpstreamBuild(service, inst);
+        await this.runUpstreamBuild(service, inst, effectiveEnv);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         inst.status = "failed";
@@ -953,9 +1043,11 @@ export class ServiceManager {
 
     const launchSpec = await this.buildLaunchSpec(service, {
       profile: activeProfile,
-      debugPort,
+      script: service.kind === "frontend" ? activeProfile : options.script,
+      debugPort: service.kind === "frontend" ? undefined : debugPort,
       jvmArgs: options.jvmArgs,
       env: options.env,
+      effectiveEnv,
     });
 
     inst.logBuffer.push(
@@ -966,7 +1058,9 @@ export class ServiceManager {
 
     const readyPattern = service.readiness?.logPattern
       ? new RegExp(service.readiness.logPattern, "i")
-      : DEFAULT_READY_REGEX;
+      : service.kind === "frontend"
+        ? FRONTEND_READY_REGEX
+        : DEFAULT_READY_REGEX;
 
     const timeoutMs =
       options.timeoutMs ?? service.readiness?.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
@@ -1061,13 +1155,15 @@ export class ServiceManager {
 
     const healthUrl =
       service.readiness?.healthUrl ??
-      `http://127.0.0.1:${service.managementPort ?? service.port}${service.actuatorBasePath}/health`;
+      (service.kind === "frontend"
+        ? `http://127.0.0.1:${service.port}/`
+        : `http://127.0.0.1:${service.managementPort ?? service.port}${service.actuatorBasePath}/health`);
 
     const pollInterval = setInterval(async () => {
       if (settled || inst.status !== "starting") return;
       try {
         const res = await fetch(healthUrl, { signal: AbortSignal.timeout(800) });
-        if (res.ok) {
+        if (service.kind === "frontend" ? res.status < 500 : res.ok) {
           inst.status = "running";
           inst.logBuffer.setPhase("runtime");
           this.emitStatus(inst);
@@ -1300,7 +1396,9 @@ export class ServiceManager {
       : `/${service.actuatorBasePath}`;
     const actuatorUrl =
       service.readiness?.healthUrl ??
-      `http://127.0.0.1:${actuatorPort}${basePath}/health`;
+      (service.kind === "frontend"
+        ? `http://127.0.0.1:${service.port}/`
+        : `http://127.0.0.1:${actuatorPort}${basePath}/health`);
 
     let actuatorReachable = false;
     let actuatorStatus: string | undefined;
@@ -1319,7 +1417,7 @@ export class ServiceManager {
       } else {
         const text = await res.text();
         actuatorBody = text.slice(0, 500);
-        actuatorStatus = res.ok ? "UP" : `HTTP_${res.status}`;
+        actuatorStatus = (service.kind === "frontend" ? res.status < 500 : res.ok) ? "UP" : `HTTP_${res.status}`;
       }
     } catch {
       actuatorReachable = false;

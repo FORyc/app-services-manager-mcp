@@ -16,9 +16,9 @@
 - [x] **系统日志查看入口**：在桌面端增加「系统日志 / 调用记录」视图，支持筛选、导出与一键反馈排查。
 
 ### 2. 项目运行环境依赖管理
-- [ ] **本地环境自动探测**：导入项目或启动前自动检测本机 JDK（及版本匹配）、Maven、Gradle、Node.js 等依赖是否齐全。
-- [ ] **多版本 JDK / 构建工具管理**：支持按项目或按服务指定不同 JDK 版本（如 JDK 8 / 11 / 17 / 21）与 Maven/Gradle 路径。
-- [ ] **缺失依赖引导与一键安装**：在缺少 JDK / Maven 等运行环境的机器上，提供清晰缺失提示，并支持自动下载/托管安装（如 Adoptium/Temurin JDK、Maven Wrapper/二进制包等）或引导配置镜像源。
+- [x] **本地环境自动探测**：导入项目或启动前自动检测本机 JDK（及版本匹配）、Maven、Gradle、Node.js 等依赖是否齐全。
+- [x] **多版本 JDK / 构建工具管理**：支持按项目或按服务指定不同 JDK 版本（如 JDK 8 / 11 / 17 / 21）与 Maven/Gradle 路径。
+- [x] **缺失依赖引导与一键安装**：在缺少 JDK / Maven 等运行环境的机器上，提供清晰缺失提示，并支持自动下载/托管安装（如 Adoptium/Temurin JDK、Maven Wrapper/二进制包等）或引导配置镜像源。
 
 ### 3. 面向 Agent 友好的 Java Debug、快速编译与热发布
 - [ ] **Agent 友好 Debug 能力**：提供面向 AI 的 JDWP 断点、单步/条件断点、表达式求值与变量快照读取等 MCP 工具，避免人工反复操作 IDE 调试。
@@ -26,6 +26,6 @@
 - [ ] **热发布 / 热重载（HotSwap）**：支持 JVM HotSwap、Spring DevTools / DCEVM / JRebel 或类文件热替换，在不断开完整重启的情况下快速生效代码改动。
 
 ### 4. 前端项目支持
-- [ ] **前端项目自动发现**：识别 `package.json`（含 Monorepo / pnpm / yarn / npm / Vite / Next.js / Webpack 等）及常用 dev/build 脚本与端口。
-- [ ] **统一纳管与联调**：将前端开发服务器与 Java 后端微服务纳入同一项目分组管理，支持一键联调启停、统一日志排查与 MCP 控制。
-- [ ] **前端运行环境适配**：结合依赖管理能力，自动检测并适配项目所需的 Node.js 版本（如 `.nvmrc` / `engines`）及包管理器。
+- [x] **前端项目自动发现**：识别 `package.json`（含 Monorepo / pnpm / yarn / npm / Vite / Next.js / Webpack 等）及常用 dev/build 脚本与端口。
+- [x] **统一纳管与联调**：将前端开发服务器与 Java 后端微服务纳入同一项目分组管理，支持一键联调启停、统一日志排查与 MCP 控制。
+- [x] **前端运行环境适配**：结合依赖管理能力，自动检测并适配项目所需的 Node.js 版本（如 `.nvmrc` / `engines`）及包管理器。

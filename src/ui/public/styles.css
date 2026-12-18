@@ -868,3 +868,37 @@ html, body {
 .syslog-error-text { color: #fca5a5; }
 .syslogs-empty { color: #64748b; text-align: center; padding: 40px 0; font-size: 13px; }
 
+
+/* Frontend & Runtime Environment Badges + Modal */
+.badge-fe { background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
+.badge-pm { background: rgba(139, 92, 246, 0.16); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.35); }
+.badge-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+.badge-dim { background: #1e293b; color: #64748b; }
+.env-dot-warn { background: #f59e0b !important; color: #0f172a !important; }
+.env-dot-err { background: #ef4444 !important; color: #fff !important; }
+.env-modal-body { flex: 1; overflow: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 10px; }
+.env-section-label { font-size: 12px; font-weight: 600; color: #94a3b8; letter-spacing: .3px; }
+.env-section-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.env-mirror-bar { display: flex; align-items: center; gap: 8px; }
+.env-install-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+.env-rt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.env-card { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; }
+.env-card-title { font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 8px; }
+.env-rt-item { margin-bottom: 6px; font-size: 12px; }
+.env-rt-path { font-size: 11px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.env-rt-empty { font-size: 12px; color: #64748b; }
+.env-src-tag { font-size: 10px; color: #94a3b8; background: #1e293b; padding: 1px 5px; border-radius: 4px; margin-left: 4px; }
+.env-pm-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+.env-projects-list { display: flex; flex-direction: column; gap: 8px; }
+.env-proj-card { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; }
+.env-proj-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.env-proj-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.env-req-chips { font-size: 11px; color: #94a3b8; margin-left: 6px; }
+.env-issues { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.env-issue { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; border-radius: 6px; font-size: 12px; }
+.env-issue-missing { background: rgba(127, 29, 29, 0.25); border: 1px solid rgba(239, 68, 68, 0.4); color: #fecaca; }
+.env-issue-warning { background: rgba(120, 53, 15, 0.25); border: 1px solid rgba(245, 158, 11, 0.4); color: #fde68a; }
+.env-issue-hint { font-size: 11px; color: #cbd5e1; margin-top: 2px; }
+.env-jobs-box { background: #0a0f1a; border: 1px solid #1e293b; border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.env-job-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+

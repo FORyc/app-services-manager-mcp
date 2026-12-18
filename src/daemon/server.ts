@@ -15,6 +15,7 @@ import { ServiceManager } from "../runtime/serviceManager.js";
 import { ProjectRegistry } from "../runtime/projectRegistry.js";
 import { ServiceLogStore } from "../runtime/logStore.js";
 import { VersionManager } from "../runtime/versionManager.js";
+import { EnvManager } from "../runtime/envManager.js";
 import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
 import {
   SystemLogger,
@@ -100,6 +101,7 @@ export class DaemonServer {
   public readonly registry: ProjectRegistry;
   public readonly logStore: ServiceLogStore;
   public readonly versionManager: VersionManager;
+  public readonly envManager: EnvManager;
   public readonly systemLogger: SystemLogger;
   private readonly host: string;
   private readonly systemLogStreams = new Set<http.ServerResponse>();
@@ -161,9 +163,31 @@ export class DaemonServer {
       }
     });
 
+    this.envManager = new EnvManager({
+      stateDir: this.stateDir,
+      persistConfig: persistProjects,
+      onInstallJobUpdate: (job) => {
+        this.broadcastEvent({
+          type: "env_install_job",
+          timestamp: new Date().toISOString(),
+          job,
+        });
+        if (job.status === "done" || job.status === "failed") {
+          this.systemLogger.log({
+            level: job.status === "done" ? "INFO" : "ERROR",
+            source: "runtime",
+            event: `env.install.${job.status}`,
+            message: job.message,
+            meta: { kind: job.kind, version: job.version, installedPath: job.installedPath },
+          });
+        }
+      },
+    });
+
     this.manager = new ServiceManager(options.initialProjects ?? [], {
       registry: this.registry,
       logStore: this.logStore,
+      envManager: this.envManager,
       callbacks: {
         onStatusChange: (info) => {
           if (info.status === "failed") {
@@ -454,6 +478,60 @@ export class DaemonServer {
           set?.delete(res);
           if (set && set.size === 0) this.logStreams.delete(key);
         });
+        return;
+      }
+
+      // Runtime Environment Dependency Management APIs
+      if (method === "GET" && pathname === "/api/env") {
+        const refresh =
+          reqUrl.searchParams.get("refresh") === "1" ||
+          reqUrl.searchParams.get("refresh") === "true";
+        const projectsWithServices = await this.manager.getProjectsWithServices();
+        const inventory = await this.envManager.getInventory(projectsWithServices, refresh);
+        sendJson(res, 200, inventory);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/env/config") {
+        const body = await readJsonBody<{
+          mirrors?: import("../types.js").EnvMirrorConfig;
+          defaults?: import("../types.js").RuntimeOverride;
+          project?: { projectRoot: string; override: import("../types.js").RuntimeOverride | null };
+          service?: { projectRoot: string; serviceName: string; override: import("../types.js").RuntimeOverride | null };
+        }>(req);
+        const config = await this.envManager.saveConfig(body);
+        this.systemLogger.info("daemon", "env.config_saved", "Updated runtime environment configuration");
+        sendJson(res, 200, { ok: true, config });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/env/install") {
+        const body = await readJsonBody<{
+          kind?: "jdk" | "maven" | "node";
+          version?: string;
+          downloadUrl?: string;
+        }>(req);
+        if (!body.kind || !["jdk", "maven", "node"].includes(body.kind)) {
+          sendJson(res, 400, { error: "kind must be one of: jdk, maven, node" });
+          return;
+        }
+        const version = body.version?.trim() || (body.kind === "jdk" ? "17" : body.kind === "maven" ? "3.9.9" : "20");
+        const job = this.envManager.startInstall({
+          kind: body.kind,
+          version,
+          downloadUrl: body.downloadUrl,
+        });
+        this.systemLogger.info("runtime", "env.install.start", `Started installing ${body.kind} ${version}`, {
+          jobId: job.id,
+          kind: body.kind,
+          version,
+        });
+        sendJson(res, 202, { ok: true, job });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/env/install-jobs") {
+        sendJson(res, 200, { jobs: this.envManager.getInstallJobs() });
         return;
       }
 

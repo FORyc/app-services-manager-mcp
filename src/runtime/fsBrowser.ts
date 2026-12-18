@@ -46,7 +46,7 @@ export async function browseDirectory(inputPath?: string): Promise<BrowseResult>
   const entries: BrowseEntry[] = await Promise.all(
     subdirs.map(async (d) => {
       const fullPath = path.join(target, d.name);
-      const [hasPomXml, hasBuildGradle, hasBuildGradleKts, hasSettingsGradle, hasSettingsGradleKts, hasMcpYaml, hasMcpYml, hasIdea] =
+      const [hasPomXml, hasBuildGradle, hasBuildGradleKts, hasSettingsGradle, hasSettingsGradleKts, hasMcpYaml, hasMcpYml, hasIdea, hasPackageJson] =
         await Promise.all([
           exists(path.join(fullPath, "pom.xml")),
           exists(path.join(fullPath, "build.gradle")),
@@ -56,6 +56,7 @@ export async function browseDirectory(inputPath?: string): Promise<BrowseResult>
           exists(path.join(fullPath, ".spring-mcp.yaml")),
           exists(path.join(fullPath, ".spring-mcp.yml")),
           exists(path.join(fullPath, ".idea")),
+          exists(path.join(fullPath, "package.json")),
         ]);
       return {
         name: d.name,
@@ -66,14 +67,15 @@ export async function browseDirectory(inputPath?: string): Promise<BrowseResult>
           hasBuildGradle || hasBuildGradleKts || hasSettingsGradle || hasSettingsGradleKts,
         hasSpringMcpConfig: hasMcpYaml || hasMcpYml,
         hasIdea,
+        hasPackageJson,
       };
     })
   );
 
   // Sort Spring/Maven/Gradle repos first for faster visual discovery
   entries.sort((a, b) => {
-    const scoreA = (a.hasIdea ? 2 : 0) + (a.hasPomXml || a.hasGradle || a.hasSpringMcpConfig ? 1 : 0);
-    const scoreB = (b.hasIdea ? 2 : 0) + (b.hasPomXml || b.hasGradle || b.hasSpringMcpConfig ? 1 : 0);
+    const scoreA = (a.hasIdea ? 2 : 0) + (a.hasPomXml || a.hasGradle || a.hasSpringMcpConfig || a.hasPackageJson ? 1 : 0);
+    const scoreB = (b.hasIdea ? 2 : 0) + (b.hasPomXml || b.hasGradle || b.hasSpringMcpConfig || b.hasPackageJson ? 1 : 0);
     if (scoreA !== scoreB) return scoreB - scoreA;
     return a.name.localeCompare(b.name);
   });

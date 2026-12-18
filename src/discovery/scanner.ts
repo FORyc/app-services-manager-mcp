@@ -4,6 +4,8 @@ import type { BuildTool, DiscoveredService } from "../types.js";
 import { parseSpringResourcesDir } from "./configParser.js";
 import { loadProjectConfig } from "./projectConfig.js";
 import { expandIdeaMacros, loadIdeaRunConfigs, type IdeaRunConfig } from "./ideaConfig.js";
+import { discoverFrontendServices } from "./frontendDiscovery.js";
+import { extractJavaRequirement } from "../runtime/envManager.js";
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
@@ -288,8 +290,11 @@ export async function discoverServices(projectRootInput: string): Promise<{
       (modulePath === "." ? path.basename(projectRoot) : path.basename(candidate.moduleDir));
     const name = springConfig.applicationName || fallbackName;
 
+    const javaReq = await extractJavaRequirement(projectRoot, candidate.moduleDir);
     const service: DiscoveredService = {
       name,
+      kind: "spring-boot",
+      requiredJavaVersion: javaReq.requiredJavaVersion,
       projectRoot,
       modulePath,
       moduleDir: candidate.moduleDir,
@@ -410,6 +415,18 @@ export async function discoverServices(projectRootInput: string): Promise<{
     }
   }
 
+  // Discover Frontend apps (standalone or monorepo / full-stack subdirs)
+  const frontendServices = await discoverFrontendServices(projectRoot);
+  for (const fe of frontendServices) {
+    if (discoveredByKey.has(fe.name)) {
+      fe.name = fe.name + "-frontend";
+    }
+    discoveredByKey.set(fe.name, fe);
+    if (!autoDiscoveredByModulePath.has(fe.modulePath)) {
+      autoDiscoveredByModulePath.set(fe.modulePath, fe);
+    }
+  }
+
   // Merge optional .spring-mcp.yaml overrides and custom declarations
   const projectConfig = await loadProjectConfig(projectRoot);
   for (const [overrideName, override] of projectConfig.services.entries()) {
@@ -445,12 +462,20 @@ export async function discoverServices(projectRootInput: string): Promise<{
       if (override.readiness !== undefined) existing.readiness = override.readiness;
       if (override.dependsOn !== undefined) existing.dependsOn = override.dependsOn;
       if (override.command !== undefined) existing.command = override.command;
+      if (override.kind !== undefined) existing.kind = override.kind;
+      if (override.javaHome !== undefined) existing.javaHome = override.javaHome;
+      if (override.nodeHome !== undefined) existing.nodeHome = override.nodeHome;
+      if (override.script !== undefined) existing.defaultScript = override.script;
     } else {
       // Custom declared service (e.g. custom command or non-standard layout)
       const modulePath = normalizedModPath ?? ".";
       const moduleDir = path.resolve(projectRoot, modulePath);
       const customService: DiscoveredService = {
         name: overrideName,
+        kind: override.kind ?? "spring-boot",
+        javaHome: override.javaHome,
+        nodeHome: override.nodeHome,
+        defaultScript: override.script,
         projectRoot,
         modulePath,
         moduleDir,

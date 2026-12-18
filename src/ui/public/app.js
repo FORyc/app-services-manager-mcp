@@ -160,14 +160,20 @@ function renderServiceCard(svc) {
       const isExternal = svc.status === "external_running";
       const statusLabel = STATUS_LABELS[svc.status] || svc.status;
 
+      const isFrontend = svc.kind === "frontend";
       const profiles = Array.from(
-        new Set([...(svc.profiles || []), ...(svc.activeProfile ? [svc.activeProfile] : [])])
+        new Set(
+          isFrontend
+            ? [...(svc.scripts || []), ...(svc.activeScript ? [svc.activeScript] : []), ...(svc.defaultScript ? [svc.defaultScript] : [])]
+            : [...(svc.profiles || []), ...(svc.activeProfile ? [svc.activeProfile] : [])]
+        )
       );
+      const selectedVal = isFrontend ? (svc.activeScript || svc.defaultScript || "") : (svc.activeProfile || "");
       const profileOptions = [
-        '<option value="">默认 Profile</option>',
+        isFrontend ? '<option value="">默认脚本</option>' : '<option value="">默认 Profile</option>',
         ...profiles.map(
           (pr) =>
-            `<option value="${escapeHtml(pr)}" ${pr === svc.activeProfile ? "selected" : ""}>${escapeHtml(pr)}</option>`
+            `<option value="${escapeHtml(pr)}" ${pr === selectedVal ? "selected" : ""}>${escapeHtml(pr)}</option>`
         ),
       ].join("");
 
@@ -176,12 +182,24 @@ function renderServiceCard(svc) {
           ? `<span class="badge badge-idea" title="来自 IDEA 运行配置: ${escapeHtml(svc.ideaConfigName || "")}">IDEA · ${escapeHtml(svc.ideaConfigName || "RunConfig")}</span>`
           : "";
 
-      const buildBadgeCls =
-        svc.buildTool === "maven"
+      const buildBadgeCls = isFrontend
+        ? "badge-pm"
+        : svc.buildTool === "maven"
           ? "badge-maven"
           : svc.buildTool === "gradle"
             ? "badge-gradle"
             : "";
+      const feBadge = isFrontend
+        ? `<span class="badge badge-fe">${escapeHtml((svc.framework || "frontend").toUpperCase())}</span>`
+        : "";
+      const envReqBadge = isFrontend && svc.requiredNodeVersion
+        ? `<span class="badge mono">Node ${escapeHtml(svc.requiredNodeVersion)}</span>`
+        : !isFrontend && svc.requiredJavaVersion
+          ? `<span class="badge mono">Java ${escapeHtml(svc.requiredJavaVersion)}</span>`
+          : "";
+      const warnBadges = (svc.envWarnings || [])
+        .map((w) => `<span class="badge badge-warn" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
+        .join("");
 
       const paramChips = [];
       if (svc.jvmArgs && svc.jvmArgs.length > 0) {
@@ -211,8 +229,11 @@ function renderServiceCard(svc) {
             <div class="service-id">
               <span class="service-name">${escapeHtml(svc.name)}</span>
               <span class="service-id-chip mono" title="serviceId（MCP 中可用此 ID 精确定位）">${escapeHtml(svc.serviceId || svc.name)}</span>
+              ${feBadge}
               <span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>
               ${ideaBadge}
+              ${envReqBadge}
+              ${warnBadges}
               <span class="badge mono">${escapeHtml(svc.modulePath)}</span>
             </div>
             <span class="status-pill status-${svc.status}">
@@ -237,8 +258,10 @@ function renderServiceCard(svc) {
               </select>
               ${
                 !isRunning && !isStarting && !isExternal
-                  ? `<button class="btn btn-sm btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>
-                     <button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="debug" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">Debug</button>`
+                  ? `<button class="btn btn-sm btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>` +
+                    (isFrontend
+                      ? ""
+                      : ` <button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="debug" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">Debug</button>`)
                   : ""
               }
               ${
@@ -726,6 +749,17 @@ function connectSse() {
   es.onerror = () => {
     dot.className = "dot dot-offline";
   };
+  es.addEventListener("env_install_job", (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (data.job && envState.inventory) {
+        const list = (envState.inventory.installJobs || []).filter((j) => j.id !== data.job.id);
+        envState.inventory.installJobs = [data.job, ...list];
+        if (data.job.status === "done") void loadEnvInventory(true);
+        else renderEnvModal();
+      }
+    } catch {}
+  });
   es.addEventListener("daemon_stats", (ev) => {
     try {
       const data = JSON.parse(ev.data);
@@ -1319,6 +1353,372 @@ window.addEventListener("unhandledrejection", (ev) => {
 
 setTimeout(() => void refreshSysErrBadge(), 300);
 
+
+// ===== Runtime Environment Dependency Management Modal =====
+const envState = {
+  inventory: null,
+  loading: false,
+};
+
+function updateEnvWarnBadge(inv) {
+  const badge = document.getElementById("envWarnBadge");
+  if (!badge || !inv) return;
+  const projects = inv.projects || [];
+  const missing = projects.filter((p) => p.status === "missing").length;
+  const warning = projects.filter((p) => p.status === "warning").length;
+  badge.classList.remove("hidden", "env-dot-warn", "env-dot-err");
+  if (missing > 0) {
+    badge.textContent = String(missing);
+    badge.classList.add("env-dot-err");
+  } else if (warning > 0) {
+    badge.textContent = String(warning);
+    badge.classList.add("env-dot-warn");
+  } else {
+    badge.classList.add("hidden");
+  }
+}
+
+function renderEnvModal() {
+  const inv = envState.inventory;
+  if (!inv) return;
+  updateEnvWarnBadge(inv);
+
+  const metaEl = document.getElementById("envMetaText");
+  if (metaEl) {
+    metaEl.textContent = inv.platform + " / " + inv.arch + " · 检测于 " + fmtTime(inv.detectedAt);
+  }
+
+  // Mirrors
+  const presetEl = document.getElementById("envMirrorPreset");
+  if (presetEl && inv.config && inv.config.mirrors) {
+    presetEl.value = inv.config.mirrors.preset || "official";
+  }
+
+  // Runtime Overview Cards
+  const rtGrid = document.getElementById("envRuntimesGrid");
+  const jdksHtml = (inv.jdks || []).length
+    ? inv.jdks
+        .map(
+          (j) =>
+            '<div class="env-rt-item"><span class="badge badge-maven">JDK ' +
+            escapeHtml(j.major) +
+            '</span> <span class="mono">' +
+            escapeHtml(j.version) +
+            '</span> <span class="env-src-tag">' +
+            escapeHtml(j.source) +
+            '</span><div class="env-rt-path mono">' +
+            escapeHtml(j.javaHome) +
+            "</div></div>"
+        )
+        .join("")
+    : '<div class="env-rt-empty">未检测到本地 JDK</div>';
+
+  const buildItems = [
+    ...(inv.mavens || []).map(
+      (m) =>
+        '<div class="env-rt-item"><span class="badge badge-maven">Maven</span> <span class="mono">' +
+        escapeHtml(m.version) +
+        '</span> <span class="env-src-tag">' +
+        escapeHtml(m.source) +
+        "</span></div>"
+    ),
+    ...(inv.gradles || []).map(
+      (g) =>
+        '<div class="env-rt-item"><span class="badge badge-gradle">Gradle</span> <span class="mono">' +
+        escapeHtml(g.version) +
+        '</span> <span class="env-src-tag">' +
+        escapeHtml(g.source) +
+        "</span></div>"
+    ),
+  ].join("");
+
+  const nodesHtml = (inv.nodes || []).length
+    ? inv.nodes
+        .map(
+          (n) =>
+            '<div class="env-rt-item"><span class="badge badge-fe">Node ' +
+            escapeHtml(n.major) +
+            '</span> <span class="mono">v' +
+            escapeHtml(n.version) +
+            '</span> <span class="env-src-tag">' +
+            escapeHtml(n.source) +
+            '</span><div class="env-rt-path mono">' +
+            escapeHtml(n.nodeHome) +
+            "</div></div>"
+        )
+        .join("")
+    : '<div class="env-rt-empty">未检测到本地 Node.js</div>';
+
+  const pmHtml = (inv.packageManagers || [])
+    .map(
+      (p) =>
+        '<span class="badge ' +
+        (p.available ? "badge-pm" : "badge-dim") +
+        '">' +
+        escapeHtml(p.name) +
+        (p.available && p.version ? " " + escapeHtml(p.version) : " 未安装") +
+        "</span>"
+    )
+    .join(" ");
+
+  rtGrid.innerHTML =
+    '<div class="env-card"><div class="env-card-title">Java JDK (' +
+    (inv.jdks || []).length +
+    ")</div>" +
+    jdksHtml +
+    "</div>" +
+    '<div class="env-card"><div class="env-card-title">构建工具 (Maven / Gradle)</div>' +
+    (buildItems || '<div class="env-rt-empty">未检测到全局 Maven/Gradle（项目可使用 mvnw / gradlew）</div>') +
+    "</div>" +
+    '<div class="env-card"><div class="env-card-title">Node.js (' +
+    (inv.nodes || []).length +
+    ")</div>" +
+    nodesHtml +
+    "</div>" +
+    '<div class="env-card"><div class="env-card-title">前端包管理器</div><div class="env-pm-wrap">' +
+    pmHtml +
+    "</div></div>";
+
+  // Per-project diagnostics & runtime override controls
+  const projEl = document.getElementById("envProjectsList");
+  const projects = inv.projects || [];
+  if (!projects.length) {
+    projEl.innerHTML = '<div class="syslogs-empty">尚未导入项目，导入后可在此检测依赖并按项目切换 JDK / Node 版本。</div>';
+  } else {
+    const jdkOpts = (selected) =>
+      '<option value="">自动匹配 / 默认 JDK</option>' +
+      (inv.jdks || [])
+        .map(
+          (j) =>
+            '<option value="' +
+            escapeHtml(j.javaHome) +
+            '" ' +
+            (selected === j.javaHome ? "selected" : "") +
+            ">JDK " +
+            escapeHtml(j.major) +
+            " (" +
+            escapeHtml(j.version) +
+            ", " +
+            escapeHtml(j.source) +
+            ")</option>"
+        )
+        .join("");
+
+    const nodeOpts = (selected) =>
+      '<option value="">自动匹配 / 默认 Node</option>' +
+      (inv.nodes || [])
+        .map(
+          (n) =>
+            '<option value="' +
+            escapeHtml(n.nodeHome) +
+            '" ' +
+            (selected === n.nodeHome ? "selected" : "") +
+            ">Node v" +
+            escapeHtml(n.version) +
+            " (" +
+            escapeHtml(n.source) +
+            ")</option>"
+        )
+        .join("");
+
+    projEl.innerHTML = projects
+      .map((p) => {
+        const statusText = p.status === "ok" ? "环境正常" : p.status === "warning" ? "存在警告" : "缺少依赖";
+        const statusCls = p.status === "ok" ? "tag-ok" : p.status === "warning" ? "tag-WARN" : "tag-ERROR";
+        const reqChips = [];
+        if (p.hasJavaServices) reqChips.push("Java " + (p.requiredJavaVersion || "auto"));
+        if (p.requiredBuildTool) reqChips.push(p.requiredBuildTool + (p.hasWrapper ? " (wrapper)" : ""));
+        if (p.hasFrontendServices) reqChips.push("Node " + (p.requiredNodeVersion || "auto"));
+        if (p.requiredPackageManager) reqChips.push(p.requiredPackageManager);
+
+        const issuesHtml = (p.issues || [])
+          .map(
+            (iss) =>
+              '<div class="env-issue env-issue-' +
+              escapeHtml(iss.severity) +
+              '"><div><strong>' +
+              escapeHtml(iss.message) +
+              '</strong><div class="env-issue-hint">' +
+              escapeHtml(iss.hint) +
+              "</div></div>" +
+              (iss.installable
+                ? '<button class="btn btn-xs btn-primary" data-env-install-kind="' +
+                  escapeHtml(iss.installable.kind) +
+                  '" data-env-install-ver="' +
+                  escapeHtml(iss.installable.version) +
+                  '">一键安装</button>'
+                : "") +
+              "</div>"
+          )
+          .join("");
+
+        return (
+          '<div class="env-proj-card" data-env-proj="' +
+          escapeHtml(p.projectRoot) +
+          '">' +
+          '<div class="env-proj-head">' +
+          '<div><strong>' +
+          escapeHtml(p.projectName) +
+          '</strong> <span class="syslog-tag ' +
+          statusCls +
+          '">' +
+          statusText +
+          '</span> <span class="env-req-chips mono">' +
+          escapeHtml(reqChips.join(" · ")) +
+          "</span></div>" +
+          '<div class="env-proj-controls">' +
+          (p.hasJavaServices
+            ? '<select class="select select-sm" data-proj-jdk="' +
+              escapeHtml(p.projectRoot) +
+              '">' +
+              jdkOpts(p.selectedJavaHome) +
+              "</select>"
+            : "") +
+          (p.hasFrontendServices
+            ? '<select class="select select-sm" data-proj-node="' +
+              escapeHtml(p.projectRoot) +
+              '">' +
+              nodeOpts(p.selectedNodeHome) +
+              "</select>"
+            : "") +
+          '<button class="btn btn-xs btn-secondary" data-save-proj-env="' +
+          escapeHtml(p.projectRoot) +
+          '">应用</button>' +
+          "</div></div>" +
+          (issuesHtml ? '<div class="env-issues">' + issuesHtml + "</div>" : "") +
+          "</div>"
+        );
+      })
+      .join("");
+  }
+
+  // Install Jobs
+  const jobsEl = document.getElementById("envInstallJobs");
+  const jobs = inv.installJobs || [];
+  if (!jobs.length) {
+    jobsEl.innerHTML = "";
+    jobsEl.classList.add("hidden");
+  } else {
+    jobsEl.classList.remove("hidden");
+    jobsEl.innerHTML =
+      '<div class="env-section-label">安装任务进度</div>' +
+      jobs
+        .slice(0, 6)
+        .map(
+          (j) =>
+            '<div class="env-job-row"><span class="badge">' +
+            escapeHtml(j.kind.toUpperCase() + " " + j.version) +
+            '</span> <span class="syslog-tag ' +
+            (j.status === "done" ? "tag-ok" : j.status === "failed" ? "tag-ERROR" : "tag-INFO") +
+            '">' +
+            escapeHtml(j.status) +
+            '</span> <span class="flex-1">' +
+            escapeHtml(j.message) +
+            '</span> <span class="mono">' +
+            escapeHtml(j.progress) +
+            "%</span></div>"
+        )
+        .join("");
+  }
+}
+
+async function loadEnvInventory(refresh = false) {
+  try {
+    envState.loading = true;
+    const inv = await api("/api/env" + (refresh ? "?refresh=1" : ""));
+    envState.inventory = inv;
+    renderEnvModal();
+  } catch (e) {
+    showToast("加载运行环境失败: " + e.message, 4000);
+  } finally {
+    envState.loading = false;
+  }
+}
+
+function openEnvModal() {
+  document.getElementById("envModal").classList.remove("hidden");
+  void loadEnvInventory(false);
+}
+
+function closeEnvModal() {
+  document.getElementById("envModal").classList.add("hidden");
+}
+
+async function triggerEnvInstall(kind, version) {
+  try {
+    const res = await api("/api/env/install", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind, version }),
+    });
+    showToast("已开始下载并安装 " + kind.toUpperCase() + " " + version);
+    if (envState.inventory && res.job) {
+      envState.inventory.installJobs = [res.job, ...(envState.inventory.installJobs || [])];
+      renderEnvModal();
+    }
+  } catch (e) {
+    showToast("触发安装失败: " + e.message, 4000);
+  }
+}
+
+document.getElementById("btnOpenEnv").addEventListener("click", openEnvModal);
+document.getElementById("btnCloseEnv").addEventListener("click", closeEnvModal);
+document.getElementById("envModal").addEventListener("click", (ev) => {
+  if (ev.target.id === "envModal") closeEnvModal();
+});
+document.getElementById("btnRefreshEnv").addEventListener("click", () => {
+  showToast("正在重新扫描本机 JDK / Maven / Node...");
+  void loadEnvInventory(true);
+});
+document.getElementById("btnSaveMirror").addEventListener("click", async () => {
+  const preset = document.getElementById("envMirrorPreset").value;
+  try {
+    await api("/api/env/config", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mirrors: { preset } }),
+    });
+    showToast("已切换镜像源为：" + (preset === "china" ? "国内镜像源" : "官方源"));
+    void loadEnvInventory(false);
+  } catch (e) {
+    showToast("保存镜像源失败: " + e.message, 4000);
+  }
+});
+document.getElementById("envModal").addEventListener("click", async (ev) => {
+  const installBtn = ev.target.closest("[data-env-install-kind]");
+  if (installBtn) {
+    await triggerEnvInstall(
+      installBtn.getAttribute("data-env-install-kind"),
+      installBtn.getAttribute("data-env-install-ver")
+    );
+    return;
+  }
+  const saveProjBtn = ev.target.closest("[data-save-proj-env]");
+  if (saveProjBtn) {
+    const projectRoot = saveProjBtn.getAttribute("data-save-proj-env");
+    const card = saveProjBtn.closest(".env-proj-card");
+    const jdkSel = card ? card.querySelector("[data-proj-jdk]") : null;
+    const nodeSel = card ? card.querySelector("[data-proj-node]") : null;
+    const override = {};
+    if (jdkSel && jdkSel.value) override.javaHome = jdkSel.value;
+    if (nodeSel && nodeSel.value) override.nodeHome = nodeSel.value;
+    await api("/api/env/config", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: {
+          projectRoot,
+          override: Object.keys(override).length ? override : null,
+        },
+      }),
+    });
+    showToast("已保存项目运行环境配置");
+    void loadEnvInventory(false);
+  }
+});
+
+setTimeout(() => void loadEnvInventory(false), 500);
+
 window.openImportModal = openImportModal;
 if (window.__INITIAL_STATE__) {
   state.projects = window.__INITIAL_STATE__.projects || [];
@@ -1335,6 +1735,9 @@ if (window.__INITIAL_STATE__) {
   refreshAll();
 }
 const qsInit = new URLSearchParams(location.search);
+if (qsInit.has("openEnv")) {
+  openEnvModal();
+}
 if (qsInit.has("openSysLogs")) {
   openSysLogsModal(qsInit.get("sysTab") === "agent" ? "agent" : "system");
 }

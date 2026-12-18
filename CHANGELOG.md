@@ -13,6 +13,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
   - 桌面 UI 捕获前端错误、Promise 拒绝与接口请求失败并上报；Tauri 壳层将启动与 Daemon 拉起相关事件写入系统日志（Daemon 已运行时经 HTTP 上报）。
   - 新增 API：`GET /api/system-logs`、`GET /api/system-logs/agent-calls`、`GET /api/system-logs/stream`（SSE）、`GET /api/system-logs/download`、`POST /api/system-logs/clear`、`POST /api/system-logs/report`、`POST /api/system-logs/agent-call`。
   - 桌面端新增「系统日志」入口（含 ERROR 角标）与「系统日志与 Agent 调用记录」面板（筛选、实时更新、导出、清空、复制排查信息）。
+- **项目运行环境依赖管理**：
+  - 新增 `src/runtime/envManager.ts`：自动探测本机 JDK / Maven / Gradle / Node.js / `npm`/`pnpm`/`yarn`/`bun`，提取项目 `pom.xml`/`build.gradle`/`.nvmrc`/`package.json` 版本与包管理器要求。
+  - 支持按全局/项目/服务多版本切换（持久化至 `<stateDir>/env-config.json`）、启动前依赖预检、官方源/国内镜像源切换，以及一键托管安装 Adoptium JDK / Maven / Node.js（支持 SSE 进度推送）。
+  - 新增 API：`GET /api/env`、`POST /api/env/config`、`POST /api/env/install`、`GET /api/env/install-jobs`，新增第 7 个 MCP 工具 `check_environment`，桌面端新增「运行环境管理」弹窗与异常角标。
+- **前端项目支持与全栈统一纳管**：
+  - 新增 `src/discovery/frontendDiscovery.ts`：自动发现独立前端仓库、Monorepo（`pnpm-workspace.yaml` / `workspaces`）与 Java + 前端混合项目（Vite / Next.js / Nuxt / Vue CLI / CRA / Angular / Webpack 等），自动推断端口、脚本与 Node 版本要求。
+  - `ServiceManager`、`errorParser.ts` 与桌面 UI 全面统一支持前端服务启停、脚本切换、就绪与 HTTP 健康检查以及 JS/TS/Vite 报错堆栈聚合。
 
 ## [0.2.0] - 2026-12-18
 

@@ -1,6 +1,6 @@
 # spring-boot-mcp
 
-面向 AI Coding Agent（Cursor、Claude Code 等）的 **本地多微服务 Spring Boot 服务管理与调试 MCP Server + 低内存可视化桌面控制台**。
+面向 AI Coding Agent（Cursor、Claude Code 等）的 **本地多微服务 Spring Boot + 前端全栈服务管理、运行环境依赖管理与调试 MCP Server + 低内存可视化桌面控制台**。
 
 采用 **「常驻 Daemon + 极简 MCP 层 + 零框架桌面端 / Tauri v2 双平台原生壳」** 架构，专为本地多微服务开发联调设计，全面支持 **macOS (Apple Silicon / Intel) 与 Windows**（同时兼容 Linux）。
 
@@ -29,7 +29,7 @@
 - **Java 异常堆栈聚合**：自动把多行 `Exception`、`\tat ...` 和 `Caused by:` 聚合成去重后的异常卡片，统计出现次数并高亮提取底层 `Root Cause`。
 
 ### 4. AI 专属 MCP 能力
-- **6 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）和 `check_health`。
+- **7 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health` 和 `check_environment`。
 - **低 Token 排查**：返回结构化 `errorSummary` 与同名服务消歧提示，便于 AI 自主启停服务与定位根因。
 - **常驻轻量化 Daemon**：MCP 客户端退出或重启时，后台受管微服务保持运行。
 
@@ -48,6 +48,15 @@
 - **Agent 调用审计日志**：每次 MCP 工具调用（`list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`、`check_health`）都会记录调用方（MCP clientInfo 或 `SPRING_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.spring-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。
 - **桌面 UI 与 Tauri 异常上报**：前端捕获 `window.error`、`unhandledrejection` 以及接口请求失败（非 2xx / 网络错误，带递归保护），Tauri 壳层把启动、Node 解析、Daemon 拉起失败等写入同一系统日志，统一通过 `POST /api/system-logs/report` 汇总。
 - **系统日志查看入口**：桌面端顶栏「系统日志」按钮（有 ERROR 时显示红色计数角标）打开「系统日志与 Agent 调用记录」面板，含「软件运行日志」（来源/级别/关键词筛选、展开堆栈与 Meta、实时更新）与「Agent 调用记录」（工具/状态筛选、耗时与统计）两个标签，支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
+
+### 8. 项目运行环境依赖管理
+- **本地环境自动探测**：自动扫描本机 JDK（`JAVA_HOME`、`PATH`、SDKMAN、macOS/Linux/Windows 标准安装目录与托管目录）、Maven、Gradle、Node.js（`PATH`、nvm、fnm、Volta 与托管目录）以及 `npm`/`pnpm`/`yarn`/`bun`；自动提取 `pom.xml`/`build.gradle` 要求的 Java 版本与 `.nvmrc`/`package.json` 要求的 Node 版本和包管理器。
+- **多版本按项目/服务切换与启动预检**：支持在桌面端或 `~/.spring-mcp/env-config.json` 为全局、单个项目或单个服务指定 JDK / Maven / Gradle / Node 版本（优先级：服务覆盖 > 项目覆盖 > `.spring-mcp.yaml` > 自动匹配 > 全局默认 > 系统 PATH）；启动前执行预检，缺失依赖时给出明确安装引导。
+- **镜像源配置与一键托管安装**：内置官方源与国内镜像源（清华 / 阿里云 / npmmirror）预设，支持一键下载安装托管版 Adoptium Temurin JDK（17 / 21 等）、Apache Maven 与 Node.js LTS 至 `~/.spring-mcp/runtimes/`，并通过 SSE 实时推送安装进度。
+
+### 9. 前端项目支持与全栈统一纳管
+- **前端与 Monorepo 自动发现**：自动识别独立前端仓库、`pnpm-workspace.yaml` / `package.json#workspaces` Monorepo 以及 Java + 前端混合全栈项目，支持 Vite、Next.js、Nuxt、Vue CLI、CRA、Angular、Webpack、Astro、SvelteKit 等框架，自动推断包管理器、可运行脚本（`dev`/`start`/`serve`/`preview`）与监听端口。
+- **全栈统一启停、日志与健康检查**：前端应用与 Spring Boot 微服务在同一项目分组下统一展示与联调，支持脚本切换、就绪检测、外部进程识别、HTTP 健康检查以及 JS/TS/Vite/Webpack 报错堆栈聚合；全部 7 个 MCP 工具均支持统一控制前后端服务。
 
 ---
 
@@ -97,7 +106,7 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 
 ---
 
-## 暴露的 6 个 MCP 工具
+## 暴露的 7 个 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -106,7 +115,8 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `stop_service` | 按进程树安全停止受管服务（拒绝停止外部进程） |
 | `restart_service` | 安全重启受管服务 |
 | `get_logs` | 按条件检索日志（`lines`、`level`、`keyword`、`startupOnly`、`errorsOnly`），同时返回结构化 `errorSummary` 异常摘要 |
-| `check_health` | 检查进程存活、TCP 端口监听与 Actuator `/health` 状态 |
+| `check_health` | 检查进程存活、TCP 端口监听与 Actuator `/health`（或前端服务 HTTP 根路径）状态 |
+| `check_environment` | 探测本机 JDK / Maven / Gradle / Node / 包管理器、镜像源配置与各项目依赖缺失/版本不匹配诊断 |
 
 ---
 
@@ -128,6 +138,10 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `POST /api/system-logs/clear` | 清空日志，`{ "kind": "system" \| "agent" \| "all" }` |
 | `POST /api/system-logs/report` | UI / Tauri / MCP 上报结构化日志 `{ source, level, event, message, stack?, meta? }` |
 | `POST /api/system-logs/agent-call` | MCP 进程上报一次工具调用审计记录 |
+| `GET /api/env`（`?refresh=1`） | 获取本机已探测运行时清单、镜像配置、各项目依赖诊断及安装任务 |
+| `POST /api/env/config` | 保存镜像源预设及全局/项目/服务级 JDK、Maven、Gradle、Node 版本覆盖 |
+| `POST /api/env/install` | 触发一键托管安装（`{ "kind": "jdk" \| "maven" \| "node", "version": "..." }`） |
+| `GET /api/env/install-jobs` | 查询当前及历史运行环境安装任务进度 |
 
 ---
 

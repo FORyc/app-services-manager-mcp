@@ -252,7 +252,11 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
       profile: z
         .string()
         .optional()
-        .describe("Spring active profile (e.g. dev, local)."),
+        .describe("Spring active profile (e.g. dev, local), or frontend npm script name."),
+      script: z
+        .string()
+        .optional()
+        .describe("Frontend package.json script to run (e.g. dev, start, preview)."),
       debug: z
         .boolean()
         .optional()
@@ -291,6 +295,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           projectRoot,
           serviceName,
           profile: args.profile,
+          script: args.script,
           debug: args.debug,
           debugPort: args.debugPort,
           buildUpstream: args.buildUpstream,
@@ -349,7 +354,8 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         .string()
         .optional()
         .describe("Project root path (optional if a single default project is configured)."),
-      profile: z.string().optional().describe("Spring active profile."),
+      profile: z.string().optional().describe("Spring active profile or frontend script."),
+      script: z.string().optional().describe("Frontend package.json script to run."),
       debug: z.boolean().optional().describe("Enable JDWP remote debugging."),
       debugPort: z.number().int().min(1).max(65535).optional().describe("Explicit JDWP debug port."),
       buildUpstream: z
@@ -366,6 +372,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           projectRoot,
           serviceName,
           profile: args.profile,
+          script: args.script,
           debug: args.debug,
           debugPort: args.debugPort,
           buildUpstream: args.buildUpstream,
@@ -488,6 +495,60 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         const { projectRoot, serviceName } = await resolveTarget(args);
         const result = await client.checkHealth(projectRoot, serviceName);
         return formatJsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 7. check_environment
+  server.tool(
+    "check_environment",
+    "Inspect local development runtimes (JDKs, Maven, Gradle, Node.js, npm/pnpm/yarn/bun), mirror configuration, and per-project missing dependencies or version mismatches with actionable install hints.",
+    {
+      refresh: z
+        .boolean()
+        .optional()
+        .describe("Force re-scanning local JDK/Maven/Gradle/Node runtimes instead of using cached inventory."),
+      project: z
+        .string()
+        .optional()
+        .describe("Optional project filter (projectName or project root path)."),
+    },
+    async ({ refresh, project }) => {
+      try {
+        await ensureDefaultProjectsRegistered();
+        const inv = await client.getEnvironment(Boolean(refresh));
+        const projects = project
+          ? inv.projects.filter(
+              (p) =>
+                p.projectName === project ||
+                path.resolve(p.projectRoot) === path.resolve(project)
+            )
+          : inv.projects;
+        const missingCount = projects.reduce(
+          (acc, p) => acc + p.issues.filter((i) => i.severity === "missing").length,
+          0
+        );
+        return formatJsonResult({
+          platform: inv.platform,
+          arch: inv.arch,
+          detectedAt: inv.detectedAt,
+          summary: {
+            jdkCount: inv.jdks.length,
+            mavenCount: inv.mavens.length,
+            gradleCount: inv.gradles.length,
+            nodeCount: inv.nodes.length,
+            missingIssueCount: missingCount,
+          },
+          jdks: inv.jdks.map((j) => ({ major: j.major, version: j.version, vendor: j.vendor, javaHome: j.javaHome, source: j.source })),
+          mavens: inv.mavens,
+          gradles: inv.gradles,
+          nodes: inv.nodes.map((n) => ({ major: n.major, version: n.version, nodeHome: n.nodeHome, source: n.source })),
+          packageManagers: inv.packageManagers,
+          mirrors: inv.config.mirrors,
+          projects,
+        });
       } catch (err) {
         return formatErrorResult(err);
       }
