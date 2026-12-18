@@ -6,6 +6,45 @@
 
 ---
 
+## 功能列表
+
+> 当前版本：`v0.2.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+
+### 1. 项目导入与多项目隔离
+- **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
+- **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`，复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量和工作目录（优先级：`.spring-mcp.yaml` > IDEA 配置 > 配置文件）。
+- **多项目严格隔离**：支持同时导入多个项目并自定义项目别名，不同项目中的同名服务以 `项目名/服务名` 严格区分，互不串扰。
+- **配置共享持久化**：桌面端导入或移除的项目保存在 `~/.spring-mcp/projects.json`，MCP Server 实时同步。
+
+### 2. 服务生命周期与调试控制
+- **启停与重启**：支持单个服务的启动、停止、重启，并可在启动时切换 Spring Profile。
+- **外部进程识别**：通过端口探测与 `jps` 自动识别已在 IDEA 或命令行手动启动的服务，防止重复启动与误杀外部进程。
+- **跨平台进程树清理**：停止服务时在 macOS/Linux 清理整棵进程组、在 Windows 使用 `taskkill /T /F`，避免残留僵尸 Java 进程。
+- **一键 Debug 模式**：支持携带 JDWP 远程调试端口启动服务。
+- **编译与健康检查**：支持启动前自动编译 Maven 上游依赖模块、监听启动就绪信号，并支持调用 Spring Boot Actuator `/health` 做健康检查。
+
+### 3. 日志管理与异常排查
+- **滚动持久化落盘**：每个服务日志按 `~/.spring-mcp/logs/<项目名>/<服务名>/current.log` 自动落盘（单文件默认 5 MB、保留 3 份轮转），支持一键导出 `.log`、复制和清空。
+- **实时流式查看**：桌面端通过 SSE 实时推送日志，支持按日志级别、关键词、正则表达式筛选、仅看启动日志以及暂停/恢复自动滚动。
+- **Java 异常堆栈聚合**：自动把多行 `Exception`、`\tat ...` 和 `Caused by:` 聚合成去重后的异常卡片，统计出现次数并高亮提取底层 `Root Cause`。
+
+### 4. AI 专属 MCP 能力
+- **6 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）和 `check_health`。
+- **低 Token 排查**：返回结构化 `errorSummary` 与同名服务消歧提示，便于 AI 自主启停服务与定位根因。
+- **常驻轻量化 Daemon**：MCP 客户端退出或重启时，后台受管微服务保持运行。
+
+### 5. 极低内存跨平台桌面端
+- **macOS & Windows 双端支持**：基于 Tauri v2 打包（macOS `.dmg` / `.app`、Windows `.exe` / `.msi`），亦可通过 `spring-mcp ui` 独立窗口启动。
+- **超低内存占用**：零框架原生前端（约 44 KB），Daemon + UI 总内存约 40~80 MB RSS。
+- **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控、一键复制 MCP 配置。
+
+### 6. 版本与更新管理
+- **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP 与 Tauri 桌面端所有配置文件的版本号。
+- **应用内更新检查**：桌面端内置版本与更新管理弹窗，支持配置 GitHub 仓库、自动比对 GitHub Releases 新版本与查看更新说明。
+- **自动发版流水线**：内置 GitHub Actions 配置，推送 `v*` 标签即可自动构建 macOS（Apple Silicon + Intel）与 Windows（x64）安装包并发布到 Releases。
+
+---
+
 ## 核心特性
 
 1. **优先适配 IntelliJ IDEA 服务配置（`.idea`）**
