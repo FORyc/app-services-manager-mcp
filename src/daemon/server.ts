@@ -333,6 +333,33 @@ export class DaemonServer {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/resolve") {
+        const body = await readJsonBody<{ serviceName?: string; project?: string; projectRoot?: string }>(req);
+        if (!body.serviceName) {
+          sendJson(res, 400, { error: "serviceName is required" });
+          return;
+        }
+        const ref = await this.manager.resolveServiceRef({
+          serviceName: body.serviceName,
+          project: body.project,
+          projectRoot: body.projectRoot,
+        });
+        sendJson(res, 200, ref);
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/projects") {
+        const body = await readJsonBody<{ path?: string; projectRoot?: string; project?: string; alias?: string }>(req);
+        const target = body.path || body.projectRoot || body.project;
+        if (!target) {
+          sendJson(res, 400, { error: "path (projectRoot / project) is required" });
+          return;
+        }
+        const summary = await this.manager.setProjectAlias(target, body.alias);
+        sendJson(res, 200, { project: summary });
+        return;
+      }
+
       // Legacy / Core MCP Daemon APIs (kept 100% compatible)
       if (method === "GET" && pathname === "/projects") {
         sendJson(res, 200, { projects: this.manager.getRegisteredProjects() });

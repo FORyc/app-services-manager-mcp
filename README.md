@@ -27,6 +27,26 @@
 
 ---
 
+
+## 多项目隔离与按项目展示
+
+可以同时导入多个项目，不同项目里的同名服务（例如 `mall-cloud/user-service` 与 `crm-platform/user-service`）会被完全区分开：
+
+- **唯一项目名 `projectName`**：优先使用导入时填写的「项目别名」；未填时使用文件夹名。若两个项目文件夹同名且都没有别名，会按导入顺序自动区分成 `demo-app`、`demo-app-2`。别名会持久化到 `~/.spring-mcp/projects.json`，也可以通过 `PATCH /api/projects`（`{ "path": "...", "alias": "..." }`）修改；与其他项目冲突的别名会被拒绝。
+- **复合服务 ID `serviceId`**：每个服务都会带上 `projectName`、`projectRoot` 和 `serviceId = <projectName>/<serviceName>`。进程、日志缓冲、健康检查和 SSE 事件都按 `<项目绝对路径>::<服务名>` 作为内部键，不会互相串。
+- **MCP 调用定位规则**：
+  1. 传了 `project`（项目名、别名或项目路径；`projectRoot` 仍然兼容）时，只在该项目内查找；
+  2. 否则如果 `serviceName` 是 `<projectName>/<serviceName>` 形式的完整 serviceId，就精确定位到该项目；
+  3. 否则在所有已注册项目中查找：只匹配到 1 个就使用它；匹配到多个时返回明确的歧义错误并列出所有 serviceId，**不会猜测**。
+- **桌面端**：在「全部项目」视图中，服务按项目分组展示，每个项目分组都可以折叠，并显示「运行中 / 总数」、重新扫描和移除项目；日志抽屉标题显示 `项目名 / 服务名`。导入弹窗新增「项目别名（可选）」。
+
+```text
+start_service  { "serviceName": "mall-cloud/user-service" }
+get_logs       { "project": "crm-platform", "serviceName": "user-service" }
+```
+
+---
+
 ## 暴露的 6 个 MCP 工具
 
 | 工具名 | 作用 |

@@ -6,6 +6,8 @@ import type {
   DaemonStateFile,
   HealthCheckResult,
   LogQueryOptions,
+  ProjectSummary,
+  ResolvedServiceRef,
   LogQueryResult,
   ServiceRuntimeInfo,
   StartServiceOptions,
@@ -159,6 +161,19 @@ export class DaemonClient {
   public async getProjects(): Promise<string[]> {
     const res = await this.requestJson<{ projects: string[] }>("GET", "/projects");
     return res.projects;
+  }
+
+  public async getProjectSummaries(): Promise<ProjectSummary[]> {
+    const res = await this.requestJson<{ projects: ProjectSummary[] }>("GET", "/api/projects");
+    return res.projects;
+  }
+
+  public async resolveService(input: {
+    serviceName: string;
+    project?: string;
+    projectRoot?: string;
+  }): Promise<ResolvedServiceRef> {
+    return this.requestJson<ResolvedServiceRef>("POST", "/api/resolve", input);
   }
 
   public async listServices(projectRoot?: string): Promise<ServiceRuntimeInfo[]> {

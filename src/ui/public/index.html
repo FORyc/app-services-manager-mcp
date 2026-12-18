@@ -142,6 +142,10 @@
           <input type="text" id="importPathInput" class="input flex-1 mono" placeholder="输入或选择项目根目录路径，如 D:\project\mall-cloud" />
           <button class="btn btn-primary" id="btnSubmitImport">导入</button>
         </div>
+        <div class="import-row">
+          <label class="alias-label" for="importAliasInput">项目别名（可选）</label>
+          <input type="text" id="importAliasInput" class="input flex-1" placeholder="例如 mall-cloud；留空则使用文件夹名，重名时自动加 -2 区分" />
+        </div>
         <div class="import-feedback hidden" id="importFeedback"></div>
 
         <div class="browser-box">

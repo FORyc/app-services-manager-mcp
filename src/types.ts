@@ -86,6 +86,10 @@ export interface ExternalProcessInfo {
 
 export interface ServiceRuntimeInfo {
   name: string;
+  /** Unique display/lookup name of the owning project (alias or auto-disambiguated folder name) */
+  projectName: string;
+  /** Composite identity "${projectName}/${name}" — unique across all registered projects */
+  serviceId: string;
   projectRoot: string;
   modulePath: string;
   buildTool: BuildTool;
@@ -133,6 +137,8 @@ export interface StartServiceResult {
 
 export interface StopServiceResult {
   serviceName: string;
+  projectName?: string;
+  serviceId?: string;
   projectRoot: string;
   stopped: boolean;
   previousStatus: ServiceStatus;
@@ -150,6 +156,8 @@ export interface LogQueryOptions {
 
 export interface LogQueryResult {
   serviceName: string;
+  projectName?: string;
+  serviceId?: string;
   projectRoot: string;
   totalBuffered: number;
   matchedCount: number;
@@ -158,6 +166,8 @@ export interface LogQueryResult {
 
 export interface HealthCheckResult {
   serviceName: string;
+  projectName?: string;
+  serviceId?: string;
   projectRoot: string;
   status: ServiceStatus;
   pid?: number;
@@ -191,7 +201,10 @@ export interface ProjectRegistryFile {
 
 export interface ProjectSummary {
   path: string;
+  projectRoot: string;
   alias?: string;
+  /** Unique project name (alias or auto-disambiguated folder basename) */
+  projectName: string;
   name: string;
   addedAt: string;
   totalServices: number;
@@ -251,9 +264,25 @@ export type DaemonEvent =
       type: "service_status";
       timestamp: string;
       projectRoot: string;
+      projectName?: string;
       serviceName: string;
+      serviceId?: string;
       status: ServiceStatus;
       pid?: number;
       port?: number;
     }
   | { type: "daemon_stats"; timestamp: string; stats: DaemonStats };
+
+export interface ProjectIdentity {
+  projectRoot: string;
+  projectName: string;
+  alias?: string;
+  addedAt?: string;
+}
+
+export interface ResolvedServiceRef {
+  projectRoot: string;
+  projectName: string;
+  serviceName: string;
+  serviceId: string;
+}

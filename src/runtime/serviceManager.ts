@@ -7,7 +7,9 @@ import type {
   HealthCheckResult,
   LogQueryOptions,
   LogQueryResult,
+  ProjectIdentity,
   ProjectSummary,
+  ResolvedServiceRef,
   ServiceRuntimeInfo,
   ServiceStatus,
   StartServiceOptions,
@@ -16,7 +18,7 @@ import type {
 } from "../types.js";
 import { discoverServices } from "../discovery/scanner.js";
 import { RingLogBuffer } from "./logBuffer.js";
-import { ProjectRegistry } from "./projectRegistry.js";
+import { ProjectRegistry, computeProjectNames, normalizeAlias } from "./projectRegistry.js";
 import {
   isProcessAlive,
   isWindows,
@@ -51,7 +53,9 @@ interface ManagedInstance {
 export interface ServiceManagerCallbacks {
   onStatusChange?: (info: {
     projectRoot: string;
+    projectName?: string;
     serviceName: string;
+    serviceId?: string;
     status: ServiceStatus;
     pid?: number;
     port?: number;
@@ -105,9 +109,12 @@ export class ServiceManager {
   }
 
   private emitStatus(inst: ManagedInstance): void {
+    const projectName = this.getProjectName(inst.service.projectRoot);
     this.callbacks.onStatusChange?.({
       projectRoot: inst.service.projectRoot,
+      projectName,
       serviceName: inst.service.name,
+      serviceId: `${projectName}/${inst.service.name}`,
       status: inst.status,
       pid: inst.pid,
       port: inst.service.port,
@@ -148,9 +155,17 @@ export class ServiceManager {
       throw new Error(`Path is not a directory: ${resolved}`);
     }
 
+    const normalizedAlias = normalizeAlias(alias);
+    if (normalizedAlias) {
+      const conflict = await this.aliasConflict(normalizedAlias, resolved);
+      if (conflict) {
+        throw new Error(`Alias "${normalizedAlias}" conflicts with existing project "${conflict}". Choose a unique alias.`);
+      }
+    }
+
     this.registeredProjects.add(resolved);
     if (this.registry) {
-      await this.registry.add(resolved, alias);
+      await this.registry.add(resolved, normalizedAlias);
     }
 
     const services = await this.listServices(resolved);
@@ -158,8 +173,10 @@ export class ServiceManager {
     const summary =
       summaries.find((s) => s.path === resolved) ?? {
         path: resolved,
-        alias,
-        name: alias || path.basename(resolved),
+        alias: normalizedAlias,
+        projectRoot: resolved,
+        projectName: this.getProjectName(resolved),
+        name: this.getProjectName(resolved),
         addedAt: new Date().toISOString(),
         totalServices: services.length,
         running: 0,
@@ -239,13 +256,203 @@ export class ServiceManager {
     return Array.from(this.registeredProjects);
   }
 
+  /** Ordered list of registered projects (persisted order first, then session-only ones). */
+  private orderedProjectPaths(): string[] {
+    const ordered: string[] = [];
+    if (this.registry) {
+      for (const item of this.registry.list()) {
+        const p = path.resolve(item.path);
+        if (this.registeredProjects.has(p) && !ordered.includes(p)) ordered.push(p);
+      }
+    }
+    for (const p of this.registeredProjects) {
+      if (!ordered.includes(p)) ordered.push(p);
+    }
+    return ordered;
+  }
+
+  private getProjectNameMap(): Map<string, string> {
+    return computeProjectNames(
+      this.orderedProjectPaths().map((p) => ({ path: p, alias: this.registry?.get(p)?.alias }))
+    );
+  }
+
+  public getProjectName(projectRoot: string): string {
+    const resolved = path.resolve(projectRoot);
+    return this.getProjectNameMap().get(resolved) ?? path.basename(resolved);
+  }
+
+  public listProjectIdentities(): ProjectIdentity[] {
+    const names = this.getProjectNameMap();
+    return this.orderedProjectPaths().map((p) => {
+      const meta = this.registry?.get(p);
+      return {
+        projectRoot: p,
+        projectName: names.get(p) ?? path.basename(p),
+        alias: meta?.alias,
+        addedAt: meta?.addedAt,
+      };
+    });
+  }
+
+  /**
+   * Resolve a project reference: absolute/relative path, unique projectName, or alias.
+   */
+  public resolveProjectRef(ref: string): string {
+    const raw = ref.trim();
+    if (!raw) throw new Error("Project reference is empty");
+    const identities = this.listProjectIdentities();
+    const lower = raw.toLowerCase();
+    const byName = identities.filter((p) => p.projectName.toLowerCase() === lower);
+    if (byName.length === 1) return byName[0].projectRoot;
+
+    const resolved = path.resolve(raw);
+    if (this.registeredProjects.has(resolved)) return resolved;
+
+    const looksLikePath = /[\\/]/.test(raw) || path.isAbsolute(raw);
+    if (looksLikePath) return resolved;
+
+    const byAlias = identities.filter((p) => (p.alias ?? "").toLowerCase() === lower);
+    if (byAlias.length === 1) return byAlias[0].projectRoot;
+
+    const known = identities.map((p) => `${p.projectName} (${p.projectRoot})`).join(", ") || "(none)";
+    throw new Error(`Unknown project "${raw}". Registered projects: ${known}`);
+  }
+
+  private async aliasConflict(alias: string, exceptRoot: string): Promise<string | undefined> {
+    const lower = alias.toLowerCase();
+    for (const id of this.listProjectIdentities()) {
+      if (id.projectRoot === exceptRoot) continue;
+      if (
+        id.projectName.toLowerCase() === lower ||
+        (id.alias ?? "").toLowerCase() === lower ||
+        path.basename(id.projectRoot).toLowerCase() === lower
+      ) {
+        return id.projectName;
+      }
+    }
+    return undefined;
+  }
+
+  /** Rename a project's alias (empty string clears it). Rejects aliases that collide with another project. */
+  public async setProjectAlias(
+    projectRef: string,
+    alias: string | undefined
+  ): Promise<ProjectSummary> {
+    const resolved = this.resolveProjectRef(projectRef);
+    const normalized = normalizeAlias(alias);
+    if (normalized) {
+      const conflict = await this.aliasConflict(normalized, resolved);
+      if (conflict) {
+        throw new Error(`Alias "${normalized}" conflicts with existing project "${conflict}". Choose a unique alias.`);
+      }
+    }
+    this.registeredProjects.add(resolved);
+    if (this.registry) await this.registry.setAlias(resolved, normalized);
+    this.emitProjects();
+    const summaries = await this.getProjectSummaries();
+    const found = summaries.find((s) => s.path === resolved);
+    if (!found) throw new Error(`Project not found: ${resolved}`);
+    return found;
+  }
+
+  /**
+   * Resolve a service reference across projects.
+   * 1. If project / projectRoot is given, resolve strictly inside that project.
+   * 2. Else if serviceName is "<projectName>/<name>", resolve strictly to that project.
+   * 3. Else search all registered projects; error if ambiguous.
+   */
+  public async resolveServiceRef(input: {
+    serviceName: string;
+    project?: string;
+    projectRoot?: string;
+  }): Promise<ResolvedServiceRef> {
+    const rawName = (input.serviceName ?? "").trim();
+    if (!rawName) throw new Error("serviceName is required");
+    const projectRef = (input.project ?? input.projectRoot ?? "").trim();
+    const identities = this.listProjectIdentities();
+
+    const findInProject = async (projectRoot: string, name: string): Promise<ResolvedServiceRef> => {
+      this.registeredProjects.add(projectRoot);
+      const { services } = await discoverServices(projectRoot);
+      this.discoveryCache.set(projectRoot, services);
+      const projectName = this.getProjectName(projectRoot);
+      let match = services.find((s) => s.name === name);
+      if (!match && name.startsWith(projectName + "/")) {
+        match = services.find((s) => s.name === name.slice(projectName.length + 1));
+      }
+      if (!match) {
+        const available = services.map((s) => `${projectName}/${s.name}`).join(", ") || "(none)";
+        throw new Error(
+          `Service "${name}" not found in project "${projectName}" (${projectRoot}). Available: ${available}`
+        );
+      }
+      return {
+        projectRoot,
+        projectName,
+        serviceName: match.name,
+        serviceId: `${projectName}/${match.name}`,
+      };
+    };
+
+    if (projectRef) {
+      const projectRoot = this.resolveProjectRef(projectRef);
+      return findInProject(projectRoot, rawName);
+    }
+
+    // "<projectName>/<name>" — match the longest projectName prefix
+    const prefixMatches = identities
+      .filter((p) => rawName.toLowerCase().startsWith(p.projectName.toLowerCase() + "/"))
+      .sort((a, b) => b.projectName.length - a.projectName.length);
+    if (prefixMatches.length > 0) {
+      const proj = prefixMatches[0];
+      const rest = rawName.slice(proj.projectName.length + 1);
+      return findInProject(proj.projectRoot, rest);
+    }
+
+    // Bare name: search across all registered projects
+    const matches: ResolvedServiceRef[] = [];
+    for (const proj of identities) {
+      let services: DiscoveredService[] = [];
+      try {
+        const discovered = await discoverServices(proj.projectRoot);
+        services = discovered.services;
+        this.discoveryCache.set(proj.projectRoot, services);
+      } catch {
+        continue;
+      }
+      for (const s of services) {
+        if (s.name === rawName) {
+          matches.push({
+            projectRoot: proj.projectRoot,
+            projectName: proj.projectName,
+            serviceName: s.name,
+            serviceId: `${proj.projectName}/${s.name}`,
+          });
+        }
+      }
+    }
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const ids = matches.map((m) => m.serviceId).join(", ");
+      throw new Error(
+        `Ambiguous service name "${rawName}" found in multiple projects: ${ids}. Please specify "project" or pass the full serviceId.`
+      );
+    }
+    throw new Error(
+      `Service "${rawName}" not found in any registered project. Use list_services to see available serviceIds.`
+    );
+  }
+
   public async getProjectSummaries(): Promise<ProjectSummary[]> {
     const projects = this.getRegisteredProjects();
     const jpsCache = await scanJpsProcesses();
     const summaries: ProjectSummary[] = [];
 
+    const nameMap = this.getProjectNameMap();
     for (const projPath of projects) {
       const meta = this.registry?.get(projPath);
+      const projectName = nameMap.get(projPath) ?? path.basename(projPath);
       let services: ServiceRuntimeInfo[] = [];
       try {
         const { services: discovered } = await discoverServices(projPath);
@@ -260,8 +467,10 @@ export class ServiceManager {
       const buildTools = Array.from(new Set(services.map((s) => s.buildTool))) as BuildTool[];
       summaries.push({
         path: projPath,
+        projectRoot: projPath,
         alias: meta?.alias,
-        name: meta?.alias || path.basename(projPath),
+        projectName,
+        name: projectName,
         addedAt: meta?.addedAt ?? new Date().toISOString(),
         totalServices: services.length,
         running: services.filter((s) => s.status === "running").length,
@@ -370,6 +579,19 @@ export class ServiceManager {
     return found;
   }
 
+  /** Fill projectName / serviceId on runtime views using the current unique project names. */
+  public attachProjectIdentity<T extends { projectRoot: string; name?: string; serviceName?: string }>(
+    items: T[]
+  ): Array<T & { projectName: string; serviceId: string }> {
+    const names = this.getProjectNameMap();
+    return items.map((item) => {
+      const rootPath = path.resolve(item.projectRoot);
+      const projectName = names.get(rootPath) ?? path.basename(rootPath);
+      const svcName = item.name ?? item.serviceName ?? "";
+      return { ...item, projectName, serviceId: `${projectName}/${svcName}` };
+    });
+  }
+
   private async buildRuntimeInfo(
     service: DiscoveredService,
     jpsCache?: Awaited<ReturnType<typeof scanJpsProcesses>>
@@ -406,8 +628,11 @@ export class ServiceManager {
         ? Math.max(0, Math.floor((Date.now() - Date.parse(inst.startedAt)) / 1000))
         : undefined;
 
+    const identityProjectName = this.getProjectName(service.projectRoot);
     return {
       name: service.name,
+      projectName: identityProjectName,
+      serviceId: `${identityProjectName}/${service.name}`,
       projectRoot: service.projectRoot,
       modulePath: service.modulePath,
       buildTool: service.buildTool,
@@ -435,7 +660,7 @@ export class ServiceManager {
 
   public async listServices(projectRootInput?: string): Promise<ServiceRuntimeInfo[]> {
     const projects = projectRootInput
-      ? [this.registerProject(projectRootInput)]
+      ? [this.registerProject(this.resolveProjectRef(projectRootInput))]
       : this.getRegisteredProjects();
 
     if (projects.length === 0) {
@@ -453,7 +678,7 @@ export class ServiceManager {
       }
     }
 
-    return results;
+    return this.attachProjectIdentity(results);
   }
 
   private async resolveMavenExecutable(projectRoot: string, moduleDir: string): Promise<string> {
@@ -872,6 +1097,8 @@ export class ServiceManager {
     if (current.status === "external_running") {
       return {
         serviceName: service.name,
+        projectName: this.getProjectName(service.projectRoot),
+        serviceId: `${this.getProjectName(service.projectRoot)}/${service.name}`,
         projectRoot: service.projectRoot,
         stopped: false,
         previousStatus: "external_running",
@@ -886,6 +1113,8 @@ export class ServiceManager {
       this.emitStatus(inst);
       return {
         serviceName: service.name,
+        projectName: this.getProjectName(service.projectRoot),
+        serviceId: `${this.getProjectName(service.projectRoot)}/${service.name}`,
         projectRoot: service.projectRoot,
         stopped: true,
         previousStatus: current.status,
@@ -904,6 +1133,8 @@ export class ServiceManager {
 
     return {
       serviceName: service.name,
+      projectName: this.getProjectName(service.projectRoot),
+      serviceId: `${this.getProjectName(service.projectRoot)}/${service.name}`,
       projectRoot: service.projectRoot,
       stopped: killed,
       previousStatus: current.status,
@@ -941,8 +1172,11 @@ export class ServiceManager {
       keyword: options.keyword,
       startupOnly: options.startupOnly,
     });
+    const projectName = this.getProjectName(service.projectRoot);
     return {
       serviceName: service.name,
+      projectName,
+      serviceId: `${projectName}/${service.name}`,
       projectRoot: service.projectRoot,
       ...res,
     };
@@ -989,8 +1223,11 @@ export class ServiceManager {
       actuatorReachable = false;
     }
 
+    const healthProjectName = this.getProjectName(service.projectRoot);
     return {
       serviceName: service.name,
+      projectName: healthProjectName,
+      serviceId: `${healthProjectName}/${service.name}`,
       projectRoot: service.projectRoot,
       status: runtime.status,
       pid: runtime.pid,

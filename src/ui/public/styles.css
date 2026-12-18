@@ -317,6 +317,7 @@ html, body {
 }
 
 .service-card {
+  flex-shrink: 0;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -657,3 +658,49 @@ html, body {
   z-index: 200;
   font-size: 12px;
 }
+
+/* Project-grouped service view */
+.project-group {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: rgba(19, 22, 32, 0.55);
+  overflow: hidden;
+}
+.project-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+.project-group.collapsed .project-group-header { border-bottom-color: transparent; }
+.project-group.collapsed .project-group-body { display: none; }
+.project-group-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.chevron { color: var(--text-muted); width: 12px; display: inline-block; }
+.project-group-titles { min-width: 0; }
+.project-group-name { font-weight: 700; font-size: 14px; }
+.project-group-path {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 520px;
+}
+.project-group-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.project-group-body { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+.group-empty { color: var(--text-dim); font-size: 12px; padding: 8px 6px; }
+.pill-running { color: var(--green); border-color: rgba(52, 211, 153, 0.35); }
+.danger-text:hover { color: var(--red); }
+.service-id-chip {
+  font-size: 11px;
+  color: var(--text-dim);
+  border: 1px dashed var(--border-strong);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+.alias-label { align-self: center; color: var(--text-muted); font-size: 12px; white-space: nowrap; min-width: 108px; }
