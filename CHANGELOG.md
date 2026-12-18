@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to **spring-boot-mcp** are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
+
+## [0.2.0] - 2026-12-18
+
+### Added
+- **应用日志管理与异常排查**：
+  - 持久化滚动日志文件（`<stateDir>/logs/<project>/<service>/current.log`，默认单文件 5 MB、保留 3 个归档文件）。
+  - Java / Spring Boot 异常堆栈自动聚合去重（`parseLogErrorGroups` + `GET /api/logs/errors`），提取异常类型、Root Cause、出现次数与完整堆栈。
+  - 新增日志管理 API：`GET /api/logs/stream`（SSE 实时推流）、`GET /api/logs/download`（导出 `.log`）、`POST /api/logs/clear`（清空内存与磁盘日志）。
+  - 桌面端升级为双标签「日志排查面板」（`实时日志` + `异常堆栈`、暂停/继续自动滚动、磁盘大小显示、一键导出/清空）。
+  - MCP `get_logs` 工具新增 `errorsOnly` 参数并返回紧凑 `errorSummary`。
+- **软件版本管理与更新检查**：
+  - 单一版本源同步脚本 `scripts/sync-version.mjs`（一键同步 `package.json`、`desktop/package.json`、`tauri.conf.json`、`Cargo.toml` 与服务端常量）。
+  - 新增 `GET /api/version` 与 `POST /api/version/repo`，支持 SemVer 比对 GitHub Releases 最新版本（含 10 分钟缓存与离线优雅降级）。
+  - 桌面端侧边栏新增版本号胶囊与「版本与更新管理」弹窗。
+- **macOS 与 Windows 一等公民桌面端支持**：
+  - 完善 Tauri v2 双平台打包配置（macOS `.dmg`/`.app` 最低 11.0，Windows NSIS `.exe`/`.msi` 原生 WebView2），补齐标准图标集。
+  - Windows 后台拉起 Daemon 自动启用 `CREATE_NO_WINDOW` 避免黑框闪烁；macOS 自动检索 Homebrew/NVM/fnm/Volta 等常见 `node` 路径。
+  - 新增 `.github/workflows/release-desktop.yml` 自动构建并发布 macOS（Apple Silicon + Intel）与 Windows 桌面安装包。
+
+## [0.1.0] - 2026-12-18
+
+### Added
+- 初始 TypeScript MVP：常驻 Daemon + 极简 6 工具 Stdio MCP Server。
+- Maven / Gradle 多模块自动发现、IntelliJ IDEA 运行配置优先适配（`.idea`）。
+- 多项目隔离（唯一 `projectName`、复合 `serviceId` 与 MCP 歧义拦截）与按项目分组展示的低内存桌面控制台。

@@ -1,7 +1,8 @@
-import type { LogEntry, LogLevel, LogPhase, LogStream } from "../types.js";
+import type { LogEntry, LogErrorGroup, LogLevel, LogPhase, LogStream } from "../types.js";
+import { parseLogErrorGroups } from "./errorParser.js";
 
 const LEVEL_PATTERNS: Array<{ level: LogLevel; regex: RegExp }> = [
-  { level: "ERROR", regex: /\b(ERROR|FATAL|SEVERE)\b|Exception:|Caused by:/ },
+  { level: "ERROR", regex: /\b(ERROR|FATAL|SEVERE)\b|Exception:|Error:|Caused by:/ },
   { level: "WARN", regex: /\b(WARN|WARNING)\b/ },
   { level: "INFO", regex: /\bINFO\b/ },
   { level: "DEBUG", regex: /\bDEBUG\b/ },
@@ -20,15 +21,22 @@ export interface LogFilterOptions {
   level?: LogLevel;
   keyword?: string;
   startupOnly?: boolean;
+  errorsOnly?: boolean;
 }
 
 export class RingLogBuffer {
   private readonly capacity: number;
   private entries: LogEntry[] = [];
   private phase: LogPhase = "startup";
+  private onEntry?: (entry: LogEntry) => void;
 
-  constructor(capacity = 2000) {
+  constructor(capacity = 2000, onEntry?: (entry: LogEntry) => void) {
     this.capacity = Math.max(10, capacity);
+    this.onEntry = onEntry;
+  }
+
+  public setOnEntry(cb?: (entry: LogEntry) => void): void {
+    this.onEntry = cb;
   }
 
   public setPhase(phase: LogPhase): void {
@@ -57,6 +65,7 @@ export class RingLogBuffer {
       this.entries.shift();
     }
     this.entries.push(entry);
+    this.onEntry?.(entry);
     return entry;
   }
 
@@ -74,6 +83,14 @@ export class RingLogBuffer {
     return this.entries.length;
   }
 
+  public getAllEntries(): LogEntry[] {
+    return [...this.entries];
+  }
+
+  public getErrorGroups(): LogErrorGroup[] {
+    return parseLogErrorGroups(this.entries);
+  }
+
   public query(options: LogFilterOptions = {}): {
     totalBuffered: number;
     matchedCount: number;
@@ -85,7 +102,9 @@ export class RingLogBuffer {
       filtered = filtered.filter((e) => e.phase === "startup");
     }
 
-    if (options.level) {
+    if (options.errorsOnly) {
+      filtered = filtered.filter((e) => e.level === "ERROR" || e.stream === "stderr");
+    } else if (options.level) {
       const target = options.level.toUpperCase() as LogLevel;
       filtered = filtered.filter((e) => e.level === target);
     }

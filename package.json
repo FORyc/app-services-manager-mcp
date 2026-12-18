@@ -1,6 +1,6 @@
 {
   "name": "spring-boot-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AI-friendly local multi-service Spring Boot manager and MCP server (persistent daemon + thin MCP layer)",
   "type": "module",
   "main": "dist/index.js",
@@ -13,7 +13,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "dev": "tsx src/cli.ts"
+    "dev": "tsx src/cli.ts",
+    "version:sync": "node scripts/sync-version.mjs",
+    "version:bump": "node scripts/sync-version.mjs"
   },
   "engines": {
     "node": ">=20.0.0"

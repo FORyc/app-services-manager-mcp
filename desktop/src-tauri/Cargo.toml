@@ -1,6 +1,6 @@
 [package]
 name = "spring-boot-mcp-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Low-memory native desktop console for spring-boot-mcp"
 authors = ["wangxuan"]
 edition = "2021"

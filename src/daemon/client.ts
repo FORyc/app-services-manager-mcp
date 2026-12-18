@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import type {
   DaemonStateFile,
   HealthCheckResult,
+  LogErrorsResult,
   LogQueryOptions,
   ProjectSummary,
   ResolvedServiceRef,
@@ -200,7 +201,9 @@ export class DaemonClient {
     return this.requestJson<StartServiceResult>("POST", "/services/restart", options);
   }
 
-  public async getLogs(options: LogQueryOptions): Promise<LogQueryResult> {
+  public async getLogs(
+    options: LogQueryOptions & { errorsOnly?: boolean }
+  ): Promise<LogQueryResult> {
     const params = new URLSearchParams({
       projectRoot: options.projectRoot,
       serviceName: options.serviceName,
@@ -209,8 +212,17 @@ export class DaemonClient {
     if (options.level) params.set("level", options.level);
     if (options.keyword) params.set("keyword", options.keyword);
     if (options.startupOnly) params.set("startupOnly", "true");
+    if (options.errorsOnly) params.set("errorsOnly", "true");
 
     return this.requestJson<LogQueryResult>("GET", `/services/logs?${params.toString()}`);
+  }
+
+  public async getLogErrors(
+    projectRoot: string,
+    serviceName: string
+  ): Promise<LogErrorsResult> {
+    const params = new URLSearchParams({ projectRoot, serviceName });
+    return this.requestJson<LogErrorsResult>("GET", `/api/logs/errors?${params.toString()}`);
   }
 
   public async checkHealth(projectRoot: string, serviceName: string): Promise<HealthCheckResult> {

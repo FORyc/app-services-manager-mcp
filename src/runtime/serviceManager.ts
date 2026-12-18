@@ -5,6 +5,9 @@ import type {
   BuildTool,
   DiscoveredService,
   HealthCheckResult,
+  LogEntry,
+  LogErrorsResult,
+  LogFileStats,
   LogQueryOptions,
   LogQueryResult,
   ProjectIdentity,
@@ -18,6 +21,7 @@ import type {
 } from "../types.js";
 import { discoverServices } from "../discovery/scanner.js";
 import { RingLogBuffer } from "./logBuffer.js";
+import { ServiceLogStore } from "./logStore.js";
 import { ProjectRegistry, computeProjectNames, normalizeAlias } from "./projectRegistry.js";
 import {
   isProcessAlive,
@@ -61,6 +65,13 @@ export interface ServiceManagerCallbacks {
     port?: number;
   }) => void;
   onProjectsChange?: (projects: string[]) => void;
+  onLogEntry?: (info: {
+    projectRoot: string;
+    projectName: string;
+    serviceName: string;
+    serviceId: string;
+    entry: LogEntry;
+  }) => void;
 }
 
 async function fileExists(p: string): Promise<boolean> {
@@ -81,6 +92,7 @@ export class ServiceManager {
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly discoveryCache = new Map<string, DiscoveredService[]>();
   private readonly registry?: ProjectRegistry;
+  private readonly logStore?: ServiceLogStore;
   private readonly callbacks: ServiceManagerCallbacks;
   private nextDebugPort = BASE_DEBUG_PORT;
 
@@ -88,10 +100,12 @@ export class ServiceManager {
     initialProjects: string[] = [],
     options?: {
       registry?: ProjectRegistry;
+      logStore?: ServiceLogStore;
       callbacks?: ServiceManagerCallbacks;
     }
   ) {
     this.registry = options?.registry;
+    this.logStore = options?.logStore;
     this.callbacks = options?.callbacks ?? {};
     for (const p of initialProjects) {
       if (p.trim()) {
@@ -529,7 +543,17 @@ export class ServiceManager {
       key,
       service,
       status: "stopped",
-      logBuffer: new RingLogBuffer(2000),
+      logBuffer: new RingLogBuffer(2000, (entry) => {
+        const projectName = this.getProjectName(service.projectRoot);
+        this.logStore?.append(projectName, service.name, entry);
+        this.callbacks.onLogEntry?.({
+          projectRoot: service.projectRoot,
+          projectName,
+          serviceName: service.name,
+          serviceId: `${projectName}/${service.name}`,
+          entry,
+        });
+      }),
       stdoutRemainder: "",
       stderrRemainder: "",
     };
@@ -1163,7 +1187,9 @@ export class ServiceManager {
     return this.startService(options);
   }
 
-  public async getLogs(options: LogQueryOptions): Promise<LogQueryResult> {
+  public async getLogs(
+    options: LogQueryOptions & { errorsOnly?: boolean }
+  ): Promise<LogQueryResult & { fileStats?: LogFileStats }> {
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const inst = this.getOrCreateInstance(service);
     const res = inst.logBuffer.query({
@@ -1171,14 +1197,90 @@ export class ServiceManager {
       level: options.level,
       keyword: options.keyword,
       startupOnly: options.startupOnly,
+      errorsOnly: options.errorsOnly,
     });
     const projectName = this.getProjectName(service.projectRoot);
+    const fileStats = this.logStore
+      ? await this.logStore.getStats(projectName, service.name)
+      : undefined;
     return {
       serviceName: service.name,
       projectName,
       serviceId: `${projectName}/${service.name}`,
       projectRoot: service.projectRoot,
       ...res,
+      ...(fileStats ? { fileStats } : {}),
+    };
+  }
+
+  public async getLogErrors(
+    projectRootInput: string,
+    serviceName: string
+  ): Promise<LogErrorsResult> {
+    const service = await this.resolveService(projectRootInput, serviceName);
+    const inst = this.getOrCreateInstance(service);
+    const groups = inst.logBuffer.getErrorGroups();
+    const totalErrors = groups.reduce((sum, g) => sum + g.count, 0);
+    const projectName = this.getProjectName(service.projectRoot);
+    const fileStats = this.logStore
+      ? await this.logStore.getStats(projectName, service.name)
+      : undefined;
+    return {
+      serviceName: service.name,
+      projectName,
+      serviceId: `${projectName}/${service.name}`,
+      projectRoot: service.projectRoot,
+      totalErrors,
+      uniqueErrors: groups.length,
+      groups,
+      ...(fileStats ? { fileStats } : {}),
+    };
+  }
+
+  public async clearLogs(
+    projectRootInput: string,
+    serviceName: string
+  ): Promise<{ cleared: boolean; serviceName: string; projectRoot: string }> {
+    const service = await this.resolveService(projectRootInput, serviceName);
+    const inst = this.getOrCreateInstance(service);
+    inst.logBuffer.clear();
+    const projectName = this.getProjectName(service.projectRoot);
+    if (this.logStore) {
+      await this.logStore.clear(projectName, service.name);
+    }
+    return {
+      cleared: true,
+      serviceName: service.name,
+      projectRoot: service.projectRoot,
+    };
+  }
+
+  public async getRawLogForDownload(
+    projectRootInput: string,
+    serviceName: string
+  ): Promise<{ filename: string; content: string; fileStats?: LogFileStats }> {
+    const service = await this.resolveService(projectRootInput, serviceName);
+    const inst = this.getOrCreateInstance(service);
+    const projectName = this.getProjectName(service.projectRoot);
+    let content = "";
+    let fileStats: LogFileStats | undefined;
+    if (this.logStore) {
+      content = await this.logStore.readAllLogs(projectName, service.name);
+      fileStats = await this.logStore.getStats(projectName, service.name);
+    }
+    if (!content) {
+      content = inst.logBuffer
+        .getAllEntries()
+        .map((e) => `[${e.timestamp}] [${e.level}] [${e.phase}] ${e.message}`)
+        .join("\n");
+      if (content) content += "\n";
+    }
+    const safeProj = projectName.replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const safeSvc = service.name.replace(/[^a-zA-Z0-9._-]+/g, "_");
+    return {
+      filename: `${safeProj}-${safeSvc}.log`,
+      content,
+      fileStats,
     };
   }
 

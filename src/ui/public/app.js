@@ -4,7 +4,11 @@ const state = {
   selectedProject: null, // null = all projects
   stats: null,
   activeLogService: null, // { projectRoot, serviceName }
+  activeLogTab: "live", // "live" | "errors"
+  logAutoScroll: true,
+  logEventSource: null,
   logTimer: null,
+  versionInfo: null,
   browseParent: null,
   browseCurrent: null,
   busyKeys: new Set(),
@@ -400,21 +404,73 @@ async function handleServiceAction(action, projectRoot, serviceName) {
   }
 }
 
-// Log Drawer
-function openLogDrawer(projectRoot, serviceName) {
+// Log Troubleshooting Drawer
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+}
+
+function setLogTab(tab) {
+  state.activeLogTab = tab;
+  document.getElementById("tabLogsLive").classList.toggle("active", tab === "live");
+  document.getElementById("tabLogsErrors").classList.toggle("active", tab === "errors");
+  document.getElementById("logBody").classList.toggle("hidden", tab !== "live");
+  document.getElementById("errorGroupsBody").classList.toggle("hidden", tab !== "errors");
+  if (tab === "errors") void fetchLogErrors();
+  else void fetchLogs();
+}
+
+function closeLogStream() {
+  if (state.logEventSource) {
+    state.logEventSource.close();
+    state.logEventSource = null;
+  }
+}
+
+function connectLogStream(projectRoot, serviceName) {
+  closeLogStream();
+  if (new URLSearchParams(location.search).has("nosse")) return;
+  const qs = new URLSearchParams({ projectRoot, serviceName });
+  const es = new EventSource("/api/logs/stream?" + qs.toString());
+  const dot = document.getElementById("logStreamDot");
+  es.onopen = () => {
+    if (dot) dot.className = "dot dot-online";
+  };
+  es.onerror = () => {
+    if (dot) dot.className = "dot dot-idle";
+  };
+  es.addEventListener("log_line", () => {
+    if (state.activeLogTab === "live") void fetchLogs();
+    void fetchLogErrors();
+  });
+  state.logEventSource = es;
+}
+
+function openLogDrawer(projectRoot, serviceName, initialTab = "live") {
   state.activeLogService = { projectRoot, serviceName };
+  state.logAutoScroll = true;
+  document.getElementById("btnToggleScroll").textContent = "暂停滚动";
   document.getElementById("logServiceName").textContent =
-    projectLabel(projectRoot) + " / " + serviceName + " · 实时日志";
+    projectLabel(projectRoot) + " / " + serviceName;
   document.getElementById("logServiceName").title = projectRoot;
   document.getElementById("logDrawer").classList.remove("hidden");
-  fetchLogs();
+  setLogTab(initialTab);
+  void fetchLogs();
+  void fetchLogErrors();
+  connectLogStream(projectRoot, serviceName);
   clearInterval(state.logTimer);
-  state.logTimer = setInterval(fetchLogs, 2000);
+  state.logTimer = setInterval(() => {
+    if (state.activeLogTab === "live") void fetchLogs();
+    else void fetchLogErrors();
+  }, 4000);
 }
 
 function closeLogDrawer() {
   state.activeLogService = null;
   clearInterval(state.logTimer);
+  closeLogStream();
   document.getElementById("logDrawer").classList.add("hidden");
 }
 
@@ -425,7 +481,7 @@ async function fetchLogs() {
   const keyword = document.getElementById("logKeywordFilter").value.trim();
   const startupOnly = document.getElementById("logStartupOnly").checked;
 
-  const qs = new URLSearchParams({ projectRoot, serviceName, lines: "200" });
+  const qs = new URLSearchParams({ projectRoot, serviceName, lines: "250" });
   if (level) qs.set("level", level);
   if (keyword) qs.set("keyword", keyword);
   if (startupOnly) qs.set("startupOnly", "true");
@@ -434,6 +490,14 @@ async function fetchLogs() {
     const res = await api("/services/logs?" + qs.toString());
     document.getElementById("logMeta").textContent =
       `共缓冲 ${res.totalBuffered} 行 · 匹配 ${res.matchedCount} 行`;
+    const diskBadge = document.getElementById("logDiskSize");
+    if (res.fileStats && res.fileStats.exists) {
+      diskBadge.textContent = "磁盘 " + formatBytes(res.fileStats.sizeBytes);
+      diskBadge.title = res.fileStats.filePath;
+      diskBadge.classList.remove("hidden");
+    } else {
+      diskBadge.classList.add("hidden");
+    }
     const body = document.getElementById("logBody");
     if (!res.entries || res.entries.length === 0) {
       body.textContent = "暂无匹配日志";
@@ -445,9 +509,112 @@ async function fetchLogs() {
           `<div class="log-line-${escapeHtml(e.level)}">[${escapeHtml(e.timestamp.slice(11, 23))}] [${escapeHtml(e.level)}] ${escapeHtml(e.message)}</div>`
       )
       .join("");
-    body.scrollTop = body.scrollHeight;
+    if (state.logAutoScroll) {
+      body.scrollTop = body.scrollHeight;
+    }
   } catch (e) {
     document.getElementById("logBody").textContent = "日志加载失败: " + e.message;
+  }
+}
+
+async function fetchLogErrors() {
+  if (!state.activeLogService) return;
+  const { projectRoot, serviceName } = state.activeLogService;
+  const qs = new URLSearchParams({ projectRoot, serviceName });
+  try {
+    const res = await api("/api/logs/errors?" + qs.toString());
+    const badge = document.getElementById("logErrorCountBadge");
+    if (res.totalErrors > 0) {
+      badge.textContent = String(res.totalErrors);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+    const container = document.getElementById("errorGroupsBody");
+    if (!res.groups || res.groups.length === 0) {
+      container.innerHTML = '<div class="empty-state" style="padding:28px;">当前未检测到异常堆栈（运行正常）</div>';
+      return;
+    }
+    container.innerHTML = res.groups
+      .map(
+        (g) => `
+          <div class="error-group-card">
+            <div class="error-group-head">
+              <div class="error-group-title">
+                <span class="err-count-badge">×${g.count}</span>
+                <span class="error-type mono">${escapeHtml(g.exceptionType)}</span>
+                <span class="error-msg">${escapeHtml(g.message)}</span>
+              </div>
+              <span class="log-meta mono">${escapeHtml(g.lastSeen.slice(11, 19))}</span>
+            </div>
+            ${g.rootCause ? `<div class="root-cause-bar mono">Root Cause: ${escapeHtml(g.rootCause)}</div>` : ""}
+            <pre class="error-stack mono">${escapeHtml(g.lines.join("\n"))}</pre>
+          </div>
+        `
+      )
+      .join("");
+  } catch (e) {
+    document.getElementById("errorGroupsBody").textContent = "异常分析加载失败: " + e.message;
+  }
+}
+
+// Version & Update Management
+function renderVersionInfo(info) {
+  if (!info) return;
+  state.versionInfo = info;
+  document.getElementById("versionPillText").textContent = "v" + info.currentVersion;
+  document.getElementById("verCurrent").textContent = "v" + info.currentVersion;
+  const platName =
+    info.platform === "darwin" ? "macOS" : info.platform === "win32" ? "Windows" : info.platform;
+  document.getElementById("verPlatform").textContent = platName + " · " + info.arch;
+  document.getElementById("verLatest").textContent = info.latestVersion
+    ? "v" + info.latestVersion
+    : info.checkStatus === "unconfigured"
+      ? "未配置仓库"
+      : "—";
+  if (info.updateRepo) {
+    document.getElementById("verRepoInput").value = info.updateRepo;
+  }
+
+  const badge = document.getElementById("updateBadge");
+  const box = document.getElementById("verStatusBox");
+  const btnDl = document.getElementById("btnOpenRelease");
+  const notesEl = document.getElementById("verReleaseNotes");
+
+  badge.classList.toggle("hidden", !info.updateAvailable);
+  box.classList.toggle("has-update", Boolean(info.updateAvailable));
+
+  if (info.updateAvailable) {
+    box.textContent = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}），建议下载最新 macOS / Windows 安装包或执行 git pull 更新。`;
+    if (info.releaseUrl) {
+      btnDl.href = info.releaseUrl;
+      btnDl.classList.remove("hidden");
+    }
+  } else if (info.checkStatus === "ok") {
+    box.textContent = info.errorMessage || `当前已是最新版本 v${info.currentVersion}。`;
+    btnDl.classList.add("hidden");
+  } else if (info.checkStatus === "unconfigured") {
+    box.textContent = "尚未配置 GitHub 仓库（owner/repo）。填写并保存后即可自动检查 GitHub Releases 更新。";
+    btnDl.classList.add("hidden");
+  } else {
+    box.textContent = "检查更新失败（可能处于离线状态）：" + (info.errorMessage || info.checkStatus);
+    btnDl.classList.add("hidden");
+  }
+
+  if (info.releaseNotes) {
+    notesEl.textContent = info.releaseNotes;
+    notesEl.classList.remove("hidden");
+  } else {
+    notesEl.classList.add("hidden");
+  }
+}
+
+async function loadVersionInfo(forceCheck = false) {
+  try {
+    const info = await api("/api/version" + (forceCheck ? "?check=1" : ""));
+    renderVersionInfo(info);
+  } catch (e) {
+    if (forceCheck) showToast("检查更新失败: " + e.message);
   }
 }
 
@@ -736,12 +903,62 @@ document.getElementById("btnCloseLogs").addEventListener("click", closeLogDrawer
 document.getElementById("logLevelFilter").addEventListener("change", fetchLogs);
 document.getElementById("logKeywordFilter").addEventListener("input", fetchLogs);
 document.getElementById("logStartupOnly").addEventListener("change", fetchLogs);
+document.getElementById("tabLogsLive").addEventListener("click", () => setLogTab("live"));
+document.getElementById("tabLogsErrors").addEventListener("click", () => setLogTab("errors"));
+document.getElementById("btnToggleScroll").addEventListener("click", () => {
+  state.logAutoScroll = !state.logAutoScroll;
+  document.getElementById("btnToggleScroll").textContent = state.logAutoScroll ? "暂停滚动" : "继续滚动";
+});
+document.getElementById("btnDownloadLogs").addEventListener("click", () => {
+  if (!state.activeLogService) return;
+  const qs = new URLSearchParams(state.activeLogService);
+  window.open("/api/logs/download?" + qs.toString(), "_blank");
+});
+document.getElementById("btnClearLogs").addEventListener("click", async () => {
+  if (!state.activeLogService) return;
+  await api("/api/logs/clear", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(state.activeLogService),
+  });
+  showToast("已清空内存与磁盘日志");
+  void fetchLogs();
+  void fetchLogErrors();
+});
 document.getElementById("btnCopyLogs").addEventListener("click", async () => {
   try {
-    await navigator.clipboard.writeText(document.getElementById("logBody").innerText);
+    const el = state.activeLogTab === "errors" ? document.getElementById("errorGroupsBody") : document.getElementById("logBody");
+    await navigator.clipboard.writeText(el.innerText);
     showToast("已复制日志内容");
   } catch {
     showToast("复制失败");
+  }
+});
+
+// Version modal listeners
+document.getElementById("btnOpenVersion").addEventListener("click", () => {
+  document.getElementById("versionModal").classList.remove("hidden");
+  void loadVersionInfo(false);
+});
+document.getElementById("btnCloseVersion").addEventListener("click", () => {
+  document.getElementById("versionModal").classList.add("hidden");
+});
+document.getElementById("btnCheckUpdate").addEventListener("click", async () => {
+  showToast("正在检查更新...");
+  await loadVersionInfo(true);
+});
+document.getElementById("btnSaveRepo").addEventListener("click", async () => {
+  const repo = document.getElementById("verRepoInput").value.trim() || null;
+  try {
+    const res = await api("/api/version/repo", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repo }),
+    });
+    if (res.version) renderVersionInfo(res.version);
+    showToast(repo ? "已保存更新仓库并完成检查" : "已清除更新仓库");
+  } catch (e) {
+    showToast("保存失败: " + e.message, 4000);
   }
 });
 
@@ -750,11 +967,28 @@ if (window.__INITIAL_STATE__) {
   state.projects = window.__INITIAL_STATE__.projects || [];
   state.services = window.__INITIAL_STATE__.services || [];
   state.stats = window.__INITIAL_STATE__.stats || null;
+  if (window.__INITIAL_STATE__.version) {
+    document.getElementById("versionPillText").textContent =
+      "v" + window.__INITIAL_STATE__.version.currentVersion;
+  }
   renderSidebar();
   renderStats();
   renderServices();
 } else {
   refreshAll();
+}
+const qsInit = new URLSearchParams(location.search);
+const openLogsParam = qsInit.get("openLogs");
+if (openLogsParam && state.services.length > 0) {
+  const target = state.services.find(
+    (s) => s.serviceId === openLogsParam || s.name === openLogsParam
+  );
+  if (target) {
+    openLogDrawer(target.projectRoot, target.name, qsInit.get("tab") === "errors" ? "errors" : "live");
+  }
+}
+if (!qsInit.has("nosse")) {
+  setTimeout(() => void loadVersionInfo(false), 600);
 }
 if (!new URLSearchParams(location.search).has("nosse")) {
   window.addEventListener("load", () => setTimeout(connectSse, 80));

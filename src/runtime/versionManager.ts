@@ -1,0 +1,251 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { VersionInfo } from "../types.js";
+
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const GITHUB_TIMEOUT_MS = 3000;
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+export function parseSemver(raw: string): ParsedSemver | null {
+  const cleaned = raw.trim().replace(/^v/i, "");
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(cleaned);
+  if (!m) return null;
+  return {
+    major: Number.parseInt(m[1], 10),
+    minor: Number.parseInt(m[2], 10),
+    patch: Number.parseInt(m[3], 10),
+    prerelease: m[4] ? m[4].split(".") : [],
+  };
+}
+
+/**
+ * Compare two SemVer strings. Returns >0 if a > b, <0 if a < b, 0 if equal.
+ */
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return a.localeCompare(b);
+
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+
+  // Release > prerelease (e.g. 0.2.0 > 0.2.0-beta.1)
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia) ? Number.parseInt(ia, 10) : null;
+    const nb = /^\d+$/.test(ib) ? Number.parseInt(ib, 10) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na - nb;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (ia !== ib) {
+      return ia.localeCompare(ib);
+    }
+  }
+  return 0;
+}
+
+function readPackageMetadata(): { version: string; repo: string | null } {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "..", "..", "package.json"),
+    path.resolve(process.cwd(), "package.json"),
+  ];
+  for (const p of candidates) {
+    try {
+      const raw = fs.readFileSync(p, "utf8");
+      const pkg = JSON.parse(raw) as {
+        version?: string;
+        repository?: string | { url?: string };
+      };
+      let repo: string | null = null;
+      const repoRaw =
+        typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;
+      if (repoRaw) {
+        const m = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(
+          repoRaw.trim()
+        );
+        if (m) repo = m[1];
+        else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoRaw.trim())) {
+          repo = repoRaw.trim();
+        }
+      }
+      return { version: pkg.version || "0.2.0", repo };
+    } catch {
+      // try next
+    }
+  }
+  return { version: "0.2.0", repo: null };
+}
+
+export function normalizeGitHubRepo(input: string | undefined | null): string | null {
+  if (!input || !input.trim()) return null;
+  const trimmed = input.trim();
+  const urlMatch = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    trimmed
+  );
+  if (urlMatch) return urlMatch[1];
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) return trimmed;
+  throw new Error(`Invalid GitHub repository format: "${trimmed}". Expected "owner/repo".`);
+}
+
+interface SettingsFile {
+  updateRepo?: string;
+}
+
+export class VersionManager {
+  private readonly settingsPath: string;
+  private readonly persistSettings: boolean;
+  private readonly currentVersion: string;
+  private readonly pkgRepo: string | null;
+  private configuredRepo: string | null = null;
+  private cache: { expiresAt: number; info: VersionInfo } | null = null;
+
+  constructor(options: { stateDir: string; persistSettings?: boolean; currentVersion?: string }) {
+    this.settingsPath = path.join(options.stateDir, "settings.json");
+    this.persistSettings = options.persistSettings ?? true;
+    const meta = readPackageMetadata();
+    this.currentVersion = options.currentVersion ?? meta.version;
+    this.pkgRepo = meta.repo;
+  }
+
+  public get version(): string {
+    return this.currentVersion;
+  }
+
+  private async loadSettings(): Promise<void> {
+    if (!this.persistSettings) return;
+    try {
+      const raw = await fsp.readFile(this.settingsPath, "utf8");
+      const parsed = JSON.parse(raw) as SettingsFile;
+      if (parsed?.updateRepo) {
+        this.configuredRepo = normalizeGitHubRepo(parsed.updateRepo);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  public async setUpdateRepo(repoInput: string | null): Promise<string | null> {
+    const normalized = normalizeGitHubRepo(repoInput);
+    this.configuredRepo = normalized;
+    this.cache = null;
+    if (this.persistSettings) {
+      await fsp.mkdir(path.dirname(this.settingsPath), { recursive: true });
+      const payload: SettingsFile = normalized ? { updateRepo: normalized } : {};
+      await fsp.writeFile(this.settingsPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    }
+    return normalized;
+  }
+
+  private async resolveRepo(): Promise<string | null> {
+    if (this.configuredRepo) return this.configuredRepo;
+    await this.loadSettings();
+    if (this.configuredRepo) return this.configuredRepo;
+    if (process.env.SPRING_MCP_UPDATE_REPO) {
+      try {
+        return normalizeGitHubRepo(process.env.SPRING_MCP_UPDATE_REPO);
+      } catch {
+        return null;
+      }
+    }
+    return this.pkgRepo;
+  }
+
+  public async getVersionInfo(options?: {
+    forceCheck?: boolean;
+    fetchImpl?: typeof fetch;
+  }): Promise<VersionInfo> {
+    const now = Date.now();
+    if (!options?.forceCheck && this.cache && this.cache.expiresAt > now) {
+      return this.cache.info;
+    }
+
+    const repo = await this.resolveRepo();
+    const base: VersionInfo = {
+      currentVersion: this.currentVersion,
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      updateRepo: repo,
+      latestVersion: null,
+      updateAvailable: false,
+      releaseUrl: repo ? `https://github.com/${repo}/releases` : null,
+      releaseNotes: null,
+      checkedAt: new Date().toISOString(),
+      checkStatus: "unconfigured",
+    };
+
+    if (!repo) {
+      this.cache = { expiresAt: now + CACHE_TTL_MS, info: base };
+      return base;
+    }
+
+    const fetchFn = options?.fetchImpl ?? fetch;
+    try {
+      const res = await fetchFn(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: {
+          accept: "application/vnd.github+json",
+          "user-agent": `spring-boot-mcp/${this.currentVersion}`,
+        },
+        signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+      });
+
+      if (!res.ok) {
+        const errInfo: VersionInfo = {
+          ...base,
+          checkStatus: res.status === 404 ? "ok" : "error",
+          errorMessage: res.status === 404 ? "仓库尚未发布任何 GitHub Release" : `GitHub API HTTP ${res.status}`,
+        };
+        this.cache = { expiresAt: now + CACHE_TTL_MS, info: errInfo };
+        return errInfo;
+      }
+
+      const data = (await res.json()) as {
+        tag_name?: string;
+        html_url?: string;
+        body?: string;
+      };
+      const latest = (data.tag_name || "").trim().replace(/^v/i, "") || null;
+      const updateAvailable = latest ? compareSemver(latest, this.currentVersion) > 0 : false;
+
+      const okInfo: VersionInfo = {
+        ...base,
+        latestVersion: latest,
+        updateAvailable,
+        releaseUrl: data.html_url || base.releaseUrl,
+        releaseNotes: data.body ? data.body.slice(0, 2000) : null,
+        checkStatus: "ok",
+      };
+      this.cache = { expiresAt: now + CACHE_TTL_MS, info: okInfo };
+      return okInfo;
+    } catch (err) {
+      const offlineInfo: VersionInfo = {
+        ...base,
+        checkStatus: "offline",
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+      this.cache = { expiresAt: now + 60_000, info: offlineInfo };
+      return offlineInfo;
+    }
+  }
+}

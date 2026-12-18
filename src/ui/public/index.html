@@ -33,6 +33,10 @@
       </nav>
 
       <div class="sidebar-footer">
+        <button class="version-pill" id="btnOpenVersion" title="查看版本与检查更新">
+          <span class="mono" id="versionPillText">v0.2.0</span>
+          <span class="update-badge hidden" id="updateBadge">有新版本</span>
+        </button>
         <div class="meta-line">实时同步至 MCP Server</div>
         <div class="meta-line mono" id="daemonEndpoint">127.0.0.1:47891</div>
       </div>
@@ -96,13 +100,20 @@
         </div>
       </section>
 
-      <!-- Live Log Drawer -->
+      <!-- Enhanced Log Troubleshooting Drawer -->
       <section class="log-drawer hidden" id="logDrawer">
         <div class="log-header">
           <div class="log-title">
-            <span class="dot dot-online"></span>
-            <strong id="logServiceName">服务日志</strong>
+            <span class="dot dot-online" id="logStreamDot"></span>
+            <strong id="logServiceName">日志排查</strong>
+            <div class="log-tabs">
+              <button class="tab-btn active" id="tabLogsLive" data-log-tab="live">实时日志</button>
+              <button class="tab-btn" id="tabLogsErrors" data-log-tab="errors">
+                异常堆栈 <span class="err-count-badge hidden" id="logErrorCountBadge">0</span>
+              </button>
+            </div>
             <span class="log-meta mono" id="logMeta"></span>
+            <span class="badge mono hidden" id="logDiskSize">0 B</span>
           </div>
           <div class="log-controls">
             <select id="logLevelFilter" class="select select-sm">
@@ -116,11 +127,15 @@
             <label class="checkbox-label">
               <input type="checkbox" id="logStartupOnly" /> 仅启动日志
             </label>
+            <button class="btn btn-xs btn-ghost" id="btnToggleScroll">暂停滚动</button>
+            <button class="btn btn-xs btn-ghost" id="btnDownloadLogs">导出 .log</button>
+            <button class="btn btn-xs btn-ghost danger-text" id="btnClearLogs">清空</button>
             <button class="btn btn-xs btn-ghost" id="btnCopyLogs">复制</button>
             <button class="btn btn-xs btn-ghost" id="btnCloseLogs">关闭</button>
           </div>
         </div>
         <pre class="log-body mono" id="logBody">暂无日志</pre>
+        <div class="error-groups-body hidden" id="errorGroupsBody"></div>
       </section>
     </main>
   </div>
@@ -156,6 +171,48 @@
           </div>
           <div class="browser-roots hidden" id="browseRoots"></div>
           <div class="browser-list" id="browseList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Version & Update Modal -->
+  <div class="modal-backdrop hidden" id="versionModal">
+    <div class="modal" style="max-width: 560px;">
+      <div class="modal-header">
+        <h2>版本与更新管理</h2>
+        <button class="btn btn-xs btn-ghost" id="btnCloseVersion">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="version-grid">
+          <div class="version-card">
+            <div class="kpi-label">当前版本</div>
+            <div class="version-val mono" id="verCurrent">v0.2.0</div>
+          </div>
+          <div class="version-card">
+            <div class="kpi-label">运行环境</div>
+            <div class="version-val mono" id="verPlatform">--</div>
+          </div>
+          <div class="version-card">
+            <div class="kpi-label">最新版本</div>
+            <div class="version-val mono" id="verLatest">--</div>
+          </div>
+        </div>
+
+        <div class="version-status-box" id="verStatusBox">点击「检查更新」获取最新 GitHub Release 信息。</div>
+
+        <div class="import-row">
+          <label class="alias-label" for="verRepoInput">更新仓库</label>
+          <input type="text" id="verRepoInput" class="input flex-1 mono" placeholder="owner/spring-boot-mcp" />
+          <button class="btn btn-secondary" id="btnSaveRepo">保存</button>
+          <button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>
+        </div>
+
+        <div class="version-notes hidden" id="verReleaseNotes"></div>
+
+        <div class="version-actions">
+          <a class="btn btn-primary hidden" id="btnOpenRelease" href="#" target="_blank">前往下载新版本</a>
+          <span class="meta-line">支持 macOS (.dmg) 与 Windows (.exe / .msi) 桌面安装包</span>
         </div>
       </div>
     </div>

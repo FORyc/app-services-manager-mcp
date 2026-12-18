@@ -13,11 +13,13 @@ import type {
 } from "../types.js";
 import { ServiceManager } from "../runtime/serviceManager.js";
 import { ProjectRegistry } from "../runtime/projectRegistry.js";
+import { ServiceLogStore } from "../runtime/logStore.js";
+import { VersionManager } from "../runtime/versionManager.js";
 import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.1.0";
+export const DAEMON_VERSION = "0.2.0";
 
 export function getDefaultStateDir(): string {
   return process.env.SPRING_MCP_STATE_DIR || path.join(os.homedir(), ".spring-mcp");
@@ -78,12 +80,17 @@ export interface DaemonServerOptions {
   stateDir?: string;
   writeStateFile?: boolean;
   persistProjects?: boolean;
+  persistLogs?: boolean;
+  maxLogFileBytes?: number;
+  maxRotatedLogs?: number;
   initialProjects?: string[];
 }
 
 export class DaemonServer {
   public readonly manager: ServiceManager;
   public readonly registry: ProjectRegistry;
+  public readonly logStore: ServiceLogStore;
+  public readonly versionManager: VersionManager;
   private readonly host: string;
   private requestedPort: number;
   private actualPort: number;
@@ -91,6 +98,7 @@ export class DaemonServer {
   private readonly shouldWriteStateFile: boolean;
   private readonly startedAt: number;
   private readonly sseClients = new Set<http.ServerResponse>();
+  private readonly logStreams = new Map<string, Set<http.ServerResponse>>();
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private uiPublicDir?: string;
   private server?: http.Server;
@@ -112,8 +120,21 @@ export class DaemonServer {
       enabled: persistProjects,
     });
 
+    this.logStore = new ServiceLogStore({
+      stateDir: this.stateDir,
+      enabled: options.persistLogs ?? persistProjects,
+      maxFileBytes: options.maxLogFileBytes,
+      maxRotatedFiles: options.maxRotatedLogs,
+    });
+
+    this.versionManager = new VersionManager({
+      stateDir: this.stateDir,
+      persistSettings: persistProjects,
+    });
+
     this.manager = new ServiceManager(options.initialProjects ?? [], {
       registry: this.registry,
+      logStore: this.logStore,
       callbacks: {
         onStatusChange: (info) => {
           this.broadcastEvent({
@@ -128,6 +149,9 @@ export class DaemonServer {
             timestamp: new Date().toISOString(),
             projects,
           });
+        },
+        onLogEntry: (info) => {
+          this.broadcastLogLine(info.projectRoot, info.serviceName, info.entry);
         },
       },
     });
@@ -155,6 +179,20 @@ export class DaemonServer {
       projectCount: this.manager.getRegisteredProjects().length,
       serviceCounts: this.manager.getQuickServiceCounts(),
     };
+  }
+
+  private broadcastLogLine(projectRoot: string, serviceName: string, entry: unknown): void {
+    const key = `${path.resolve(projectRoot)}::${serviceName}`;
+    const clients = this.logStreams.get(key);
+    if (!clients || clients.size === 0) return;
+    const payload = `event: log_line\ndata: ${JSON.stringify(entry)}\n\n`;
+    for (const client of clients) {
+      try {
+        client.write(payload);
+      } catch {
+        clients.delete(client);
+      }
+    }
   }
 
   private broadcastEvent(event: DaemonEvent): void {
@@ -188,7 +226,17 @@ export class DaemonServer {
           this.manager.getProjectSummaries(),
           this.manager.listServices(),
         ]);
-        const initialState = { projects, services, stats: this.getStats() };
+        const initialState = {
+          projects,
+          services,
+          stats: this.getStats(),
+          version: {
+            currentVersion: this.versionManager.version,
+            nodeVersion: process.version,
+            platform: process.platform,
+            arch: process.arch,
+          },
+        };
         const safeJson = JSON.stringify(initialState).replace(/</g, "\\u003c");
         html = html.replace(
           '<script src="/app.js"></script>',
@@ -272,6 +320,95 @@ export class DaemonServer {
 
       if (method === "GET" && pathname === "/api/stats") {
         sendJson(res, 200, this.getStats());
+        return;
+      }
+
+      // Version & Update Management APIs
+      if (method === "GET" && pathname === "/api/version") {
+        const forceCheck = reqUrl.searchParams.get("check") === "1" || reqUrl.searchParams.get("check") === "true";
+        const info = await this.versionManager.getVersionInfo({ forceCheck });
+        sendJson(res, 200, info);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/version/repo") {
+        const body = await readJsonBody<{ repo?: string | null }>(req);
+        const repo = await this.versionManager.setUpdateRepo(body.repo ?? null);
+        const info = await this.versionManager.getVersionInfo({ forceCheck: Boolean(repo) });
+        sendJson(res, 200, { updateRepo: repo, version: info });
+        return;
+      }
+
+      // Log Management APIs (errors, clear, download, real-time SSE stream)
+      if (method === "GET" && pathname === "/api/logs/errors") {
+        const projectRoot = reqUrl.searchParams.get("projectRoot");
+        const serviceName = reqUrl.searchParams.get("serviceName");
+        if (!projectRoot || !serviceName) {
+          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+          return;
+        }
+        const result = await this.manager.getLogErrors(projectRoot, serviceName);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/logs/clear") {
+        const body = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
+        if (!body.projectRoot || !body.serviceName) {
+          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+          return;
+        }
+        const result = await this.manager.clearLogs(body.projectRoot, body.serviceName);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/logs/download") {
+        const projectRoot = reqUrl.searchParams.get("projectRoot");
+        const serviceName = reqUrl.searchParams.get("serviceName");
+        if (!projectRoot || !serviceName) {
+          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+          return;
+        }
+        const { filename, content } = await this.manager.getRawLogForDownload(
+          projectRoot,
+          serviceName
+        );
+        const buf = Buffer.from(content, "utf8");
+        res.writeHead(200, {
+          "content-type": "text/plain; charset=utf-8",
+          "content-disposition": `attachment; filename="${filename}"`,
+          "content-length": buf.byteLength,
+          "cache-control": "no-store",
+        });
+        res.end(buf);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/logs/stream") {
+        const projectRoot = reqUrl.searchParams.get("projectRoot");
+        const serviceName = reqUrl.searchParams.get("serviceName");
+        if (!projectRoot || !serviceName) {
+          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+          return;
+        }
+        const key = `${path.resolve(projectRoot)}::${serviceName}`;
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+        });
+        let set = this.logStreams.get(key);
+        if (!set) {
+          set = new Set();
+          this.logStreams.set(key, set);
+        }
+        set.add(res);
+        res.write(`event: connected\ndata: ${JSON.stringify({ projectRoot: path.resolve(projectRoot), serviceName })}\n\n`);
+        req.once("close", () => {
+          set?.delete(res);
+          if (set && set.size === 0) this.logStreams.delete(key);
+        });
         return;
       }
 
@@ -428,6 +565,7 @@ export class DaemonServer {
         const levelParam = reqUrl.searchParams.get("level") as LogLevel | null;
         const keywordParam = reqUrl.searchParams.get("keyword") || undefined;
         const startupOnly = reqUrl.searchParams.get("startupOnly") === "true";
+        const errorsOnly = reqUrl.searchParams.get("errorsOnly") === "true";
 
         const result = await this.manager.getLogs({
           projectRoot,
@@ -436,6 +574,7 @@ export class DaemonServer {
           level: levelParam || undefined,
           keyword: keywordParam,
           startupOnly,
+          errorsOnly,
         });
         sendJson(res, 200, result);
         return;
@@ -539,6 +678,16 @@ export class DaemonServer {
       }
     }
     this.sseClients.clear();
+    for (const set of this.logStreams.values()) {
+      for (const client of set) {
+        try {
+          client.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.logStreams.clear();
 
     await this.manager.shutdownAll();
 

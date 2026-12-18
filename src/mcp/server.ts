@@ -60,7 +60,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "spring-boot-mcp",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   // 1. list_services
@@ -298,18 +298,26 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         .boolean()
         .optional()
         .describe("Only return logs captured during the startup phase."),
+      errorsOnly: z
+        .boolean()
+        .optional()
+        .describe("Only return ERROR / stderr log lines and aggregated Java/Spring exception summaries."),
     },
     async (args) => {
       try {
         const { projectRoot, serviceName } = await resolveTarget(args);
-        const result = await client.getLogs({
-          projectRoot,
-          serviceName,
-          lines: args.lines,
-          level: args.level as LogLevel | undefined,
-          keyword: args.keyword,
-          startupOnly: args.startupOnly,
-        });
+        const [result, errorReport] = await Promise.all([
+          client.getLogs({
+            projectRoot,
+            serviceName,
+            lines: args.lines,
+            level: args.level as LogLevel | undefined,
+            keyword: args.keyword,
+            startupOnly: args.startupOnly,
+            errorsOnly: args.errorsOnly,
+          }),
+          client.getLogErrors(projectRoot, serviceName).catch(() => null),
+        ]);
         const formattedLines = result.entries.map(
           (e) => `[${e.timestamp}] [${e.level}] [${e.phase}] ${e.message}`
         );
@@ -321,6 +329,19 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           totalBuffered: result.totalBuffered,
           matchedCount: result.matchedCount,
           returnedCount: formattedLines.length,
+          errorSummary: errorReport
+            ? {
+                totalErrors: errorReport.totalErrors,
+                uniqueErrors: errorReport.uniqueErrors,
+                topErrors: errorReport.groups.slice(0, 5).map((g) => ({
+                  exceptionType: g.exceptionType,
+                  message: g.message,
+                  rootCause: g.rootCause,
+                  count: g.count,
+                  lastSeen: g.lastSeen,
+                })),
+              }
+            : undefined,
           logs: formattedLines,
         });
       } catch (err) {

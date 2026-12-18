@@ -286,3 +286,49 @@ export interface ResolvedServiceRef {
   serviceName: string;
   serviceId: string;
 }
+
+export interface LogErrorGroup {
+  id: string;
+  timestamp: string;
+  exceptionType: string;
+  message: string;
+  rootCause?: string;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  lines: string[];
+  lineIndex: number;
+}
+
+export interface LogFileStats {
+  filePath: string;
+  sizeBytes: number;
+  rotatedFiles: number;
+  exists: boolean;
+}
+
+export interface LogErrorsResult {
+  serviceName: string;
+  projectName?: string;
+  serviceId?: string;
+  projectRoot: string;
+  totalErrors: number;
+  uniqueErrors: number;
+  groups: LogErrorGroup[];
+  fileStats?: LogFileStats;
+}
+
+export interface VersionInfo {
+  currentVersion: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  updateRepo: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  releaseNotes: string | null;
+  checkedAt: string | null;
+  checkStatus: "ok" | "unconfigured" | "offline" | "error";
+  errorMessage?: string;
+}

@@ -2,7 +2,7 @@
 
 面向 AI Coding Agent（Cursor、Claude Code 等）的 **本地多微服务 Spring Boot 服务管理与调试 MCP Server + 低内存可视化桌面控制台**。
 
-采用 **「常驻 Daemon + 极简 MCP 层 + 零框架桌面端」** 架构，专为本地多微服务开发联调设计，支持 **Windows / macOS / Linux** 跨平台运行。
+采用 **「常驻 Daemon + 极简 MCP 层 + 零框架桌面端 / Tauri v2 双平台原生壳」** 架构，专为本地多微服务开发联调设计，全面支持 **macOS (Apple Silicon / Intel) 与 Windows**（同时兼容 Linux）。
 
 ---
 
@@ -12,37 +12,42 @@
    - 导入项目时，自动优先解析 `.idea/runConfigurations/*.xml`（共享运行配置，最高优先级）与 `.idea/workspace.xml`（`RunManager`）。
    - 自动提取并真实应用 IDEA 配置中的 **Active Profiles**、**VM Parameters**（含 `-Dserver.port=...` 等）、**Program Parameters**（含 `--server.port=...` 等）、**Environment Variables** 与 **Working Directory**（支持 `$PROJECT_DIR$` / `$MODULE_DIR$` 宏展开）。
    - 同一模块下存在多个 IDEA 运行配置（如 `dev` 与 `local`）时全部保留，桌面端清晰展示 `IDEA` 徽章及生效的启动参数。
-2. **低内存可视化桌面端（零 Electron 负担）**
-   - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，总静态资源仅 **44 KB**，直接由常驻 Daemon 提供服务，Daemon 常驻内存约 **40~75 MB RSS**，零额外框架运行时开销）。
-   - **一键独立窗口启动**：执行 `spring-mcp ui` 自动拉起后台 Daemon 并以系统 Edge/Chrome 独立无地址栏应用窗口打开。
-   - **可选 Tauri v2 原生桌面壳**（位于 `desktop/`）：基于系统原生 WebView（Windows WebView2 / macOS WKWebView / Linux WebKitGTK），无需打包 Chromium。
-   - **可视化项目导入**：支持调用系统原生文件夹选择框（Windows/macOS/Linux）、内置目录浏览器（自动高亮 `IDEA` / `Maven` / `Gradle` 项目目录）以及路径直接输入。
-   - **桌面端 <-> MCP 实时同步**：在桌面端导入的项目会持久化到 `~/.spring-mcp/projects.json`，Cursor / Claude Code 中的 MCP Server 无需反复修改 `mcp.json` 即可自动发现和管理这些项目下的服务；服务状态通过 SSE (`/api/events`) 实时推送。
-3. **两层架构，跨会话保活**
-   - **常驻 Daemon**（默认监听 `127.0.0.1:47891`，状态写入 `~/.spring-mcp/daemon.json`）：统一托管子进程生命周期、2000 行环形日志缓冲与服务注册表。AI 对话断开或切换新会话后，已启动的微服务依然在线。
-   - **极简 Stdio MCP Server**：仅暴露 **6 个高信噪比工具**，减少工具 schema 的 token 消耗。
-4. **安全启停与运行态对齐**
-   - 结合端口探测与 `jps -l` 区分 `stopped` / `starting` / `running` / `failed` / `external_running`（如 IDEA 或手动终端已运行的服务），**避免端口冲突且绝不误杀外部进程**。
-   - 跨平台精准进程树停止：POSIX 使用独立进程组（`process.kill(-pid)`），Windows 使用 `taskkill /PID <pid> /T /F`。
+2. **应用日志管理与 Java/Spring 异常排查**
+   - **磁盘滚动持久化日志**：每个受管服务的日志自动持久化至 `~/.spring-mcp/logs/<项目名>/<服务名>/current.log`，默认单文件上限 **5 MB**、自动轮转保留 **3 份历史文件**（`.1.log` ~ `.3.log`）。
+   - **Java/Spring 堆栈自动聚合与 Root Cause 提取**：自动将跨行的 `Exception` / `Error` / `ERROR` 日志、`\tat ...`、`Caused by: ...`、`... N more` 聚合为结构化异常卡片，按异常类型去重计数并高亮根因（`Root Cause`），大幅缩短排错时间。
+   - **SSE 实时日志流与日志排查面板**：桌面端升级为双标签 **「日志排查面板」**（`实时日志` / `异常堆栈 (N)`），通过 `GET /api/logs/stream` 实时推送日志，支持级别筛选（`ALL/ERROR/WARN/INFO`）、关键词/正则搜索、仅看启动日志、暂停/继续滚动、磁盘体积徽章、一键导出 `.log` 与清空日志。
+   - **MCP 诊断增强**：`get_logs` 工具新增 `errorsOnly` 参数，并随结果返回紧凑的 `errorSummary`（总异常数、去重异常数与 Top 异常摘要），便于 AI Agent 快速定位启动或运行期故障。
+3. **软件版本管理与更新检查**
+   - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。
+   - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。
+   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.2.0`）及新版本提示红/蓝点，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令及下载链接。
+4. **macOS & Windows 原生桌面端支持（低内存、零 Electron 负担）**
+   - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务，Daemon 内存约 **40~80 MB RSS**）。
+   - **跨平台一键独立窗口**：`spring-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
+   - **Tauri v2 双平台原生安装包**（`desktop/`）：
+     - **macOS**：支持 Apple Silicon（`aarch64-apple-darwin`）与 Intel（`x86_64-apple-darwin`）`.dmg` / `.app`，内置 Finder 启动场景下的多路径 Node 解析（Homebrew / `/usr/local` / nvm / fnm / volta / `PATH`）。
+     - **Windows**：支持 `.exe`（NSIS）与 `.msi` 安装包，复用系统 WebView2 且拉起后台 Daemon 时自动设置 `CREATE_NO_WINDOW`，彻底避免黑框闪烁。
+   - **GitHub Actions 自动跨平台发版**：推送 `v*` 标签或手动触发 `.github/workflows/release-desktop.yml` 即可自动构建 macOS（arm64 + x64）与 Windows（x64）安装包并发布到 GitHub Releases。
+5. **两层架构、多项目隔离与安全启停**
+   - **常驻 Daemon**（默认监听 `127.0.0.1:47891`，状态写入 `~/.spring-mcp/daemon.json`）：统一托管子进程、日志与项目注册表，AI 会话断开后微服务依然保活。
+   - 结合端口探测与 `jps -l` 区分 `stopped` / `starting` / `running` / `failed` / `external_running`，**绝不误杀外部进程**；POSIX 使用进程组停止，Windows 使用 `taskkill /PID <pid> /T /F`。
 
 ---
-
 
 ## 多项目隔离与按项目展示
 
 可以同时导入多个项目，不同项目里的同名服务（例如 `mall-cloud/user-service` 与 `crm-platform/user-service`）会被完全区分开：
 
-- **唯一项目名 `projectName`**：优先使用导入时填写的「项目别名」；未填时使用文件夹名。若两个项目文件夹同名且都没有别名，会按导入顺序自动区分成 `demo-app`、`demo-app-2`。别名会持久化到 `~/.spring-mcp/projects.json`，也可以通过 `PATCH /api/projects`（`{ "path": "...", "alias": "..." }`）修改；与其他项目冲突的别名会被拒绝。
-- **复合服务 ID `serviceId`**：每个服务都会带上 `projectName`、`projectRoot` 和 `serviceId = <projectName>/<serviceName>`。进程、日志缓冲、健康检查和 SSE 事件都按 `<项目绝对路径>::<服务名>` 作为内部键，不会互相串。
+- **唯一项目名 `projectName`**：优先使用导入时填写的「项目别名」；未填时使用文件夹名。若两个项目文件夹同名且都没有别名，会按导入顺序自动区分成 `demo-app`、`demo-app-2`。别名持久化在 `~/.spring-mcp/projects.json`，可通过 `PATCH /api/projects` 修改。
+- **复合服务 ID `serviceId`**：每个服务都带有 `projectName`、`projectRoot` 和 `serviceId = <projectName>/<serviceName>`。进程、日志缓冲、磁盘日志文件、健康检查与 SSE 事件均按 `<项目绝对路径>::<服务名>` 隔离。
 - **MCP 调用定位规则**：
   1. 传了 `project`（项目名、别名或项目路径；`projectRoot` 仍然兼容）时，只在该项目内查找；
   2. 否则如果 `serviceName` 是 `<projectName>/<serviceName>` 形式的完整 serviceId，就精确定位到该项目；
   3. 否则在所有已注册项目中查找：只匹配到 1 个就使用它；匹配到多个时返回明确的歧义错误并列出所有 serviceId，**不会猜测**。
-- **桌面端**：在「全部项目」视图中，服务按项目分组展示，每个项目分组都可以折叠，并显示「运行中 / 总数」、重新扫描和移除项目；日志抽屉标题显示 `项目名 / 服务名`。导入弹窗新增「项目别名（可选）」。
 
 ```text
 start_service  { "serviceName": "mall-cloud/user-service" }
-get_logs       { "project": "crm-platform", "serviceName": "user-service" }
+get_logs       { "project": "crm-platform", "serviceName": "user-service", "errorsOnly": true }
 ```
 
 ---
@@ -55,8 +60,22 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service" }
 | `start_service` | 启动指定服务（自动应用 IDEA 的 Profile/VM/程序参数/环境变量，支持 `debug`、`buildUpstream`、`timeoutMs`），默认等待就绪 |
 | `stop_service` | 按进程树安全停止受管服务（拒绝停止外部进程） |
 | `restart_service` | 安全重启受管服务 |
-| `get_logs` | 从环形缓冲按条件检索紧凑日志（`lines`、`level`、`keyword`、`startupOnly`） |
+| `get_logs` | 按条件检索日志（`lines`、`level`、`keyword`、`startupOnly`、`errorsOnly`），同时返回结构化 `errorSummary` 异常摘要 |
 | `check_health` | 检查进程存活、TCP 端口监听与 Actuator `/health` 状态 |
+
+---
+
+## Daemon HTTP API 速览（日志与版本）
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/logs?projectRoot=...&serviceName=...` | 查询内存环形缓冲日志（支持 `lines` / `level` / `keyword` / `startupOnly` / `errorsOnly`）与磁盘日志文件统计 |
+| `GET /api/logs/errors?projectRoot=...&serviceName=...` | 获取聚合去重后的 Java/Spring 异常堆栈列表与 `Root Cause` |
+| `GET /api/logs/stream?projectRoot=...&serviceName=...` | SSE 实时日志推送流（`event: log_line`） |
+| `GET /api/logs/download?projectRoot=...&serviceName=...` | 下载当前服务完整磁盘日志（`Content-Disposition: attachment`） |
+| `POST /api/logs/clear` | 清空指定服务的内存日志缓冲与磁盘持久化日志文件 |
+| `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果 |
+| `POST /api/version/repo` | 保存用于检测更新的 GitHub `owner/repo` 至 `~/.spring-mcp/settings.json` |
 
 ---
 
@@ -72,7 +91,7 @@ npm run build
 npm test
 ```
 
-### 2. 启动可视化桌面端（推荐）
+### 2. 启动可视化桌面端（macOS / Windows / Linux）
 
 ```bash
 # 自动启动常驻 Daemon 并以独立桌面窗口打开控制台
@@ -83,7 +102,7 @@ node dist/cli.js ui
 
 ### 3. 在 Cursor 中配置 MCP
 
-在桌面端导入项目后，Cursor 的 `.cursor/mcp.json` 甚至无需硬编码 `--project`（会自动读取桌面端已导入的所有项目）：
+在桌面端导入项目后，Cursor 的 `.cursor/mcp.json` 无需硬编码 `--project`（会自动读取桌面端已导入的所有项目）：
 
 ```json
 {
@@ -99,8 +118,6 @@ node dist/cli.js ui
 }
 ```
 
-> 如需在 CLI 中额外指定默认项目，仍可附加 `--project D:\\project\\your-spring-repo` 或设置环境变量 `SPRING_MCP_PROJECTS`。
-
 ### 4. 在 Claude Code 中配置 MCP
 
 ```bash
@@ -109,18 +126,39 @@ claude mcp add spring-boot -- node /path/to/spring-boot-mcp/dist/cli.js serve
 
 ---
 
-## Tauri v2 原生桌面应用打包（可选）
+## macOS 与 Windows 原生桌面端构建 & 自动发版
 
-`desktop/` 目录提供了最小化 Tauri v2 原生壳（Windows 使用系统自带 WebView2，内存占用低、无需内置 Chromium）。在 Windows 上安装 Rust 工具链后即可构建原生 `.exe` / 安装包：
+`desktop/` 目录提供了 **Tauri v2** 原生桌面壳，复用了系统原生 WebView（macOS WKWebView / Windows WebView2），并将编译后的 `dist/` 一并作为桌面端资源打包。
+
+### 本地构建
+
+前置要求：Node.js >= 20、Rust 工具链（`rustup`）；macOS 需安装 Xcode Command Line Tools，Windows 需安装 MSVC Build Tools 与 WebView2。
 
 ```bash
-# 先在根目录构建 Node Daemon
+# 1. 在根目录构建 CLI / Daemon 与桌面 UI 静态资源
+npm install
 npm run build
 
-# 进入 desktop 构建 Tauri 原生桌面端
+# 2. 进入 desktop 构建当前系统对应的安装包
+#    - macOS: 生成 .dmg 与 .app
+#    - Windows: 生成 NSIS (.exe) 与 .msi
 cd desktop
 npm install
 npm run tauri build
+```
+
+### 版本同步与 GitHub Actions 自动发版
+
+```bash
+# 升级版本号并同步到 package.json / desktop/package.json / tauri.conf.json / Cargo.toml
+npm run version:bump -- 0.3.0
+
+# 仅校验/同步当前 package.json 版本号
+npm run version:sync
+
+# 推送标签触发 .github/workflows/release-desktop.yml 自动构建 macOS (arm64 + x64) 与 Windows (x64) 安装包
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 ---
@@ -128,8 +166,6 @@ npm run tauri build
 ## 可选项目配置：`.spring-mcp.yaml`
 
 优先级顺序：**`.spring-mcp.yaml` 显式覆盖 > IntelliJ IDEA 运行配置（`.idea`） > `application.yml/.properties` 自动扫描**。
-
-如需补充依赖顺序、自定义启动命令或覆盖参数，可在项目根目录放置 `.spring-mcp.yaml`：
 
 ```yaml
 services:
@@ -156,7 +192,7 @@ groups:
 
 ---
 
-## CLI 用法
+## CLI 与环境变量
 
 ```bash
 # 启动 Stdio MCP Server（默认命令，会自动拉起后台 Daemon）
@@ -178,15 +214,5 @@ node dist/cli.js stop-daemon
 环境变量：
 - `SPRING_MCP_PROJECTS`：默认项目根目录列表（逗号或分号分隔）
 - `SPRING_MCP_DAEMON_PORT`：Daemon 监听端口（默认 `47891`）
-- `SPRING_MCP_STATE_DIR`：`daemon.json` 与 `projects.json` 状态目录（默认 `~/.spring-mcp`）
-
----
-
-## 推送到 GitHub
-
-在 GitHub 新建空仓库（例如 `spring-boot-mcp`）后执行：
-
-```bash
-git remote add origin https://github.com/<你的用户名>/spring-boot-mcp.git
-git push -u origin main
-```
+- `SPRING_MCP_STATE_DIR`：状态与日志目录（默认 `~/.spring-mcp`，日志文件位于 `<stateDir>/logs/`）
+- `SPRING_MCP_UPDATE_REPO`：用于检查更新的 GitHub 仓库（格式 `owner/repo`，亦可在桌面端版本弹窗中配置）
