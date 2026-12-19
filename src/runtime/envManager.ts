@@ -10,6 +10,7 @@ import type {
   DetectedNode,
   DetectedPackageManager,
   DiscoveredService,
+  EffectiveProjectConfigSummary,
   EnvConfigFile,
   EnvHealthStatus,
   EnvInstallJob,
@@ -69,6 +70,73 @@ async function safeRealpath(p: string): Promise<string> {
     return path.resolve(p);
   }
 }
+/**
+ * Resolve a custom dependency config path (settings.xml, init.gradle, .npmrc, local repo, etc.).
+ * Supports absolute paths, ~/... home-relative paths, and paths relative to projectRoot.
+ */
+export function resolveConfigPath(rawPath: string | undefined, projectRoot: string): string | undefined {
+  if (!rawPath) return undefined;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return undefined;
+  let expanded = trimmed;
+  if (expanded === "~" || expanded.startsWith("~/") || expanded.startsWith("~\\")) {
+    expanded = path.join(os.homedir(), expanded.slice(1));
+  }
+  if (path.isAbsolute(expanded)) {
+    return path.normalize(expanded);
+  }
+  return path.resolve(projectRoot, expanded);
+}
+
+function normalizeVer(v: string): string {
+  return v.trim().replace(/^v/i, "");
+}
+
+export function matchJdkByVersion(jdks: DetectedJdk[], requested: string): DetectedJdk | undefined {
+  const target = normalizeVer(requested);
+  if (!target) return undefined;
+  const exact = jdks.find((j) => normalizeVer(j.version) === target);
+  if (exact) return exact;
+  const prefix = jdks.find((j) => normalizeVer(j.version).startsWith(target + "."));
+  if (prefix) return prefix;
+  const reqMajor = parseMajorVersion(target);
+  if (reqMajor) {
+    return jdks.find((j) => j.major === reqMajor);
+  }
+  return undefined;
+}
+
+export function matchBuildToolByVersion(
+  tools: DetectedBuildTool[],
+  requested: string
+): DetectedBuildTool | undefined {
+  const target = normalizeVer(requested);
+  if (!target) return undefined;
+  const exact = tools.find((t) => normalizeVer(t.version) === target);
+  if (exact) return exact;
+  const prefix = tools.find((t) => normalizeVer(t.version).startsWith(target + "."));
+  if (prefix) return prefix;
+  const reqMajor = parseMajorVersion(target);
+  if (reqMajor) {
+    return tools.find((t) => parseMajorVersion(t.version) === reqMajor);
+  }
+  return undefined;
+}
+
+export function matchNodeByVersion(nodes: DetectedNode[], requested: string): DetectedNode | undefined {
+  const target = normalizeVer(requested);
+  if (!target) return undefined;
+  const exact = nodes.find((n) => normalizeVer(n.version) === target);
+  if (exact) return exact;
+  const prefix = nodes.find((n) => normalizeVer(n.version).startsWith(target + "."));
+  if (prefix) return prefix;
+  const reqMajor = parseMajorVersion(target);
+  if (reqMajor) {
+    return nodes.find((n) => n.major === reqMajor);
+  }
+  return undefined;
+}
+
 
 async function execCapture(
   bin: string,
@@ -299,7 +367,13 @@ export interface EffectiveServiceEnv {
   gradleBin?: string;
   nodeHome?: string;
   nodeBin?: string;
+  packageManager?: PackageManager;
   packageManagerBin?: string;
+  mavenSettingsPath?: string;
+  mavenLocalRepo?: string;
+  gradleInitScript?: string;
+  gradleUserHome?: string;
+  npmrcPath?: string;
   preflightErrors: string[];
   warnings: string[];
 }
@@ -414,6 +488,20 @@ export class EnvManager {
     if (o.mavenBin?.trim()) out.mavenBin = o.mavenBin.trim();
     if (o.gradleBin?.trim()) out.gradleBin = o.gradleBin.trim();
     if (o.nodeHome?.trim()) out.nodeHome = o.nodeHome.trim();
+    if (o.packageManager && ["npm", "pnpm", "yarn", "bun"].includes(o.packageManager)) {
+      out.packageManager = o.packageManager;
+    }
+    if (o.packageManagerBin?.trim()) out.packageManagerBin = o.packageManagerBin.trim();
+    if (o.jdkVersion?.trim()) out.jdkVersion = o.jdkVersion.trim();
+    if (o.mavenVersion?.trim()) out.mavenVersion = o.mavenVersion.trim();
+    if (o.gradleVersion?.trim()) out.gradleVersion = o.gradleVersion.trim();
+    if (o.nodeVersion?.trim()) out.nodeVersion = o.nodeVersion.trim();
+    if (o.packageManagerVersion?.trim()) out.packageManagerVersion = o.packageManagerVersion.trim();
+    if (o.mavenSettingsPath?.trim()) out.mavenSettingsPath = o.mavenSettingsPath.trim();
+    if (o.mavenLocalRepo?.trim()) out.mavenLocalRepo = o.mavenLocalRepo.trim();
+    if (o.gradleInitScript?.trim()) out.gradleInitScript = o.gradleInitScript.trim();
+    if (o.gradleUserHome?.trim()) out.gradleUserHome = o.gradleUserHome.trim();
+    if (o.npmrcPath?.trim()) out.npmrcPath = o.npmrcPath.trim();
     return out;
   }
 
@@ -847,6 +935,162 @@ export class EnvManager {
       }
     }
 
+    // Validate per-project version overrides & custom dependency configuration files
+    const defaults = this.config.defaults;
+    const effJdkVersion = projOverride.jdkVersion ?? defaults.jdkVersion;
+    const effMavenVersion = projOverride.mavenVersion ?? defaults.mavenVersion;
+    const effGradleVersion = projOverride.gradleVersion ?? defaults.gradleVersion;
+    const effNodeVersion = projOverride.nodeVersion ?? defaults.nodeVersion;
+    const effPm = projOverride.packageManager ?? defaults.packageManager;
+    const effPmVersion = projOverride.packageManagerVersion ?? defaults.packageManagerVersion;
+
+    if (hasJavaServices && !projOverride.javaHome && effJdkVersion) {
+      const matched = matchJdkByVersion(detected.jdks, effJdkVersion);
+      if (!matched) {
+        const major = parseMajorVersion(effJdkVersion);
+        issues.push({
+          severity: "missing",
+          kind: "jdk",
+          message: `项目已指定 JDK 版本 ${effJdkVersion}，但本机未找到匹配 JDK`,
+          hint: `可一键安装 Adoptium Temurin JDK ${major ?? effJdkVersion} 或修改项目 JDK 配置`,
+          installable: { kind: "jdk", version: String(major ?? effJdkVersion) },
+        });
+      }
+    }
+
+    if (hasJavaServices && !projOverride.mavenBin && effMavenVersion) {
+      const matched = matchBuildToolByVersion(detected.mavens, effMavenVersion);
+      if (!matched) {
+        issues.push({
+          severity: "missing",
+          kind: "maven",
+          message: `项目已指定 Maven 版本 ${effMavenVersion}，但本机未安装该版本`,
+          hint: `可点击一键安装托管版 Apache Maven ${effMavenVersion} 或更换版本`,
+          installable: { kind: "maven", version: effMavenVersion },
+        });
+      }
+    }
+
+    if (hasJavaServices && !projOverride.gradleBin && effGradleVersion) {
+      const matched = matchBuildToolByVersion(detected.gradles, effGradleVersion);
+      if (!matched) {
+        issues.push({
+          severity: "missing",
+          kind: "gradle",
+          message: `项目已指定 Gradle 版本 ${effGradleVersion}，但本机未安装该版本`,
+          hint: `请安装 Gradle ${effGradleVersion} 或使用项目 gradlew 包装器`,
+        });
+      }
+    }
+
+    if (hasFrontendServices && !projOverride.nodeHome && effNodeVersion) {
+      const matched = matchNodeByVersion(detected.nodes, effNodeVersion);
+      if (!matched) {
+        const major = parseMajorVersion(effNodeVersion);
+        issues.push({
+          severity: "missing",
+          kind: "node",
+          message: `项目已指定 Node.js 版本 ${effNodeVersion}，但本机未安装该版本`,
+          hint: `可点击一键安装托管版 Node.js ${major ?? effNodeVersion}`,
+          installable: { kind: "node", version: String(major ?? effNodeVersion) },
+        });
+      }
+    }
+
+    if (hasFrontendServices && effPm && !projOverride.packageManagerBin) {
+      const pmInfo = detected.packageManagers.find((p) => p.name === effPm);
+      if (!pmInfo || !pmInfo.available) {
+        issues.push({
+          severity: "missing",
+          kind: "packageManager",
+          message: `项目已指定前端包管理器 ${effPm}，但本机未检测到`,
+          hint: `请安装 ${effPm}（例如 npm install -g ${effPm}）或手动指定可执行路径`,
+        });
+      }
+    }
+
+    const mavenSettingsPath = resolveConfigPath(
+      projOverride.mavenSettingsPath ?? defaults.mavenSettingsPath,
+      resolvedRoot
+    );
+    const mavenLocalRepo = resolveConfigPath(
+      projOverride.mavenLocalRepo ?? defaults.mavenLocalRepo,
+      resolvedRoot
+    );
+    const gradleInitScript = resolveConfigPath(
+      projOverride.gradleInitScript ?? defaults.gradleInitScript,
+      resolvedRoot
+    );
+    const gradleUserHome = resolveConfigPath(
+      projOverride.gradleUserHome ?? defaults.gradleUserHome,
+      resolvedRoot
+    );
+    const npmrcPath = resolveConfigPath(
+      projOverride.npmrcPath ?? defaults.npmrcPath,
+      resolvedRoot
+    );
+
+    const mavenSettingsExists = mavenSettingsPath ? await pathExists(mavenSettingsPath) : undefined;
+    const mavenLocalRepoExists = mavenLocalRepo ? await pathExists(mavenLocalRepo) : undefined;
+    const gradleInitScriptExists = gradleInitScript ? await pathExists(gradleInitScript) : undefined;
+    const gradleUserHomeExists = gradleUserHome ? await pathExists(gradleUserHome) : undefined;
+    const npmrcExists = npmrcPath ? await pathExists(npmrcPath) : undefined;
+
+    if (mavenSettingsPath && !mavenSettingsExists) {
+      issues.push({
+        severity: "missing",
+        kind: "config",
+        message: `配置的 Maven settings.xml 不存在: ${mavenSettingsPath}`,
+        hint: "请在「运行环境」重新选择有效的 settings.xml 文件或清空该项",
+      });
+    }
+    if (mavenLocalRepo && !mavenLocalRepoExists) {
+      issues.push({
+        severity: "warning",
+        kind: "config",
+        message: `配置的 Maven 本地仓库目录尚不存在: ${mavenLocalRepo}`,
+        hint: "首次 Maven 编译时将自动创建该目录；如路径有误请修改",
+      });
+    }
+    if (gradleInitScript && !gradleInitScriptExists) {
+      issues.push({
+        severity: "missing",
+        kind: "config",
+        message: `配置的 Gradle init script 不存在: ${gradleInitScript}`,
+        hint: "请在「运行环境」重新选择有效的 init.gradle / init.gradle.kts 或清空该项",
+      });
+    }
+    if (gradleUserHome && !gradleUserHomeExists) {
+      issues.push({
+        severity: "warning",
+        kind: "config",
+        message: `配置的 GRADLE_USER_HOME 目录尚不存在: ${gradleUserHome}`,
+        hint: "首次 Gradle 构建时将自动创建该目录；如路径有误请修改",
+      });
+    }
+    if (npmrcPath && !npmrcExists) {
+      issues.push({
+        severity: "missing",
+        kind: "config",
+        message: `配置的前端 .npmrc 文件不存在: ${npmrcPath}`,
+        hint: "请在「运行环境」重新选择有效的 .npmrc 文件或清空该项",
+      });
+    }
+
+    const effectiveConfig: EffectiveProjectConfigSummary = {
+      ...(effJdkVersion ? { jdkVersion: effJdkVersion } : {}),
+      ...(effMavenVersion ? { mavenVersion: effMavenVersion } : {}),
+      ...(effGradleVersion ? { gradleVersion: effGradleVersion } : {}),
+      ...(effNodeVersion ? { nodeVersion: effNodeVersion } : {}),
+      ...(effPm ? { packageManager: effPm } : {}),
+      ...(effPmVersion ? { packageManagerVersion: effPmVersion } : {}),
+      ...(mavenSettingsPath ? { mavenSettingsPath, mavenSettingsExists } : {}),
+      ...(mavenLocalRepo ? { mavenLocalRepo, mavenLocalRepoExists } : {}),
+      ...(gradleInitScript ? { gradleInitScript, gradleInitScriptExists } : {}),
+      ...(gradleUserHome ? { gradleUserHome, gradleUserHomeExists } : {}),
+      ...(npmrcPath ? { npmrcPath, npmrcExists } : {}),
+    };
+
     const status: EnvHealthStatus = issues.some((i) => i.severity === "missing")
       ? "missing"
       : issues.some((i) => i.severity === "warning")
@@ -863,10 +1107,15 @@ export class EnvManager {
       requiredNodeVersion,
       requiredBuildTool,
       hasWrapper,
-      requiredPackageManager,
+      requiredPackageManager: effPm ?? requiredPackageManager,
       hasNodeModules,
-      selectedJavaHome: projOverride.javaHome ?? this.config.defaults.javaHome,
-      selectedNodeHome: projOverride.nodeHome ?? this.config.defaults.nodeHome,
+      selectedJavaHome: projOverride.javaHome ?? defaults.javaHome,
+      selectedMavenBin: projOverride.mavenBin ?? defaults.mavenBin,
+      selectedGradleBin: projOverride.gradleBin ?? defaults.gradleBin,
+      selectedNodeHome: projOverride.nodeHome ?? defaults.nodeHome,
+      selectedPackageManager: effPm,
+      override: Object.keys(projOverride).length > 0 ? { ...projOverride } : undefined,
+      effectiveConfig: Object.keys(effectiveConfig).length > 0 ? effectiveConfig : undefined,
       issues,
     };
   }
@@ -891,21 +1140,66 @@ export class EnvManager {
     let gradleBin: string | undefined;
     let nodeHome: string | undefined;
     let nodeBin: string | undefined;
+    let packageManager: PackageManager | undefined;
     let packageManagerBin: string | undefined;
+
+    const mavenSettingsPath = resolveConfigPath(
+      svcOverride.mavenSettingsPath ?? projOverride.mavenSettingsPath ?? defaults.mavenSettingsPath,
+      resolvedRoot
+    );
+    const mavenLocalRepo = resolveConfigPath(
+      svcOverride.mavenLocalRepo ?? projOverride.mavenLocalRepo ?? defaults.mavenLocalRepo,
+      resolvedRoot
+    );
+    const gradleInitScript = resolveConfigPath(
+      svcOverride.gradleInitScript ?? projOverride.gradleInitScript ?? defaults.gradleInitScript,
+      resolvedRoot
+    );
+    const gradleUserHome = resolveConfigPath(
+      svcOverride.gradleUserHome ?? projOverride.gradleUserHome ?? defaults.gradleUserHome,
+      resolvedRoot
+    );
+    const npmrcPath = resolveConfigPath(
+      svcOverride.npmrcPath ?? projOverride.npmrcPath ?? defaults.npmrcPath,
+      resolvedRoot
+    );
 
     const kind = service.kind ?? "spring-boot";
 
     if (kind === "spring-boot") {
+      // JDK: explicit path > version override > service.javaHome > defaults > auto-match
       const reqJavaMajor = parseMajorVersion(service.requiredJavaVersion);
       const autoMatchedJdk = reqJavaMajor
         ? detected.jdks.find((j) => j.major === reqJavaMajor) ?? detected.jdks[0]
         : detected.jdks[0];
 
+      const configuredJdkVer =
+        !svcOverride.javaHome && svcOverride.jdkVersion
+          ? svcOverride.jdkVersion
+          : !svcOverride.javaHome && !projOverride.javaHome && projOverride.jdkVersion
+            ? projOverride.jdkVersion
+            : !svcOverride.javaHome && !projOverride.javaHome && !defaults.javaHome && defaults.jdkVersion
+              ? defaults.jdkVersion
+              : undefined;
+
+      let versionMatchedJdk: DetectedJdk | undefined;
+      if (configuredJdkVer) {
+        versionMatchedJdk = matchJdkByVersion(detected.jdks, configuredJdkVer);
+        if (!versionMatchedJdk && !service.command) {
+          preflightErrors.push(
+            `项目/服务指定了 JDK 版本 ${configuredJdkVer}，但本机未安装匹配版本。请在「运行环境」一键安装 Temurin JDK ${parseMajorVersion(configuredJdkVer) ?? configuredJdkVer}。`,
+          );
+        }
+      }
+
       javaHome =
         svcOverride.javaHome ??
+        (svcOverride.jdkVersion ? versionMatchedJdk?.javaHome : undefined) ??
         projOverride.javaHome ??
+        (projOverride.jdkVersion ? versionMatchedJdk?.javaHome : undefined) ??
         service.javaHome ??
         defaults.javaHome ??
+        (defaults.jdkVersion ? versionMatchedJdk?.javaHome : undefined) ??
         autoMatchedJdk?.javaHome;
 
       if (javaHome) {
@@ -916,29 +1210,89 @@ export class EnvManager {
           prependBins.push(path.join(javaHome, "bin"));
         } else {
           preflightErrors.push(
-            `指定的 JAVA_HOME 无效 (${javaHome})：找不到 ${javaBin}。请在「运行环境」中重新选择 JDK。`
+            `指定的 JAVA_HOME 无效 (${javaHome})：找不到 ${javaBin}。请在「运行环境」中重新选择 JDK。`,
           );
         }
-      } else if (!service.command) {
+      } else if (!service.command && !configuredJdkVer) {
         preflightErrors.push(
-          `未检测到可用 JDK，无法启动 ${service.name}。请打开「运行环境」一键安装 Adoptium JDK ${reqJavaMajor ?? 17} 或配置 JAVA_HOME。`
+          `未检测到可用 JDK，无法启动 ${service.name}。请打开「运行环境」一键安装 Adoptium JDK ${reqJavaMajor ?? 17} 或配置 JAVA_HOME。`,
         );
       }
 
-      mavenBin = svcOverride.mavenBin ?? projOverride.mavenBin ?? defaults.mavenBin ?? detected.mavens[0]?.bin;
-      gradleBin = svcOverride.gradleBin ?? projOverride.gradleBin ?? defaults.gradleBin ?? detected.gradles[0]?.bin;
+      // Maven: explicit bin > version override > detected
+      const configuredMavenVer =
+        !svcOverride.mavenBin && svcOverride.mavenVersion
+          ? svcOverride.mavenVersion
+          : !svcOverride.mavenBin && !projOverride.mavenBin && projOverride.mavenVersion
+            ? projOverride.mavenVersion
+            : !svcOverride.mavenBin && !projOverride.mavenBin && !defaults.mavenBin && defaults.mavenVersion
+              ? defaults.mavenVersion
+              : undefined;
+      let versionMatchedMaven: DetectedBuildTool | undefined;
+      if (configuredMavenVer) {
+        versionMatchedMaven = matchBuildToolByVersion(detected.mavens, configuredMavenVer);
+        if (!versionMatchedMaven && service.buildTool === "maven" && !service.command) {
+          preflightErrors.push(
+            `项目/服务指定了 Maven 版本 ${configuredMavenVer}，但本机未安装。请在「运行环境」一键安装托管版 Maven ${configuredMavenVer}。`,
+          );
+        }
+      }
+      mavenBin =
+        svcOverride.mavenBin ??
+        (svcOverride.mavenVersion ? versionMatchedMaven?.bin : undefined) ??
+        projOverride.mavenBin ??
+        (projOverride.mavenVersion ? versionMatchedMaven?.bin : undefined) ??
+        defaults.mavenBin ??
+        (defaults.mavenVersion ? versionMatchedMaven?.bin : undefined) ??
+        detected.mavens[0]?.bin;
+
+      // Gradle: explicit bin > version override > detected
+      const configuredGradleVer =
+        !svcOverride.gradleBin && svcOverride.gradleVersion
+          ? svcOverride.gradleVersion
+          : !svcOverride.gradleBin && !projOverride.gradleBin && projOverride.gradleVersion
+            ? projOverride.gradleVersion
+            : !svcOverride.gradleBin && !projOverride.gradleBin && !defaults.gradleBin && defaults.gradleVersion
+              ? defaults.gradleVersion
+              : undefined;
+      let versionMatchedGradle: DetectedBuildTool | undefined;
+      if (configuredGradleVer) {
+        versionMatchedGradle = matchBuildToolByVersion(detected.gradles, configuredGradleVer);
+        if (!versionMatchedGradle && service.buildTool === "gradle" && !service.command) {
+          preflightErrors.push(
+            `项目/服务指定了 Gradle 版本 ${configuredGradleVer}，但本机未安装该版本。请安装 Gradle ${configuredGradleVer} 或改用 gradlew。`,
+          );
+        }
+      }
+      gradleBin =
+        svcOverride.gradleBin ??
+        (svcOverride.gradleVersion ? versionMatchedGradle?.bin : undefined) ??
+        projOverride.gradleBin ??
+        (projOverride.gradleVersion ? versionMatchedGradle?.bin : undefined) ??
+        defaults.gradleBin ??
+        (defaults.gradleVersion ? versionMatchedGradle?.bin : undefined) ??
+        detected.gradles[0]?.bin;
 
       if (!service.command && service.buildTool === "maven") {
         const wrapper = isWin() ? "mvnw.cmd" : "mvnw";
         const hasWrap =
           (await pathExists(path.join(resolvedRoot, wrapper))) ||
           (await pathExists(path.join(service.moduleDir, wrapper)));
-        if (!hasWrap && !mavenBin) {
+        if (!hasWrap && !mavenBin && !configuredMavenVer) {
           preflightErrors.push(
-            `未检测到 Maven 且项目无 ${wrapper}，无法启动 ${service.name}。请在「运行环境」一键安装托管版 Maven 3.9.9。`
+            `未检测到 Maven 且项目无 ${wrapper}，无法启动 ${service.name}。请在「运行环境」一键安装托管版 Maven 3.9.9。`,
           );
         } else if (mavenBin) {
           prependBins.push(path.dirname(mavenBin));
+        }
+
+        if (mavenSettingsPath && !(await pathExists(mavenSettingsPath))) {
+          preflightErrors.push(
+            `指定的 Maven settings.xml 不存在 (${mavenSettingsPath})。请在「运行环境」检查或重新选择。`,
+          );
+        }
+        if (mavenLocalRepo && !(await pathExists(mavenLocalRepo))) {
+          warnings.push(`Maven 本地仓库目录尚不存在 (${mavenLocalRepo})，将在首次构建时自动创建`);
         }
       }
 
@@ -947,15 +1301,28 @@ export class EnvManager {
         const hasWrap =
           (await pathExists(path.join(resolvedRoot, wrapper))) ||
           (await pathExists(path.join(service.moduleDir, wrapper)));
-        if (!hasWrap && !gradleBin) {
+        if (!hasWrap && !gradleBin && !configuredGradleVer) {
           preflightErrors.push(
-            `未检测到 Gradle 且项目无 ${wrapper}，无法启动 ${service.name}。请安装 Gradle 或生成 gradlew。`
+            `未检测到 Gradle 且项目无 ${wrapper}，无法启动 ${service.name}。请安装 Gradle 或生成 gradlew。`,
           );
         } else if (gradleBin) {
           prependBins.push(path.dirname(gradleBin));
         }
+
+        if (gradleInitScript && !(await pathExists(gradleInitScript))) {
+          preflightErrors.push(
+            `指定的 Gradle init script 不存在 (${gradleInitScript})。请在「运行环境」检查或重新选择。`,
+          );
+        }
+        if (gradleUserHome) {
+          env.GRADLE_USER_HOME = gradleUserHome;
+          if (!(await pathExists(gradleUserHome))) {
+            warnings.push(`GRADLE_USER_HOME 目录尚不存在 (${gradleUserHome})，将在首次构建时自动创建`);
+          }
+        }
       }
     } else {
+      // Frontend service: Node.js + package manager + .npmrc
       const reqNodeMajor = parseMajorVersion(service.requiredNodeVersion);
       const autoMatchedNode = reqNodeMajor
         ? detected.nodes.find((n) => n.major === reqNodeMajor) ??
@@ -963,11 +1330,32 @@ export class EnvManager {
           detected.nodes[0]
         : detected.nodes[0];
 
+      const configuredNodeVer =
+        !svcOverride.nodeHome && svcOverride.nodeVersion
+          ? svcOverride.nodeVersion
+          : !svcOverride.nodeHome && !projOverride.nodeHome && projOverride.nodeVersion
+            ? projOverride.nodeVersion
+            : !svcOverride.nodeHome && !projOverride.nodeHome && !defaults.nodeHome && defaults.nodeVersion
+              ? defaults.nodeVersion
+              : undefined;
+      let versionMatchedNode: DetectedNode | undefined;
+      if (configuredNodeVer) {
+        versionMatchedNode = matchNodeByVersion(detected.nodes, configuredNodeVer);
+        if (!versionMatchedNode && !service.command) {
+          preflightErrors.push(
+            `项目/服务指定了 Node.js 版本 ${configuredNodeVer}，但本机未安装。请在「运行环境」一键安装 Node.js ${parseMajorVersion(configuredNodeVer) ?? configuredNodeVer}。`,
+          );
+        }
+      }
+
       nodeHome =
         svcOverride.nodeHome ??
+        (svcOverride.nodeVersion ? versionMatchedNode?.nodeHome : undefined) ??
         projOverride.nodeHome ??
+        (projOverride.nodeVersion ? versionMatchedNode?.nodeHome : undefined) ??
         service.nodeHome ??
         defaults.nodeHome ??
+        (defaults.nodeVersion ? versionMatchedNode?.nodeHome : undefined) ??
         autoMatchedNode?.nodeHome;
 
       if (nodeHome) {
@@ -978,30 +1366,50 @@ export class EnvManager {
           prependBins.push(binDir);
         } else if (!service.command) {
           preflightErrors.push(
-            `指定的 Node.js 路径无效 (${nodeHome})：找不到 ${nodeBin}。请在「运行环境」重新选择 Node 版本。`
+            `指定的 Node.js 路径无效 (${nodeHome})：找不到 ${nodeBin}。请在「运行环境」重新选择 Node 版本。`,
           );
         }
-      } else if (!service.command) {
+      } else if (!service.command && !configuredNodeVer) {
         preflightErrors.push(
-          `未检测到可用 Node.js，无法启动前端服务 ${service.name}。请在「运行环境」一键安装 Node.js ${reqNodeMajor ?? 20} LTS。`
+          `未检测到可用 Node.js，无法启动前端服务 ${service.name}。请在「运行环境」一键安装 Node.js ${reqNodeMajor ?? 20} LTS。`,
         );
       }
 
-      const pm = service.packageManager ?? "npm";
+      const pm: PackageManager =
+        svcOverride.packageManager ??
+        projOverride.packageManager ??
+        defaults.packageManager ??
+        service.packageManager ??
+        "npm";
+      packageManager = pm;
+
+      const explicitPmBin =
+        svcOverride.packageManagerBin ?? projOverride.packageManagerBin ?? defaults.packageManagerBin;
+
       if (!service.command) {
-        const pmInfo = detected.packageManagers.find((p) => p.name === pm);
-        if (pmInfo?.available && pmInfo.bin) {
-          packageManagerBin = pmInfo.bin;
-        } else if (nodeHome && pm === "npm") {
-          const candidate = isWin()
-            ? path.join(nodeHome, "npm.cmd")
-            : path.join(nodeHome, "bin", "npm");
-          if (await pathExists(candidate)) packageManagerBin = candidate;
-        }
-        if (!packageManagerBin) {
-          preflightErrors.push(
-            `未检测到前端包管理器 "${pm}"，无法启动 ${service.name}。请先安装 ${pm}（例如 npm install -g ${pm}）。`
-          );
+        if (explicitPmBin) {
+          if (await pathExists(explicitPmBin)) {
+            packageManagerBin = explicitPmBin;
+          } else {
+            preflightErrors.push(
+              `指定的包管理器路径无效 (${explicitPmBin})。请在「运行环境」检查配置。`,
+            );
+          }
+        } else {
+          const pmInfo = detected.packageManagers.find((p) => p.name === pm);
+          if (pmInfo?.available && pmInfo.bin) {
+            packageManagerBin = pmInfo.bin;
+          } else if (nodeHome && pm === "npm") {
+            const candidate = isWin()
+              ? path.join(nodeHome, "npm.cmd")
+              : path.join(nodeHome, "bin", "npm");
+            if (await pathExists(candidate)) packageManagerBin = candidate;
+          }
+          if (!packageManagerBin) {
+            preflightErrors.push(
+              `未检测到前端包管理器 "${pm}"，无法启动 ${service.name}。请先安装 ${pm}（例如 npm install -g ${pm}）。`,
+            );
+          }
         }
       }
 
@@ -1010,6 +1418,16 @@ export class EnvManager {
       }
       if (this.config.mirrors.npmRegistry) {
         env.npm_config_registry = this.config.mirrors.npmRegistry;
+      }
+      if (npmrcPath) {
+        if (await pathExists(npmrcPath)) {
+          env.NPM_CONFIG_USERCONFIG = npmrcPath;
+          env.npm_config_userconfig = npmrcPath;
+        } else {
+          preflightErrors.push(
+            `指定的前端 .npmrc 文件不存在 (${npmrcPath})。请在「运行环境」检查或重新选择。`,
+          );
+        }
       }
     }
 
@@ -1027,7 +1445,13 @@ export class EnvManager {
       gradleBin,
       nodeHome,
       nodeBin,
+      packageManager,
       packageManagerBin,
+      mavenSettingsPath,
+      mavenLocalRepo,
+      gradleInitScript,
+      gradleUserHome,
+      npmrcPath,
       preflightErrors,
       warnings,
     };

@@ -18,6 +18,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
   - `package.json` 新增 `repository` 指向 `https://github.com/FORyc/app-services-manager-mcp`；未配置自定义更新仓库时，更新检查默认使用 `FORyc/app-services-manager-mcp`。
 
 ### Added
+- **按项目自定义依赖脚手架版本与专属依赖配置文件**：
+  - 扩展 `RuntimeOverride` / `env-config.json`，新增版本化选择（`jdkVersion` / `mavenVersion` / `gradleVersion` / `nodeVersion` / `packageManager` / `packageManagerBin`）与专属依赖配置文件（`mavenSettingsPath`、`mavenLocalRepo`、`gradleInitScript`、`gradleUserHome`、`npmrcPath`），支持相对项目根目录路径与启动前存在性预检。
+  - 在 `ServiceManager`（启动与 `buildUpstream`）及 `FastCompiler`（`dependency:build-classpath`、`mvnd`/`mvn` 编译、Gradle `compileJava`）全链路注入 `-s`、`-Dmaven.repo.local`、`--init-script`、`GRADLE_USER_HOME` 与 `NPM_CONFIG_USERCONFIG`；并将 `settings.xml` 内容哈希与本地仓库路径纳入 classpath 缓存指纹以自动失效重建。
+  - 扩展 `GET /api/fs/browse` 支持 `mode=file|dir` 与 `ext=` 过滤，升级「运行环境」弹窗提供按项目脚手架选择、配置文件输入/浏览选择器、存在状态徽标及重置按钮。
 - **Agent 友好的 Java Debug、混合快速增量编译与标准 HotSwap 热发布**：
   - **JDWP 安全加固**：默认 JDWP 监听地址由 `address=*:<port>` 改为仅回环 `address=127.0.0.1:<port>`。
   - **Arthas MCP 按需调试代理**（`src/java/arthasManager.ts`）：零常驻内存，按需拉起 Arthas 4.x MCP Streamable HTTP（支持 JSON + SSE 响应解析与 `Mcp-Session-Id`、自动下载 `arthas-boot.jar` 与镜像回退、空闲自动断开及服务停止自动清理），通过精选 MCP 工具 `debug_java_service` 与 `/api/services/:id/debug/*` 暴露。

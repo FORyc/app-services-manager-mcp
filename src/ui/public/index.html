@@ -336,8 +336,30 @@
         </div>
         <div class="env-jobs-box hidden" id="envInstallJobs"></div>
 
-        <div class="env-section-label" style="margin-top:12px;">已导入项目依赖诊断与多版本切换</div>
+        <div class="env-section-label" style="margin-top:12px;">已导入项目依赖诊断、脚手架版本与专属依赖配置文件</div>
         <div class="env-projects-list" id="envProjectsList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Local File / Directory Picker Modal (for settings.xml, init.gradle, .npmrc, local repos) -->
+  <div class="modal-backdrop hidden" id="fsPickerModal" style="z-index: 1200;">
+    <div class="modal fs-picker-modal">
+      <div class="modal-header">
+        <div class="syslogs-title">
+          <h2 id="fsPickerTitle">选择文件</h2>
+          <span class="log-meta mono" id="fsPickerCurrentPath"></span>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btnCloseFsPicker">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button class="btn btn-xs btn-secondary" id="btnFsPickerUp">↑ 上一级</button>
+          <input class="input input-sm flex-1 mono" id="fsPickerPathInput" placeholder="输入目录路径后回车..." />
+          <button class="btn btn-xs btn-secondary" id="btnFsPickerGo">跳转</button>
+          <button class="btn btn-xs btn-primary hidden" id="btnFsPickerSelectDir">选择当前目录</button>
+        </div>
+        <div class="fs-picker-list" id="fsPickerList"></div>
       </div>
     </div>
   </div>

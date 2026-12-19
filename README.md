@@ -77,6 +77,11 @@
 - **双路径标准热发布（`hot_reload_service`）**：默认先增量编译，若服务已开启 JDWP 则通过原生 TypeScript JDWP `RedefineClasses` 直接热替换字节码（零额外 Agent）；未开启 JDWP 时自动回退至 Arthas `retransform`（不与 `watch`/`trace` 冲突）；遇到新增/删减方法或字段等结构性变更时明确返回 `requiresRestart: true` 与重启建议。
 - **桌面端快捷操作**：Java 服务卡片新增「增量编译」「热发布」按钮，并在 Arthas 附着时显示 `Arthas :<port>` 徽标与「断开 Debug」按钮。
 
+### 12. 按项目自定义依赖脚手架版本与专属依赖配置文件
+- **按项目/按服务版本化覆盖**：支持在 `env-config.json` 与「运行环境」弹窗中按项目分别指定 JDK、Maven、Gradle、Node.js 的具体版本（`jdkVersion` / `mavenVersion` / `gradleVersion` / `nodeVersion`）或可执行路径以及前端包管理器（`npm` / `pnpm` / `yarn` / `bun`）；所选版本未安装时在启动前预检给出明确缺失提示与一键安装引导。
+- **专属依赖配置文件管理与自动注入**：支持按项目指定相对或绝对路径的 Maven `settings.xml`（自动注入 `-s`）、Maven 自定义本地仓库（`-Dmaven.repo.local=...`）、Gradle `init.gradle` / `init.gradle.kts`（`--init-script`）、`GRADLE_USER_HOME` 以及前端 `.npmrc`（`NPM_CONFIG_USERCONFIG` / `npm_config_userconfig`），在增量编译、上游模块安装（`buildUpstream`）、classpath 缓存（变更 `settings.xml` 或本地仓库自动失效重建）及服务启动全链路生效。
+- **桌面端本地文件/目录选择器**：Daemon 提供 `GET /api/fs/browse?path=...&mode=file|dir&ext=...`，在 Tauri 桌面端与 Web 控制台的「运行环境」弹窗中均可直接浏览选择 `settings.xml`、`init.gradle`、`.npmrc` 或本地仓库目录，并实时展示文件存在状态徽标。
+
 ---
 
 ## 核心特性
@@ -166,7 +171,8 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `POST /api/system-logs/report` | UI / Tauri / MCP 上报结构化日志 `{ source, level, event, message, stack?, meta? }` |
 | `POST /api/system-logs/agent-call` | MCP 进程上报一次工具调用审计记录 |
 | `GET /api/env`（`?refresh=1`） | 获取本机已探测运行时清单、镜像配置、各项目依赖诊断及安装任务 |
-| `POST /api/env/config` | 保存镜像源预设及全局/项目/服务级 JDK、Maven、Gradle、Node 版本覆盖 |
+| `POST /api/env/config`（别名 `/api/env/override`） | 保存镜像源预设及全局/项目/服务级 JDK、Maven、Gradle、Node、包管理器版本与 `settings.xml` / `init.gradle` / `.npmrc` 等专属依赖配置 |
+| `GET /api/fs/browse?path=...&mode=file\|dir&ext=...` | 浏览本机目录或按扩展名筛选配置文件（用于导入项目及选择 `settings.xml` / `init.gradle` / `.npmrc`） |
 | `POST /api/env/install` | 触发一键托管安装（`{ "kind": "jdk" \| "maven" \| "node", "version": "..." }`） |
 | `GET /api/env/install-jobs` | 查询当前及历史运行环境安装任务进度 |
 | `GET /api/services/:id/debug/status` | 查看指定 Java 服务的 Arthas MCP 附着状态与端口 |

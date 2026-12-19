@@ -102,8 +102,15 @@ function makeServiceKey(projectRoot: string, serviceName: string): string {
   return `${path.resolve(projectRoot)}::${serviceName}`;
 }
 
-export function buildMavenUpstreamArgs(modulePath: string): string[] {
-  return ["-pl", modulePath, "-am", "install", "-DskipTests"];
+export function buildMavenUpstreamArgs(
+  modulePath: string,
+  opts?: { mavenSettingsPath?: string; mavenLocalRepo?: string }
+): string[] {
+  const args: string[] = [];
+  if (opts?.mavenSettingsPath) args.push("-s", opts.mavenSettingsPath);
+  if (opts?.mavenLocalRepo) args.push(`-Dmaven.repo.local=${opts.mavenLocalRepo}`);
+  args.push("-pl", modulePath, "-am", "install", "-DskipTests");
+  return args;
 }
 
 export class ServiceManager {
@@ -814,7 +821,10 @@ export class ServiceManager {
     }
 
     const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir, effectiveEnv?.mavenBin);
-    const args = buildMavenUpstreamArgs(service.modulePath);
+    const args = buildMavenUpstreamArgs(service.modulePath, {
+      mavenSettingsPath: effectiveEnv?.mavenSettingsPath,
+      mavenLocalRepo: effectiveEnv?.mavenLocalRepo,
+    });
     inst.logBuffer.push(
       `[asm-mcp] Building upstream modules: ${mvn} ${args.join(" ")}`,
       "stdout",
@@ -904,7 +914,7 @@ export class ServiceManager {
     }
 
     if (service.kind === "frontend") {
-      const pm = service.packageManager ?? "npm";
+      const pm = options.effectiveEnv?.packageManager ?? service.packageManager ?? "npm";
       const pmBin = options.effectiveEnv?.packageManagerBin ?? (isWindows() ? pm + ".cmd" : pm);
       const script = options.script ?? options.profile ?? service.defaultScript ?? "dev";
       const args = pm === "yarn" ? [script] : ["run", script];
@@ -930,7 +940,11 @@ export class ServiceManager {
         service.modulePath === "."
           ? "bootRun"
           : `:${service.modulePath.split("/").join(":")}:bootRun`;
-      const args = [task];
+      const args: string[] = [];
+      if (options.effectiveEnv?.gradleInitScript) {
+        args.push("--init-script", options.effectiveEnv.gradleInitScript);
+      }
+      args.push(task);
       const gradleBootArgs: string[] = [...(service.programArgs ?? [])];
       if (options.profile && !gradleBootArgs.some((a) => a.startsWith("--spring.profiles.active"))) {
         gradleBootArgs.push(`--spring.profiles.active=${options.profile}`);
@@ -954,6 +968,12 @@ export class ServiceManager {
 
     const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir, options.effectiveEnv?.mavenBin);
     const args: string[] = [];
+    if (options.effectiveEnv?.mavenSettingsPath) {
+      args.push("-s", options.effectiveEnv.mavenSettingsPath);
+    }
+    if (options.effectiveEnv?.mavenLocalRepo) {
+      args.push(`-Dmaven.repo.local=${options.effectiveEnv.mavenLocalRepo}`);
+    }
     if (service.modulePath !== ".") {
       args.push("-pl", service.modulePath);
     }

@@ -24,9 +24,29 @@ async function detectWindowsDrives(): Promise<string[]> {
   return drives;
 }
 
-export async function browseDirectory(inputPath?: string): Promise<BrowseResult> {
-  const target = inputPath && inputPath.trim() ? path.resolve(inputPath.trim()) : os.homedir();
+export interface BrowseOptions {
+  mode?: "dir" | "file";
+  extensions?: string[];
+  includeHidden?: boolean;
+}
 
+function matchesExtensionFilter(filename: string, extensions?: string[]): boolean {
+  if (!extensions || extensions.length === 0) return true;
+  const lower = filename.toLowerCase();
+  return extensions.some((raw) => {
+    const token = raw.trim().toLowerCase();
+    if (!token) return false;
+    return lower === token || lower.endsWith(token);
+  });
+}
+
+export async function browseDirectory(inputPath?: string, options?: BrowseOptions): Promise<BrowseResult> {
+  const mode = options?.mode === "file" ? "file" : "dir";
+  const extensions = options?.extensions?.map((e) => e.trim()).filter(Boolean);
+  const showHiddenDirs = Boolean(options?.includeHidden) || mode === "file";
+  const rawTarget = inputPath && inputPath.trim() ? path.resolve(inputPath.trim()) : os.homedir();
+
+  let target = rawTarget;
   let stat;
   try {
     stat = await fs.stat(target);
@@ -35,12 +55,24 @@ export async function browseDirectory(inputPath?: string): Promise<BrowseResult>
   }
 
   if (!stat.isDirectory()) {
-    throw new Error(`Path is not a directory: ${target}`);
+    if (mode === "file") {
+      target = path.dirname(target);
+      stat = await fs.stat(target);
+    } else {
+      throw new Error(`Path is not a directory: ${target}`);
+    }
   }
 
   const dirents = await fs.readdir(target, { withFileTypes: true });
+  const allowedDotDirs = new Set([".m2", ".gradle", ".config", ".mvn"]);
   const subdirs = dirents
-    .filter((d) => d.isDirectory() && !d.name.startsWith(".") && d.name !== "node_modules")
+    .filter((d) => {
+      if (!d.isDirectory() || d.name === "node_modules") return false;
+      if (d.name.startsWith(".")) {
+        return showHiddenDirs && (Boolean(options?.includeHidden) || allowedDotDirs.has(d.name));
+      }
+      return true;
+    })
     .sort((a, b) => a.name.localeCompare(b.name));
 
   const entries: BrowseEntry[] = await Promise.all(
@@ -74,13 +106,29 @@ export async function browseDirectory(inputPath?: string): Promise<BrowseResult>
     })
   );
 
-  // Sort Spring/Maven/Gradle repos first for faster visual discovery
-  entries.sort((a, b) => {
-    const scoreA = (a.hasIdea ? 2 : 0) + (a.hasPomXml || a.hasGradle || a.hasSpringMcpConfig || a.hasPackageJson ? 1 : 0);
-    const scoreB = (b.hasIdea ? 2 : 0) + (b.hasPomXml || b.hasGradle || b.hasSpringMcpConfig || b.hasPackageJson ? 1 : 0);
-    if (scoreA !== scoreB) return scoreB - scoreA;
-    return a.name.localeCompare(b.name);
-  });
+  if (mode === "dir") {
+    entries.sort((a, b) => {
+      const scoreA = (a.hasIdea ? 2 : 0) + (a.hasPomXml || a.hasGradle || a.hasSpringMcpConfig || a.hasPackageJson ? 1 : 0);
+      const scoreB = (b.hasIdea ? 2 : 0) + (b.hasPomXml || b.hasGradle || b.hasSpringMcpConfig || b.hasPackageJson ? 1 : 0);
+      if (scoreA !== scoreB) return scoreB - scoreA;
+      return a.name.localeCompare(b.name);
+    });
+  } else {
+    const files = dirents
+      .filter((d) => d.isFile() && matchesExtensionFilter(d.name, extensions))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const f of files) {
+      entries.push({
+        name: f.name,
+        path: path.join(target, f.name),
+        isDirectory: false,
+        hasPomXml: false,
+        hasGradle: false,
+        hasSpringMcpConfig: false,
+        hasIdea: false,
+      });
+    }
+  }
 
   const parsedParent = path.dirname(target);
   const parentPath = parsedParent === target ? null : parsedParent;

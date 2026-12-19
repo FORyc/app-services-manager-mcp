@@ -429,7 +429,7 @@ export class FastCompiler {
     const env: NodeJS.ProcessEnv = { ...process.env, ...(effEnv?.env ?? {}) };
 
     if (service.buildTool === "gradle") {
-      return this.compileGradle(service, serviceId, moduleDir, env, startedAt, options.files);
+      return this.compileGradle(service, serviceId, moduleDir, env, effEnv, startedAt, options.files);
     }
 
     return this.compileMavenHybrid(
@@ -438,8 +438,7 @@ export class FastCompiler {
       moduleDir,
       mode,
       env,
-      effEnv?.javaHome,
-      effEnv?.mavenBin,
+      effEnv,
       startedAt,
       options.files
     );
@@ -450,12 +449,10 @@ export class FastCompiler {
     serviceId: string,
     moduleDir: string,
     env: NodeJS.ProcessEnv,
+    effEnv: import("../runtime/envManager.js").EffectiveServiceEnv | undefined,
     startedAt: number,
     explicitFiles?: string[]
   ): Promise<CompileServiceResult> {
-    const effEnv = this.envManager
-      ? await this.envManager.resolveEffectiveEnv(service)
-      : undefined;
     const gradleBin = this.resolveGradleBinary(service.projectRoot, effEnv?.gradleBin);
     const task =
       service.modulePath === "."
@@ -463,7 +460,11 @@ export class FastCompiler {
         : `:${service.modulePath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").replace(/\//g, ":")}:compileJava`;
 
     // 10-minute idle exit so Gradle daemon does not stay resident permanently
-    const args = [task, "-Dorg.gradle.daemon.idletimeout=600000", "--console=plain"];
+    const args: string[] = [];
+    if (effEnv?.gradleInitScript) {
+      args.push("--init-script", effEnv.gradleInitScript);
+    }
+    args.push(task, "-Dorg.gradle.daemon.idletimeout=600000", "--console=plain");
     const res = await this.runCommand(gradleBin, args, {
       cwd: service.projectRoot,
       env,
@@ -507,15 +508,38 @@ export class FastCompiler {
     moduleDir: string,
     mode: "auto" | "fast" | "full",
     env: NodeJS.ProcessEnv,
-    javaHome: string | undefined,
-    resolvedMavenBin: string | undefined,
+    effEnv: import("../runtime/envManager.js").EffectiveServiceEnv | undefined,
     startedAt: number,
     explicitFiles?: string[]
   ): Promise<CompileServiceResult> {
+    const javaHome = effEnv?.javaHome;
+    const resolvedMavenBin = effEnv?.mavenBin;
+    const mavenSettingsPath = effEnv?.mavenSettingsPath;
+    const mavenLocalRepo = effEnv?.mavenLocalRepo;
+
     const pomPath = path.join(moduleDir, "pom.xml");
     const classesDir = path.join(moduleDir, "target", "classes");
     const srcMainJava = path.join(moduleDir, "src", "main", "java");
-    const pomFingerprint = await this.readPomFingerprint(pomPath);
+    const rawPomFingerprint = await this.readPomFingerprint(pomPath);
+    // Fold custom mavenSettingsPath (including its content hash) and mavenLocalRepo into the cache fingerprint
+    // so switching or editing settings.xml / local repo automatically invalidates the classpath cache.
+    let pomFingerprint = rawPomFingerprint;
+    if (rawPomFingerprint && (mavenSettingsPath || mavenLocalRepo)) {
+      const h = crypto.createHash("sha256");
+      h.update(rawPomFingerprint.hash);
+      if (mavenSettingsPath) {
+        h.update("\0settings:" + mavenSettingsPath);
+        try {
+          h.update(await fsp.readFile(mavenSettingsPath));
+        } catch {
+          h.update("\0missing");
+        }
+      }
+      if (mavenLocalRepo) {
+        h.update("\0repo:" + mavenLocalRepo);
+      }
+      pomFingerprint = { mtimeMs: rawPomFingerprint.mtimeMs, hash: h.digest("hex") };
+    }
     const hasClassesDir = await pathExists(classesDir);
 
     let fallbackReason: string | undefined;
@@ -590,6 +614,12 @@ export class FastCompiler {
     if (useMvnd) {
       args.push("-Dmvnd.idleTimeout=10m");
     }
+    if (mavenSettingsPath) {
+      args.push("-s", mavenSettingsPath);
+    }
+    if (mavenLocalRepo) {
+      args.push(`-Dmaven.repo.local=${mavenLocalRepo}`);
+    }
     if (service.modulePath !== ".") {
       args.push("-pl", service.modulePath, "-am");
     }
@@ -622,7 +652,9 @@ export class FastCompiler {
           pomFingerprint,
           buildBin,
           useMvnd,
-          env
+          env,
+          mavenSettingsPath,
+          mavenLocalRepo
         ).catch(() => undefined);
       }
     }
@@ -651,7 +683,9 @@ export class FastCompiler {
     pomFingerprint: { mtimeMs: number; hash: string },
     buildBin: string,
     useMvnd: boolean,
-    env: NodeJS.ProcessEnv
+    env: NodeJS.ProcessEnv,
+    mavenSettingsPath?: string,
+    mavenLocalRepo?: string
   ): Promise<void> {
     const tmpOut = path.join(
       path.dirname(this.getClasspathCachePath(moduleDir)),
@@ -660,6 +694,8 @@ export class FastCompiler {
     await fsp.mkdir(path.dirname(tmpOut), { recursive: true });
     const args: string[] = [];
     if (useMvnd) args.push("-Dmvnd.idleTimeout=10m");
+    if (mavenSettingsPath) args.push("-s", mavenSettingsPath);
+    if (mavenLocalRepo) args.push(`-Dmaven.repo.local=${mavenLocalRepo}`);
     if (service.modulePath !== ".") args.push("-pl", service.modulePath);
     args.push("dependency:build-classpath", `-Dmdep.outputFile=${tmpOut}`, "-DincludeScope=compile", "-q");
 

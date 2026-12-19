@@ -528,7 +528,7 @@ export class DaemonServer {
       }
 
       // Runtime Environment Dependency Management APIs
-      if (method === "GET" && pathname === "/api/env") {
+      if (method === "GET" && (pathname === "/api/env" || pathname === "/api/env/check")) {
         const refresh =
           reqUrl.searchParams.get("refresh") === "1" ||
           reqUrl.searchParams.get("refresh") === "true";
@@ -538,7 +538,7 @@ export class DaemonServer {
         return;
       }
 
-      if (method === "POST" && pathname === "/api/env/config") {
+      if (method === "POST" && (pathname === "/api/env/config" || pathname === "/api/env/override")) {
         const body = await readJsonBody<{
           mirrors?: import("../types.js").EnvMirrorConfig;
           defaults?: import("../types.js").RuntimeOverride;
@@ -649,7 +649,16 @@ export class DaemonServer {
 
       if (method === "GET" && pathname === "/api/fs/browse") {
         const target = reqUrl.searchParams.get("path") || undefined;
-        const result = await browseDirectory(target);
+        const modeParam = reqUrl.searchParams.get("mode");
+        const mode = modeParam === "file" ? "file" : "dir";
+        const extParam = reqUrl.searchParams.get("ext") || "";
+        const extensions = extParam
+          ? extParam.split(",").map((s) => s.trim()).filter(Boolean)
+          : undefined;
+        const includeHidden =
+          reqUrl.searchParams.get("includeHidden") === "1" ||
+          reqUrl.searchParams.get("includeHidden") === "true";
+        const result = await browseDirectory(target, { mode, extensions, includeHidden });
         sendJson(res, 200, result);
         return;
       }

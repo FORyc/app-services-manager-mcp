@@ -1556,14 +1556,14 @@ function renderEnvModal() {
     pmHtml +
     "</div></div>";
 
-  // Per-project diagnostics & runtime override controls
+  // Per-project diagnostics, build tool version overrides & custom dependency config files
   const projEl = document.getElementById("envProjectsList");
   const projects = inv.projects || [];
   if (!projects.length) {
-    projEl.innerHTML = '<div class="syslogs-empty">尚未导入项目，导入后可在此检测依赖并按项目切换 JDK / Node 版本。</div>';
+    projEl.innerHTML = '<div class="syslogs-empty">尚未导入项目，导入后可在此检测依赖、按项目切换脚手架版本及指定 settings.xml / init.gradle / .npmrc。</div>';
   } else {
     const jdkOpts = (selected) =>
-      '<option value="">自动匹配 / 默认 JDK</option>' +
+      '<option value="">JDK: 自动匹配</option>' +
       (inv.jdks || [])
         .map(
           (j) =>
@@ -1581,8 +1581,42 @@ function renderEnvModal() {
         )
         .join("");
 
+    const mavenOpts = (selected) =>
+      '<option value="">Maven: 自动/Wrapper</option>' +
+      (inv.mavens || [])
+        .map(
+          (m) =>
+            '<option value="' +
+            escapeHtml(m.bin) +
+            '" ' +
+            (selected === m.bin ? "selected" : "") +
+            ">Maven " +
+            escapeHtml(m.version) +
+            " (" +
+            escapeHtml(m.source) +
+            ")</option>"
+        )
+        .join("");
+
+    const gradleOpts = (selected) =>
+      '<option value="">Gradle: 自动/Wrapper</option>' +
+      (inv.gradles || [])
+        .map(
+          (g) =>
+            '<option value="' +
+            escapeHtml(g.bin) +
+            '" ' +
+            (selected === g.bin ? "selected" : "") +
+            ">Gradle " +
+            escapeHtml(g.version) +
+            " (" +
+            escapeHtml(g.source) +
+            ")</option>"
+        )
+        .join("");
+
     const nodeOpts = (selected) =>
-      '<option value="">自动匹配 / 默认 Node</option>' +
+      '<option value="">Node: 自动匹配</option>' +
       (inv.nodes || [])
         .map(
           (n) =>
@@ -1598,8 +1632,61 @@ function renderEnvModal() {
         )
         .join("");
 
+    const pmOpts = (selected) =>
+      '<option value="">包管理器: 自动</option>' +
+      ["npm", "pnpm", "yarn", "bun"]
+        .map(
+          (pm) =>
+            '<option value="' +
+            pm +
+            '" ' +
+            (selected === pm ? "selected" : "") +
+            ">" +
+            pm +
+            "</option>"
+        )
+        .join("");
+
+    const existsBadge = (val, exists, isDirWarn) => {
+      if (!val) return "";
+      if (exists === true) return '<span class="env-exists-badge ok">✓ 存在</span>';
+      if (exists === false) {
+        return isDirWarn
+          ? '<span class="env-exists-badge warn">待创建</span>'
+          : '<span class="env-exists-badge missing">✗ 不存在</span>';
+      }
+      return "";
+    };
+
+    const cfgRow = (label, field, value, placeholder, mode, ext, exists, isDirWarn) =>
+      '<div class="env-cfg-row">' +
+      '<span class="env-cfg-label">' +
+      escapeHtml(label) +
+      "</span>" +
+      '<div class="env-cfg-input-wrap">' +
+      '<input class="input input-sm flex-1 mono" data-proj-field="' +
+      escapeHtml(field) +
+      '" value="' +
+      escapeHtml(value || "") +
+      '" placeholder="' +
+      escapeHtml(placeholder) +
+      '" />' +
+      existsBadge(value, exists, isDirWarn) +
+      '<button class="btn btn-xs btn-ghost" type="button" data-browse-field="' +
+      escapeHtml(field) +
+      '" data-browse-mode="' +
+      escapeHtml(mode) +
+      '" data-browse-ext="' +
+      escapeHtml(ext || "") +
+      '">' +
+      (mode === "dir" ? "选择目录" : "选择文件") +
+      "</button>" +
+      "</div></div>";
+
     projEl.innerHTML = projects
       .map((p) => {
+        const ov = p.override || {};
+        const eff = p.effectiveConfig || {};
         const statusText = p.status === "ok" ? "环境正常" : p.status === "warning" ? "存在警告" : "缺少依赖";
         const statusCls = p.status === "ok" ? "tag-ok" : p.status === "warning" ? "tag-WARN" : "tag-ERROR";
         const reqChips = [];
@@ -1629,6 +1716,76 @@ function renderEnvModal() {
           )
           .join("");
 
+        const cfgRows = [];
+        if (p.hasJavaServices) {
+          if (!p.requiredBuildTool || p.requiredBuildTool === "maven") {
+            cfgRows.push(
+              cfgRow(
+                "Maven settings.xml",
+                "mavenSettingsPath",
+                ov.mavenSettingsPath || "",
+                "如 ~/.m2/settings-corp.xml 或相对路径",
+                "file",
+                ".xml",
+                eff.mavenSettingsExists,
+                false
+              )
+            );
+            cfgRows.push(
+              cfgRow(
+                "Maven 本地仓库",
+                "mavenLocalRepo",
+                ov.mavenLocalRepo || "",
+                "自定义 -Dmaven.repo.local 目录",
+                "dir",
+                "",
+                eff.mavenLocalRepoExists,
+                true
+              )
+            );
+          }
+          if (p.requiredBuildTool === "gradle") {
+            cfgRows.push(
+              cfgRow(
+                "Gradle init.gradle",
+                "gradleInitScript",
+                ov.gradleInitScript || "",
+                "如 ~/.gradle/init-corp.gradle",
+                "file",
+                ".gradle,.kts",
+                eff.gradleInitScriptExists,
+                false
+              )
+            );
+            cfgRows.push(
+              cfgRow(
+                "GRADLE_USER_HOME",
+                "gradleUserHome",
+                ov.gradleUserHome || "",
+                "自定义 GRADLE_USER_HOME 目录",
+                "dir",
+                "",
+                eff.gradleUserHomeExists,
+                true
+              )
+            );
+          }
+        }
+        if (p.hasFrontendServices) {
+          cfgRows.push(
+            cfgRow(
+              "前端 .npmrc",
+              "npmrcPath",
+              ov.npmrcPath || "",
+              "如 ./.npmrc 或 ~/.npmrc-corp",
+              "file",
+              ".npmrc",
+              eff.npmrcExists,
+              false
+            )
+          );
+        }
+
         return (
           '<div class="env-proj-card" data-env-proj="' +
           escapeHtml(p.projectRoot) +
@@ -1648,20 +1805,45 @@ function renderEnvModal() {
             ? '<select class="select select-sm" data-proj-jdk="' +
               escapeHtml(p.projectRoot) +
               '">' +
-              jdkOpts(p.selectedJavaHome) +
-              "</select>"
+              jdkOpts(ov.javaHome || "") +
+              "</select>" +
+              (!p.requiredBuildTool || p.requiredBuildTool === "maven"
+                ? '<select class="select select-sm" data-proj-maven="' +
+                  escapeHtml(p.projectRoot) +
+                  '">' +
+                  mavenOpts(ov.mavenBin || "") +
+                  "</select>"
+                : "") +
+              (p.requiredBuildTool === "gradle"
+                ? '<select class="select select-sm" data-proj-gradle="' +
+                  escapeHtml(p.projectRoot) +
+                  '">' +
+                  gradleOpts(ov.gradleBin || "") +
+                  "</select>"
+                : "")
             : "") +
           (p.hasFrontendServices
             ? '<select class="select select-sm" data-proj-node="' +
               escapeHtml(p.projectRoot) +
               '">' +
-              nodeOpts(p.selectedNodeHome) +
+              nodeOpts(ov.nodeHome || "") +
+              "</select>" +
+              '<select class="select select-sm" data-proj-pm="' +
+              escapeHtml(p.projectRoot) +
+              '">' +
+              pmOpts(ov.packageManager || "") +
               "</select>"
             : "") +
-          '<button class="btn btn-xs btn-secondary" data-save-proj-env="' +
+          '<button class="btn btn-xs btn-primary" data-save-proj-env="' +
           escapeHtml(p.projectRoot) +
-          '">应用</button>' +
+          '">保存</button>' +
+          (p.override
+            ? '<button class="btn btn-xs btn-ghost" data-reset-proj-env="' +
+              escapeHtml(p.projectRoot) +
+              '">重置</button>'
+            : "") +
           "</div></div>" +
+          (cfgRows.length ? '<div class="env-cfg-grid">' + cfgRows.join("") + "</div>" : "") +
           (issuesHtml ? '<div class="env-issues">' + issuesHtml + "</div>" : "") +
           "</div>"
         );
@@ -1761,6 +1943,98 @@ document.getElementById("btnSaveMirror").addEventListener("click", async () => {
     showToast("保存镜像源失败: " + e.message, 4000);
   }
 });
+// Reusable local file/directory picker modal backed by GET /api/fs/browse
+const fsPickerState = { mode: "file", ext: "", currentPath: "", parentPath: null, onSelect: null };
+
+async function loadFsPickerDir(targetPath) {
+  const listEl = document.getElementById("fsPickerList");
+  listEl.innerHTML = '<div class="syslogs-empty">正在读取目录...</div>';
+  try {
+    const qs = new URLSearchParams();
+    if (targetPath) qs.set("path", targetPath);
+    qs.set("mode", fsPickerState.mode);
+    if (fsPickerState.ext) qs.set("ext", fsPickerState.ext);
+    const res = await api("/api/fs/browse?" + qs.toString());
+    fsPickerState.currentPath = res.currentPath;
+    fsPickerState.parentPath = res.parentPath;
+    document.getElementById("fsPickerCurrentPath").textContent = res.currentPath;
+    document.getElementById("fsPickerPathInput").value = res.currentPath;
+    document.getElementById("btnFsPickerUp").disabled = !res.parentPath;
+
+    const entries = res.entries || [];
+    if (!entries.length) {
+      listEl.innerHTML = '<div class="syslogs-empty">当前目录无匹配项</div>';
+      return;
+    }
+    listEl.innerHTML = entries
+      .map(
+        (e) =>
+          '<div class="fs-picker-item" data-fp-path="' +
+          escapeHtml(e.path) +
+          '" data-fp-dir="' +
+          (e.isDirectory ? "1" : "0") +
+          '"><span>' +
+          (e.isDirectory ? "📁 " : "📄 ") +
+          escapeHtml(e.name) +
+          "</span></div>"
+      )
+      .join("");
+  } catch (e) {
+    listEl.innerHTML = '<div class="syslogs-empty">读取失败: ' + escapeHtml(e.message) + "</div>";
+  }
+}
+
+function openFsPicker({ mode, ext, initialPath, title, onSelect }) {
+  fsPickerState.mode = mode === "dir" ? "dir" : "file";
+  fsPickerState.ext = ext || "";
+  fsPickerState.onSelect = onSelect;
+  document.getElementById("fsPickerTitle").textContent = title || (mode === "dir" ? "选择目录" : "选择配置文件");
+  document.getElementById("btnFsPickerSelectDir").classList.toggle("hidden", fsPickerState.mode !== "dir");
+  document.getElementById("fsPickerModal").classList.remove("hidden");
+  void loadFsPickerDir(initialPath || "");
+}
+
+function closeFsPicker() {
+  document.getElementById("fsPickerModal").classList.add("hidden");
+  fsPickerState.onSelect = null;
+}
+
+document.getElementById("btnCloseFsPicker").addEventListener("click", closeFsPicker);
+document.getElementById("fsPickerModal").addEventListener("click", (ev) => {
+  if (ev.target.id === "fsPickerModal") closeFsPicker();
+});
+document.getElementById("btnFsPickerUp").addEventListener("click", () => {
+  if (fsPickerState.parentPath) void loadFsPickerDir(fsPickerState.parentPath);
+});
+document.getElementById("btnFsPickerGo").addEventListener("click", () => {
+  const p = document.getElementById("fsPickerPathInput").value.trim();
+  if (p) void loadFsPickerDir(p);
+});
+document.getElementById("fsPickerPathInput").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    const p = ev.target.value.trim();
+    if (p) void loadFsPickerDir(p);
+  }
+});
+document.getElementById("btnFsPickerSelectDir").addEventListener("click", () => {
+  if (fsPickerState.onSelect && fsPickerState.currentPath) {
+    fsPickerState.onSelect(fsPickerState.currentPath);
+  }
+  closeFsPicker();
+});
+document.getElementById("fsPickerList").addEventListener("click", (ev) => {
+  const row = ev.target.closest("[data-fp-path]");
+  if (!row) return;
+  const fp = row.getAttribute("data-fp-path");
+  const isDir = row.getAttribute("data-fp-dir") === "1";
+  if (isDir) {
+    void loadFsPickerDir(fp);
+  } else {
+    if (fsPickerState.onSelect) fsPickerState.onSelect(fp);
+    closeFsPicker();
+  }
+});
+
 document.getElementById("envModal").addEventListener("click", async (ev) => {
   const installBtn = ev.target.closest("[data-env-install-kind]");
   if (installBtn) {
@@ -1770,15 +2044,62 @@ document.getElementById("envModal").addEventListener("click", async (ev) => {
     );
     return;
   }
+
+  const browseBtn = ev.target.closest("[data-browse-field]");
+  if (browseBtn) {
+    const field = browseBtn.getAttribute("data-browse-field");
+    const mode = browseBtn.getAttribute("data-browse-mode") || "file";
+    const ext = browseBtn.getAttribute("data-browse-ext") || "";
+    const card = browseBtn.closest(".env-proj-card");
+    const projectRoot = card ? card.getAttribute("data-env-proj") : "";
+    const input = card ? card.querySelector('[data-proj-field="' + field + '"]') : null;
+    openFsPicker({
+      mode,
+      ext,
+      initialPath: (input && input.value.trim()) || projectRoot || "",
+      title: mode === "dir" ? "选择目录" : "选择配置文件 (" + (ext || "所有文件") + ")",
+      onSelect: (chosen) => {
+        if (input) input.value = chosen;
+      },
+    });
+    return;
+  }
+
+  const resetBtn = ev.target.closest("[data-reset-proj-env]");
+  if (resetBtn) {
+    const projectRoot = resetBtn.getAttribute("data-reset-proj-env");
+    await api("/api/env/config", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project: { projectRoot, override: null } }),
+    });
+    showToast("已重置该项目运行环境与依赖配置");
+    void loadEnvInventory(false);
+    return;
+  }
+
   const saveProjBtn = ev.target.closest("[data-save-proj-env]");
   if (saveProjBtn) {
     const projectRoot = saveProjBtn.getAttribute("data-save-proj-env");
     const card = saveProjBtn.closest(".env-proj-card");
     const jdkSel = card ? card.querySelector("[data-proj-jdk]") : null;
+    const mvnSel = card ? card.querySelector("[data-proj-maven]") : null;
+    const gradleSel = card ? card.querySelector("[data-proj-gradle]") : null;
     const nodeSel = card ? card.querySelector("[data-proj-node]") : null;
+    const pmSel = card ? card.querySelector("[data-proj-pm]") : null;
     const override = {};
     if (jdkSel && jdkSel.value) override.javaHome = jdkSel.value;
+    if (mvnSel && mvnSel.value) override.mavenBin = mvnSel.value;
+    if (gradleSel && gradleSel.value) override.gradleBin = gradleSel.value;
     if (nodeSel && nodeSel.value) override.nodeHome = nodeSel.value;
+    if (pmSel && pmSel.value) override.packageManager = pmSel.value;
+    if (card) {
+      for (const inp of card.querySelectorAll("[data-proj-field]")) {
+        const k = inp.getAttribute("data-proj-field");
+        const v = inp.value.trim();
+        if (k && v) override[k] = v;
+      }
+    }
     await api("/api/env/config", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1789,7 +2110,7 @@ document.getElementById("envModal").addEventListener("click", async (ev) => {
         },
       }),
     });
-    showToast("已保存项目运行环境配置");
+    showToast("已保存项目脚手架版本与依赖配置文件");
     void loadEnvInventory(false);
   }
 });

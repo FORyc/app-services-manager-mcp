@@ -350,10 +350,47 @@ export interface EnvMirrorConfig {
 }
 
 export interface RuntimeOverride {
+  // Explicit home / executable paths
   javaHome?: string;
   mavenBin?: string;
   gradleBin?: string;
   nodeHome?: string;
+  packageManager?: PackageManager;
+  packageManagerBin?: string;
+  // Version-based selection (resolved against system + managed runtimes when explicit path isn't set)
+  jdkVersion?: string;
+  mavenVersion?: string;
+  gradleVersion?: string;
+  nodeVersion?: string;
+  packageManagerVersion?: string;
+  // Custom dependency configuration files (absolute or relative to projectRoot)
+  mavenSettingsPath?: string;
+  mavenLocalRepo?: string;
+  gradleInitScript?: string;
+  gradleUserHome?: string;
+  npmrcPath?: string;
+}
+
+export type ProjectEnvOverride = RuntimeOverride;
+export type ServiceEnvOverride = RuntimeOverride;
+
+export interface EffectiveProjectConfigSummary {
+  jdkVersion?: string;
+  mavenVersion?: string;
+  gradleVersion?: string;
+  nodeVersion?: string;
+  packageManager?: PackageManager;
+  packageManagerVersion?: string;
+  mavenSettingsPath?: string;
+  mavenSettingsExists?: boolean;
+  mavenLocalRepo?: string;
+  mavenLocalRepoExists?: boolean;
+  gradleInitScript?: string;
+  gradleInitScriptExists?: boolean;
+  gradleUserHome?: string;
+  gradleUserHomeExists?: boolean;
+  npmrcPath?: string;
+  npmrcExists?: boolean;
 }
 
 export interface EnvConfigFile {
@@ -378,10 +415,15 @@ export interface ProjectEnvDiagnostic {
   requiredPackageManager?: PackageManager;
   hasNodeModules?: boolean;
   selectedJavaHome?: string;
+  selectedMavenBin?: string;
+  selectedGradleBin?: string;
   selectedNodeHome?: string;
+  selectedPackageManager?: PackageManager;
+  override?: RuntimeOverride;
+  effectiveConfig?: EffectiveProjectConfigSummary;
   issues: Array<{
     severity: "missing" | "warning";
-    kind: "jdk" | "maven" | "gradle" | "node" | "packageManager" | "node_modules";
+    kind: "jdk" | "maven" | "gradle" | "node" | "packageManager" | "node_modules" | "config";
     message: string;
     hint: string;
     installable?: { kind: "jdk" | "maven" | "node"; version: string };
