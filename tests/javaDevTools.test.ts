@@ -370,7 +370,8 @@ describe("3. Arthas MCP Streamable HTTP Client & On-Demand Manager", () => {
       timeoutSeconds: 999, // clamped to 60
     });
     expect(mapped.toolName).toBe("watch");
-    expect(mapped.args.numberOfLimit).toBe(20);
+    expect(mapped.args.numberOfExecutions).toBe(20);
+    expect(mapped.args.timeout).toBe(60);
     expect(mapped.timeoutMs).toBe(68000);
 
     // Direct SSE parser unit check

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { spawn } from "node:child_process";
@@ -298,7 +299,7 @@ export async function resolveTargetJavaPid(
   return selectTargetJavaPid(entries, rootPid, mainClass);
 }
 
-export const DEFAULT_ARTHAS_VERSION = "4.1.2";
+export const DEFAULT_ARTHAS_VERSION = "4.3.6";
 export const DEFAULT_ARTHAS_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 export const DEFAULT_ARTHAS_ACTION_COUNT = 2;
 export const MAX_ARTHAS_ACTION_COUNT = 20;
@@ -648,11 +649,12 @@ export function mapDebugActionToArthasTool(req: ArthasDebugRequest): {
         classPattern: req.classPattern,
         methodPattern: req.methodPattern,
         express: req.express || "{params,returnObj,throwExp}",
-        numberOfLimit: count,
-        expand: clampInt(req.expandDepth, 2, 1, 4),
+        numberOfExecutions: count,
+        timeout: timeoutSec,
+        expandLevel: clampInt(req.expandDepth, 2, 1, 4),
         ...extra,
       };
-      if (req.condition) args.conditionExpress = req.condition;
+      if (req.condition) args.condition = req.condition;
       return { toolName: "watch", args, timeoutMs };
     }
     case "trace": {
@@ -662,10 +664,11 @@ export function mapDebugActionToArthasTool(req: ArthasDebugRequest): {
       const args: Record<string, unknown> = {
         classPattern: req.classPattern,
         methodPattern: req.methodPattern,
-        numberOfLimit: count,
+        numberOfExecutions: count,
+        timeout: timeoutSec,
         ...extra,
       };
-      if (req.condition) args.conditionExpress = req.condition;
+      if (req.condition) args.condition = req.condition;
       return { toolName: "trace", args, timeoutMs };
     }
     case "stack": {
@@ -674,17 +677,18 @@ export function mapDebugActionToArthasTool(req: ArthasDebugRequest): {
       }
       const args: Record<string, unknown> = {
         classPattern: req.classPattern,
-        numberOfLimit: count,
+        numberOfExecutions: count,
+        timeout: timeoutSec,
         ...extra,
       };
       if (req.methodPattern) args.methodPattern = req.methodPattern;
-      if (req.condition) args.conditionExpress = req.condition;
+      if (req.condition) args.condition = req.condition;
       return { toolName: "stack", args, timeoutMs };
     }
     case "thread": {
       const args: Record<string, unknown> = { ...extra };
-      if (typeof req.threadId === "number") args.id = req.threadId;
-      else args.n = clampInt(req.busyTopN, 5, 1, 30);
+      if (typeof req.threadId === "number") args.threadId = req.threadId;
+      else args.topN = clampInt(req.busyTopN, 5, 1, 30);
       return { toolName: "thread", args, timeoutMs };
     }
     case "ognl": {
@@ -692,8 +696,8 @@ export function mapDebugActionToArthasTool(req: ArthasDebugRequest): {
         throw new Error('Action "ognl" requires express (OGNL expression).');
       }
       const args: Record<string, unknown> = {
-        express: req.express,
-        expand: clampInt(req.expandDepth, 2, 1, 4),
+        expression: req.express,
+        expandLevel: clampInt(req.expandDepth, 2, 1, 4),
         ...extra,
       };
       return { toolName: "ognl", args, timeoutMs };
@@ -707,7 +711,6 @@ export function mapDebugActionToArthasTool(req: ArthasDebugRequest): {
         sourceOnly: true,
         ...extra,
       };
-      if (req.methodPattern) args.methodName = req.methodPattern;
       return { toolName: "jad", args, timeoutMs };
     }
     case "sc": {
@@ -740,7 +743,7 @@ export function mapDebugActionToArthasTool(req: ArthasDebugRequest): {
       return {
         toolName: "retransform",
         args: {
-          classFilePaths: files,
+          classFilePaths: files.join(" "),
           ...extra,
         },
         timeoutMs: Math.max(timeoutMs, 20000),
@@ -748,6 +751,81 @@ export function mapDebugActionToArthasTool(req: ArthasDebugRequest): {
     }
     default:
       throw new Error(`Action "${req.action}" does not map directly to an Arthas MCP tool.`);
+  }
+}
+
+export interface ArthasAttachArgsOptions {
+  jarPath: string;
+  telnetPort: number;
+  httpPort: number;
+  targetPid: number;
+  useChinaMirror?: boolean;
+}
+
+/**
+ * Build CLI arguments for arthas-boot.jar 4.x.
+ * Note: arthas-boot.jar 4.3.x does NOT accept --mcp-endpoint on CLI; MCP Server is configured
+ * via arthas.properties (arthas.mcpEndpoint=/mcp, arthas.mcpProtocol=STREAMABLE), which is
+ * enabled by default in Arthas 4.3.6+.
+ */
+export function buildArthasAttachArgs(opts: ArthasAttachArgsOptions): string[] {
+  const args = [
+    "-jar",
+    opts.jarPath,
+    "--attach-only",
+    "--target-ip",
+    "127.0.0.1",
+    "--telnet-port",
+    String(opts.telnetPort),
+    "--http-port",
+    String(opts.httpPort),
+  ];
+  if (opts.useChinaMirror) {
+    args.push("--repo-mirror", "aliyun");
+  }
+  args.push(String(opts.targetPid));
+  return args;
+}
+
+/**
+ * Best-effort check of existing ~/.arthas/lib/<ver>/arthas/arthas.properties to ensure
+ * arthas.mcpEndpoint=/mcp and arthas.mcpProtocol=STREAMABLE are enabled (already default in 4.3.6+).
+ */
+async function ensureArthasMcpPropertiesConfigured(): Promise<void> {
+  const libDir = path.join(os.homedir(), ".arthas", "lib");
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(libDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const propsPath = path.join(libDir, e.name, "arthas", "arthas.properties");
+    if (!(await fileExists(propsPath))) continue;
+    try {
+      let content = await fsp.readFile(propsPath, "utf8");
+      let changed = false;
+      if (!/^arthas\.mcpEndpoint\s*=/m.test(content)) {
+        content = content.replace(/^#\s*arthas\.mcpEndpoint\s*=.*$/m, "arthas.mcpEndpoint=/mcp");
+        if (!/^arthas\.mcpEndpoint\s*=/m.test(content)) {
+          content = content.trimEnd() + "\narthas.mcpEndpoint=/mcp\n";
+        }
+        changed = true;
+      }
+      if (!/^arthas\.mcpProtocol\s*=/m.test(content)) {
+        content = content.replace(/^#\s*arthas\.mcpProtocol\s*=.*$/m, "arthas.mcpProtocol=STREAMABLE");
+        if (!/^arthas\.mcpProtocol\s*=/m.test(content)) {
+          content = content.trimEnd() + "\narthas.mcpProtocol=STREAMABLE\n";
+        }
+        changed = true;
+      }
+      if (changed) {
+        await fsp.writeFile(propsPath, content, "utf8");
+      }
+    } catch {
+      // non-fatal
+    }
   }
 }
 
@@ -947,24 +1025,16 @@ export class ArthasManager {
       if (telnetPort === httpPort) telnetPort = await allocateFreeLocalPort();
       mcpUrl = `http://127.0.0.1:${httpPort}/mcp`;
 
+      await ensureArthasMcpPropertiesConfigured();
       const javaBin = target.javaBin || "java";
-      const args = [
-        "-jar",
+      const useChinaMirror = (await this.envManager?.loadConfig())?.mirrors.preset === "china";
+      const args = buildArthasAttachArgs({
         jarPath,
-        "--attach-only",
-        "--target-ip",
-        "127.0.0.1",
-        "--telnet-port",
-        String(telnetPort),
-        "--http-port",
-        String(httpPort),
-        "--mcp-endpoint",
-        "/mcp",
-      ];
-      if ((await this.envManager?.loadConfig())?.mirrors.preset === "china") {
-        args.push("--repo-mirror", "aliyun");
-      }
-      args.push(String(effectivePid));
+        telnetPort,
+        httpPort,
+        targetPid: effectivePid,
+        useChinaMirror,
+      });
 
       const attachOut = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
         (resolve, reject) => {
@@ -980,8 +1050,8 @@ export class ArthasManager {
             } catch {
               // ignore
             }
-            reject(new Error(`Arthas attach timed out after 30s for PID ${effectivePid}`));
-          }, 30000);
+            reject(new Error(`Arthas attach timed out after 90s for PID ${effectivePid}`));
+          }, 90000);
           timer.unref?.();
 
           child.stdout?.on("data", (d: Buffer) => {
@@ -1002,16 +1072,7 @@ export class ArthasManager {
       );
 
       const combined = `${attachOut.stdout}\n${attachOut.stderr}`;
-      if (
-        attachOut.code !== 0 ||
-        /unrecognized option.*mcp-endpoint|unknown option.*mcp-endpoint/i.test(combined)
-      ) {
-        if (/mcp-endpoint/i.test(combined)) {
-          throw new Error(
-            `The configured Arthas version at "${jarPath}" does not support --mcp-endpoint. ` +
-              `Arthas 4.1+ is required for MCP Server support. Remove the older jar or set APP_SERVICES_MCP_ARTHAS_JAR to Arthas 4.1+.`
-          );
-        }
+      if (attachOut.code !== 0) {
         throw new Error(
           `Arthas failed to attach to PID ${effectivePid} (exit ${attachOut.code}): ${combined.trim().slice(0, 600)}`
         );
@@ -1051,7 +1112,7 @@ export class ArthasManager {
       serviceId: target.serviceId,
       projectRoot: path.resolve(target.projectRoot),
       serviceName: target.serviceName,
-      pid: target.pid,
+      pid: effectivePid,
       httpPort,
       telnetPort,
       mcpUrl,

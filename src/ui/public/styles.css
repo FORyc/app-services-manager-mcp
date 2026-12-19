@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0c0e14;
   --bg-elev: #131620;
   --bg-card: #171b27;
@@ -473,16 +474,21 @@ html, body {
 .btn-danger { background: var(--red-bg); color: var(--red); border-color: rgba(248, 113, 113, 0.3); }
 .btn-danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.22); }
 
-.input, .select {
-  background: var(--bg);
+.input, .select, select {
+  background-color: var(--bg-elev);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 6px 10px;
   font-size: 12px;
   outline: none;
+  color-scheme: dark;
 }
-.input:focus, .select:focus { border-color: var(--primary); }
+select option, .select option {
+  background-color: var(--bg-elev);
+  color: var(--text);
+}
+.input:focus, .select:focus, select:focus { border-color: var(--primary); }
 .input-sm, .select-sm { padding: 4px 8px; font-size: 12px; }
 
 /* Log Drawer */

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it, expect, afterEach } from "vitest";
 import {
   ArthasManager,
+  buildArthasAttachArgs,
   isValidArthasBootJar,
   parseUnixPsOutput,
   selectTargetJavaPid,
@@ -282,5 +283,29 @@ describe("QA Bug Fixes Regression Suite", () => {
     for (const tool of expectedTools) {
       expect(readme).toContain(`\`${tool}\``);
     }
+  });
+
+  it("9. [P0] buildArthasAttachArgs omits --mcp-endpoint (unsupported by Arthas 4.3.6 CLI) and binds 127.0.0.1", () => {
+    const args = buildArthasAttachArgs({
+      jarPath: "/tmp/arthas-boot.jar",
+      telnetPort: 36580,
+      httpPort: 38563,
+      targetPid: 4242,
+      useChinaMirror: true,
+    });
+    expect(args).not.toContain("--mcp-endpoint");
+    expect(args).toContain("--attach-only");
+    expect(args).toContain("--target-ip");
+    expect(args).toContain("127.0.0.1");
+    expect(args).toContain("--http-port");
+    expect(args).toContain("38563");
+    expect(args).toContain("--repo-mirror");
+    expect(args[args.length - 1]).toBe("4242");
+  });
+
+  it("10. [P2] styles.css declares color-scheme: dark and dark <select>/<option> styling for Linux WebKitGTK", async () => {
+    const css = await fs.readFile(path.join(repoRoot, "src/ui/public/styles.css"), "utf8");
+    expect(css).toContain("color-scheme: dark;");
+    expect(css).toMatch(/select option/);
   });
 });
