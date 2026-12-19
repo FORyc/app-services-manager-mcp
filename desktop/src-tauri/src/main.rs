@@ -18,9 +18,42 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const DEFAULT_PORT: u16 = 47891;
 
+/// Read APP_SERVICES_MCP_<suffix>, falling back to the legacy SPRING_MCP_<suffix>.
+fn app_env(suffix: &str) -> Option<String> {
+    for prefix in ["APP_SERVICES_MCP_", "SPRING_MCP_"] {
+        if let Ok(v) = std::env::var(format!("{}{}", prefix, suffix)) {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var("USERPROFILE").ok();
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var("HOME").ok();
+    home.filter(|h| !h.trim().is_empty()).map(PathBuf::from)
+}
+
+/// ~/.app-services-manager-mcp, or the legacy ~/.spring-mcp when only it exists.
+fn default_state_dir() -> PathBuf {
+    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let next = home.join(".app-services-manager-mcp");
+    if next.is_dir() {
+        return next;
+    }
+    let legacy = home.join(".spring-mcp");
+    if legacy.is_dir() {
+        return legacy;
+    }
+    next
+}
+
 fn daemon_port() -> u16 {
-    std::env::var("SPRING_MCP_DAEMON_PORT")
-        .ok()
+    app_env("DAEMON_PORT")
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT)
 }
@@ -76,7 +109,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 /// minimal PATH that excludes Homebrew (/opt/homebrew/bin), /usr/local/bin, nvm, fnm, or volta.
 /// `SPRING_MCP_NODE` can be set to force a specific Node.js binary.
 fn resolve_node_binary() -> PathBuf {
-    if let Ok(custom) = std::env::var("SPRING_MCP_NODE") {
+    if let Some(custom) = app_env("NODE") {
         let custom = PathBuf::from(custom);
         if custom.is_file() {
             return custom;
@@ -134,12 +167,11 @@ fn resolve_node_binary() -> PathBuf {
         if let Ok(home) = std::env::var("HOME") {
             let home_path = PathBuf::from(home);
             // 2. Managed runtimes installed by the built-in environment manager
-            let managed = std::env::var("SPRING_MCP_STATE_DIR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
+            let managed = app_env("STATE_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| home_path.join(".spring-mcp"))
+                .unwrap_or_else(default_state_dir)
                 .join("runtimes/node");
+            let _ = &home_path;
             if let Some(node) = newest_versioned_binary(managed, "bin/node") {
                 candidates.push(node);
             }
@@ -192,7 +224,7 @@ fn find_cli_under_usr_lib(lib_dir: &PathBuf) -> Option<PathBuf> {
             .file_name()
             .map(|n| n.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        if !name.contains("spring") {
+        if !(name.contains("spring") || name.contains("app services") || name.contains("app-services")) {
             continue;
         }
         for rel in ["dist/cli.js", "_up_/_up_/dist/cli.js"] {
@@ -230,7 +262,14 @@ fn locate_cli_script(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
         if let Some(found) = find_cli_under_usr_lib(&PathBuf::from("/usr/lib")) {
             return Some(found);
         }
-        for base in ["/usr/lib/spring-boot-mcp-desktop", "/usr/lib/Spring Boot MCP", "/opt/spring-boot-mcp"] {
+        for base in [
+            "/usr/lib/App Services Manager MCP",
+            "/usr/lib/app-services-manager-mcp-desktop",
+            "/opt/app-services-manager-mcp",
+            "/usr/lib/spring-boot-mcp-desktop",
+            "/usr/lib/Spring Boot MCP",
+            "/opt/spring-boot-mcp",
+        ] {
             let candidate = PathBuf::from(base).join("dist/cli.js");
             if candidate.is_file() {
                 return Some(candidate);
@@ -265,16 +304,10 @@ fn locate_cli_script(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("SPRING_MCP_STATE_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Some(dir) = app_env("STATE_DIR") {
+        return PathBuf::from(dir);
     }
-    #[cfg(target_os = "windows")]
-    let home = std::env::var("USERPROFILE").ok();
-    #[cfg(not(target_os = "windows"))]
-    let home = std::env::var("HOME").ok();
-    PathBuf::from(home.unwrap_or_else(|| ".".to_string())).join(".spring-mcp")
+    default_state_dir()
 }
 
 fn json_escape(s: &str) -> String {
@@ -543,7 +576,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
         tauri_log(
             "WARN",
             "tauri.cli_not_found",
-            "Bundled dist/cli.js not found; falling back to 'spring-mcp' on PATH",
+            "Bundled dist/cli.js not found; falling back to 'asm-mcp' / 'spring-mcp' on PATH",
             None,
         );
     }
@@ -552,7 +585,11 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
         c.arg(cli).arg("daemon").arg("--port").arg(port.to_string());
         c
     } else {
-        let mut c = Command::new("spring-mcp");
+        let bin = find_on_path("asm-mcp")
+            .or_else(|| find_on_path("app-services-manager-mcp"))
+            .or_else(|| find_on_path("spring-mcp"))
+            .unwrap_or_else(|| PathBuf::from(if cfg!(target_os = "windows") { "asm-mcp.cmd" } else { "asm-mcp" }));
+        let mut c = Command::new(bin);
         c.arg("daemon").arg("--port").arg(port.to_string());
         c
     };
@@ -588,7 +625,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
             let meta = format!(
                 "{{\"node\":\"{}\",\"cli\":\"{}\",\"pid\":{},\"port\":{}}}",
                 json_escape(&node_bin.display().to_string()),
-                json_escape(&cli_script.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "spring-mcp".to_string())),
+                json_escape(&cli_script.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "asm-mcp".to_string())),
                 spawned_pid,
                 port
             );

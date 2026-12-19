@@ -776,7 +776,7 @@ export class ServiceManager {
     const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir, effectiveEnv?.mavenBin);
     const args = ["-pl", service.modulePath, "-am", "test-compile", "-DskipTests"];
     inst.logBuffer.push(
-      `[spring-mcp] Building upstream modules: ${mvn} ${args.join(" ")}`,
+      `[asm-mcp] Building upstream modules: ${mvn} ${args.join(" ")}`,
       "stdout",
       "startup"
     );
@@ -797,7 +797,7 @@ export class ServiceManager {
       child.once("error", (err) => reject(err));
       child.once("exit", (code) => {
         if (code === 0) {
-          inst.logBuffer.push("[spring-mcp] Upstream build succeeded.", "stdout", "startup");
+          inst.logBuffer.push("[asm-mcp] Upstream build succeeded.", "stdout", "startup");
           resolve();
         } else {
           reject(new Error(`Upstream Maven build failed with exit code ${code}`));
@@ -998,7 +998,7 @@ export class ServiceManager {
         const reason = effectiveEnv.preflightErrors.join("；");
         inst.status = "failed";
         inst.lastError = reason;
-        inst.logBuffer.push("[spring-mcp] Pre-flight check failed: " + reason, "stderr", "startup");
+        inst.logBuffer.push("[asm-mcp] Pre-flight check failed: " + reason, "stderr", "startup");
         this.emitStatus(inst);
         return {
           service: await this.buildRuntimeInfo(service),
@@ -1008,7 +1008,7 @@ export class ServiceManager {
         };
       }
       for (const w of effectiveEnv.warnings) {
-        inst.logBuffer.push("[spring-mcp] Env warning: " + w, "stdout", "startup");
+        inst.logBuffer.push("[asm-mcp] Env warning: " + w, "stdout", "startup");
       }
     }
 
@@ -1051,7 +1051,7 @@ export class ServiceManager {
     });
 
     inst.logBuffer.push(
-      `[spring-mcp] Starting ${service.name}: ${launchSpec.command} ${launchSpec.args.join(" ")} (cwd: ${launchSpec.cwd})`,
+      `[asm-mcp] Starting ${service.name}: ${launchSpec.command} ${launchSpec.args.join(" ")} (cwd: ${launchSpec.cwd})`,
       "stdout",
       "startup"
     );
@@ -1106,7 +1106,7 @@ export class ServiceManager {
       inst.lastError = err.message;
       inst.pid = undefined;
       inst.child = undefined;
-      inst.logBuffer.push(`[spring-mcp] Spawn error: ${err.message}`, "stderr");
+      inst.logBuffer.push(`[asm-mcp] Spawn error: ${err.message}`, "stderr");
       this.emitStatus(inst);
       finishReady(false, `Process spawn error: ${err.message}`);
     });
@@ -1129,7 +1129,7 @@ export class ServiceManager {
         const reason = `Process exited prematurely (code=${code}, signal=${signal})`;
         inst.status = "failed";
         inst.lastError = reason;
-        inst.logBuffer.push(`[spring-mcp] ${reason}`, "stderr");
+        inst.logBuffer.push(`[asm-mcp] ${reason}`, "stderr");
         this.emitStatus(inst);
         finishReady(false, reason);
       } else if (inst.status === "running") {
@@ -1138,7 +1138,7 @@ export class ServiceManager {
           inst.lastError = `Process exited unexpectedly (code=${code}, signal=${signal})`;
         }
         inst.logBuffer.push(
-          `[spring-mcp] Process exited (code=${code}, signal=${signal})`,
+          `[asm-mcp] Process exited (code=${code}, signal=${signal})`,
           code === 0 ? "stdout" : "stderr"
         );
         this.emitStatus(inst);
@@ -1222,7 +1222,7 @@ export class ServiceManager {
         projectRoot: service.projectRoot,
         stopped: false,
         previousStatus: "external_running",
-        message: `Refusing to stop "${service.name}": port ${service.port} is owned by an external process not started by spring-mcp.`,
+        message: `Refusing to stop "${service.name}": port ${service.port} is owned by an external process not started by app-services-manager-mcp.`,
       };
     }
 
@@ -1244,7 +1244,7 @@ export class ServiceManager {
 
     const targetPid = inst.pid;
     inst.status = "stopped";
-    inst.logBuffer.push(`[spring-mcp] Stopping process tree for PID ${targetPid}...`, "stdout");
+    inst.logBuffer.push(`[asm-mcp] Stopping process tree for PID ${targetPid}...`, "stdout");
 
     const killed = await killProcessTree(targetPid);
     inst.pid = undefined;
@@ -1272,7 +1272,7 @@ export class ServiceManager {
       return {
         service: current,
         ready: false,
-        message: `Cannot restart "${service.name}": port ${service.port} is occupied by an external process not managed by spring-mcp.`,
+        message: `Cannot restart "${service.name}": port ${service.port} is occupied by an external process not managed by app-services-manager-mcp.`,
       };
     }
 

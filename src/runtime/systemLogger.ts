@@ -1,3 +1,4 @@
+import { resolveStateDir } from "./appPaths.js";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -65,7 +66,7 @@ export const SYSTEM_LOG_SOURCES: SystemLogSource[] = ["daemon", "mcp", "ui", "ta
 const SENSITIVE_KEY = /(pass(word)?|secret|token|api[-_]?key|authorization|credential)/i;
 
 export function getSystemLogStateDir(): string {
-  return process.env.SPRING_MCP_STATE_DIR || path.join(os.homedir(), ".spring-mcp");
+  return resolveStateDir();
 }
 
 let idCounter = 0;

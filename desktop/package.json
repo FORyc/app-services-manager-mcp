@@ -1,8 +1,8 @@
 {
-  "name": "spring-boot-mcp-desktop",
+  "name": "app-services-manager-mcp-desktop",
   "version": "0.2.0",
   "private": true,
-  "description": "Native low-memory Tauri v2 desktop shell for spring-boot-mcp (uses OS WebView2/WKWebView/WebKitGTK)",
+  "description": "Native low-memory Tauri v2 desktop shell for app-services-manager-mcp, the multi-language local application service manager (uses OS WebView2/WKWebView/WebKitGTK)",
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",

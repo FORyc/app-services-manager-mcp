@@ -86,7 +86,7 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       ]);
       expect(htmlRes.status).toBe(200);
       expect(htmlRes.headers.get("content-type")).toContain("text/html");
-      expect(await htmlRes.text()).toContain("Spring Boot MCP");
+      expect(await htmlRes.text()).toContain("App Services Manager MCP");
       expect(cssRes.status).toBe(200);
       expect(jsRes.status).toBe(200);
 

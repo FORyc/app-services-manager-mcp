@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { getAppEnv, LOG_PREFIX } from "./runtime/appPaths.js";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -14,7 +15,7 @@ interface ParsedCliArgs {
 }
 
 function parseProjectsEnv(): string[] {
-  const raw = process.env.SPRING_MCP_PROJECTS;
+  const raw = getAppEnv("PROJECTS");
   if (!raw) return [];
   return raw
     .split(/[;,]/)
@@ -149,10 +150,10 @@ function hasGraphicalDisplay(): boolean {
 }
 
 function printHeadlessHint(url: string, reason: string): void {
-  console.log(`[spring-mcp] ${reason}`);
-  console.log(`[spring-mcp] Desktop UI is available at: ${url}`);
+  console.log(`${LOG_PREFIX} ${reason}`);
+  console.log(`${LOG_PREFIX} Desktop UI is available at: ${url}`);
   console.log(
-    "[spring-mcp] Open this URL in a browser, or forward the port over SSH (ssh -L 47891:127.0.0.1:47891 <host>)."
+    LOG_PREFIX + " Open this URL in a browser, or forward the port over SSH (ssh -L 47891:127.0.0.1:47891 <host>)."
   );
 }
 
@@ -199,20 +200,21 @@ function launchDesktopWindow(url: string): void {
 }
 
 function printHelp(): void {
-  console.log(`spring-mcp - AI-friendly local Spring Boot service manager & MCP server
+  console.log(`app-services-manager-mcp (asm-mcp) - Agent-friendly multi-language local application service manager & MCP server
+(Spring Boot & Frontend are the first built-in service adapters; legacy command alias: spring-mcp)
 
 Usage:
-  spring-mcp serve [--project <path>] [--port <daemonPort>]       Run Stdio MCP server (default)
-  spring-mcp ui [--port <daemonPort>]                             Open low-memory Desktop UI window
-  spring-mcp daemon [--port <daemonPort>] [--project <path>]      Run persistent background daemon
-  spring-mcp list [--project <path>] [--port <daemonPort>]        List discovered services & status
-  spring-mcp stop-daemon [--port <daemonPort>]                    Stop the running daemon
+  asm-mcp serve [--project <path>] [--port <daemonPort>]       Run Stdio MCP server (default)
+  asm-mcp ui [--port <daemonPort>]                             Open low-memory Desktop UI window
+  asm-mcp daemon [--port <daemonPort>] [--project <path>]      Run persistent background daemon
+  asm-mcp list [--project <path>] [--port <daemonPort>]        List discovered services & status
+  asm-mcp stop-daemon [--port <daemonPort>]                    Stop the running daemon
 
-Environment Variables:
-  SPRING_MCP_PROJECTS      Comma/semicolon-separated default project root paths
-  SPRING_MCP_DAEMON_PORT   Daemon HTTP port (default: ${DEFAULT_DAEMON_PORT})
-  SPRING_MCP_STATE_DIR     State directory for daemon.json & projects.json (default: ~/.spring-mcp)
-`);
+Environment Variables (legacy SPRING_MCP_* names are still accepted):
+  APP_SERVICES_MCP_PROJECTS      Comma/semicolon-separated default project root paths
+  APP_SERVICES_MCP_DAEMON_PORT   Daemon HTTP port (default: ${DEFAULT_DAEMON_PORT})
+  APP_SERVICES_MCP_STATE_DIR     State directory for daemon.json & projects.json
+                                 (default: ~/.app-services-manager-mcp, or ~/.spring-mcp if only the legacy directory exists)`)
 }
 
 async function main(): Promise<void> {
@@ -230,7 +232,7 @@ async function main(): Promise<void> {
     });
     const state = await daemon.start();
     console.error(
-      `[spring-mcp] Daemon listening on http://${state.host}:${state.port} (PID ${state.pid})`
+      `${LOG_PREFIX} Daemon listening on http://${state.host}:${state.port} (PID ${state.pid})`
     );
 
     const handleSignal = async () => {
@@ -256,7 +258,7 @@ async function main(): Promise<void> {
       await client.registerProject(proj);
     }
     const url = `${client.baseUrl}/`;
-    console.log(`[spring-mcp] Opening Desktop UI at ${url}`);
+    console.log(`${LOG_PREFIX} Opening Desktop UI at ${url}`);
     launchDesktopWindow(url);
     return;
   }
@@ -280,7 +282,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("[spring-mcp] Fatal error:", err);
+  console.error(LOG_PREFIX + " Fatal error:", err);
   try {
     const e = err instanceof Error ? err : new Error(String(err));
     const isMcp = !["daemon", "ui", "list", "stop-daemon"].includes(process.argv[2] ?? "serve");

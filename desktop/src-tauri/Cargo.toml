@@ -1,7 +1,7 @@
 [package]
-name = "spring-boot-mcp-desktop"
+name = "app-services-manager-mcp-desktop"
 version = "0.2.0"
-description = "Low-memory native desktop console for spring-boot-mcp"
+description = "Low-memory native desktop console for app-services-manager-mcp (multi-language local application service manager)"
 authors = ["wangxuan"]
 edition = "2021"
 

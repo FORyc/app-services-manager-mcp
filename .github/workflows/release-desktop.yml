@@ -1,4 +1,4 @@
-name: Release Desktop (macOS, Windows & Linux)
+name: App Services Manager MCP - Release Desktop (macOS, Windows & Linux)
 
 on:
   push:
@@ -104,7 +104,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: spring-boot-mcp-${{ matrix.target }}
+          name: app-services-manager-mcp-${{ matrix.target }}
           path: |
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
@@ -113,7 +113,7 @@ jobs:
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
-            desktop/src-tauri/target/${{ matrix.target }}/release/spring-boot-mcp-desktop
+            desktop/src-tauri/target/${{ matrix.target }}/release/app-services-manager-mcp-desktop
           if-no-files-found: warn
 
   publish-release:

@@ -96,7 +96,7 @@ if (fs.existsSync(mcpServerPath)) {
   const m = fs.readFileSync(mcpServerPath, "utf8");
   fs.writeFileSync(
     mcpServerPath,
-    m.replace(/(name: "spring-boot-mcp",\s*\n\s*version: ")[^"]+(")/, `$1${targetVersion}$2`),
+    m.replace(/(name: "app-services-manager-mcp",\s*\n\s*version: ")[^"]+(")/, `$1${targetVersion}$2`),
     "utf8"
   );
 }

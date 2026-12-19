@@ -289,7 +289,7 @@ function renderProjectGroup(project, services) {
   const total = services.length;
   const cards = services.length
     ? services.map(renderServiceCard).join("")
-    : '<div class="group-empty">该项目下暂无匹配的 Spring Boot 服务</div>';
+    : '<div class="group-empty">该项目下暂无匹配的应用服务</div>';
   return `
     <section class="project-group ${collapsed ? "collapsed" : ""}" data-project-root="${escapeHtml(project.path)}">
       <header class="project-group-header" data-toggle-group="${escapeHtml(project.path)}">
@@ -332,7 +332,7 @@ function renderServices() {
   if (state.projects.length === 0) {
     container.innerHTML = `
       <div class="empty-state">
-        <h3>尚未导入任何 Spring Boot 项目</h3>
+        <h3>尚未导入任何项目</h3>
         <p>导入本地项目后，将优先读取 IntelliJ IDEA 运行配置，并实时同步给 Cursor / Claude Code MCP。不同项目会按项目分组展示，同名服务互不干扰。</p>
         <button class="btn btn-primary" onclick="openImportModal()">+ 立即导入项目</button>
       </div>
@@ -732,7 +732,7 @@ async function importProjectPath(targetPath) {
     const aliasEl = document.getElementById("importAliasInput");
     if (aliasEl) aliasEl.value = "";
     const pname = res.summary?.projectName ? "「" + res.summary.projectName + "」" : "";
-    showToast(`已导入项目${pname}，识别到 ${res.services.length} 个 Spring Boot 服务`, 3500);
+    showToast(`已导入项目${pname}，识别到 ${res.services.length} 个应用服务`, 3500);
     await refreshAll();
   } catch (e) {
     showImportFeedback("导入失败: " + e.message);
@@ -787,9 +787,9 @@ document.getElementById("btnCopyMcp").addEventListener("click", async () => {
   const snippet = JSON.stringify(
     {
       mcpServers: {
-        "spring-boot": {
+        "app-services-manager": {
           command: "node",
-          args: ["<path-to-spring-boot-mcp>/dist/cli.js", "serve"],
+          args: ["<path-to-app-services-manager-mcp>/dist/cli.js", "serve"],
         },
       },
     },
@@ -1243,7 +1243,7 @@ document.getElementById("btnCopySysLogs").addEventListener("click", async () => 
       api("/api/system-logs/agent-calls?limit=100"),
     ]);
     const lines = [];
-    lines.push("# Spring Boot MCP 排查信息 (" + new Date().toISOString() + ")");
+    lines.push("# App Services Manager MCP 排查信息 (" + new Date().toISOString() + ")");
     lines.push("Daemon: " + (state.stats ? "v" + state.stats.version + " PID " + state.stats.pid : location.host));
     lines.push("UA: " + navigator.userAgent);
     lines.push("", "## 软件运行日志 ERROR/WARN (最近)");

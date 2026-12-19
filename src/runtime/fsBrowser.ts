@@ -53,6 +53,8 @@ export async function browseDirectory(inputPath?: string): Promise<BrowseResult>
           exists(path.join(fullPath, "build.gradle.kts")),
           exists(path.join(fullPath, "settings.gradle")),
           exists(path.join(fullPath, "settings.gradle.kts")),
+          exists(path.join(fullPath, ".app-services-mcp.yaml")),
+          exists(path.join(fullPath, ".app-services-mcp.yml")),
           exists(path.join(fullPath, ".spring-mcp.yaml")),
           exists(path.join(fullPath, ".spring-mcp.yml")),
           exists(path.join(fullPath, ".idea")),

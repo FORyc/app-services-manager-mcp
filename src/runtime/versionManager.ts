@@ -1,3 +1,4 @@
+import { getAppEnv } from "./appPaths.js";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -97,6 +98,9 @@ function readPackageMetadata(): { version: string; repo: string | null } {
   return { version: "0.2.0", repo: null };
 }
 
+/** Default GitHub repository used for update checks when none is configured. */
+export const DEFAULT_UPDATE_REPO = "FORyc/app-services-manager-mcp";
+
 export function normalizeGitHubRepo(input: string | undefined | null): string | null {
   if (!input || !input.trim()) return null;
   const trimmed = input.trim();
@@ -177,14 +181,14 @@ export class VersionManager {
     if (this.configuredRepo) return this.configuredRepo;
     await this.loadSettings();
     if (this.configuredRepo) return this.configuredRepo;
-    if (process.env.SPRING_MCP_UPDATE_REPO) {
+    if (getAppEnv("UPDATE_REPO")) {
       try {
-        return normalizeGitHubRepo(process.env.SPRING_MCP_UPDATE_REPO);
+        return normalizeGitHubRepo(getAppEnv("UPDATE_REPO"));
       } catch {
         return null;
       }
     }
-    return this.pkgRepo;
+    return this.pkgRepo ?? DEFAULT_UPDATE_REPO;
   }
 
   public async getVersionInfo(options?: {
@@ -221,7 +225,7 @@ export class VersionManager {
       const res = await fetchFn(`https://api.github.com/repos/${repo}/releases/latest`, {
         headers: {
           accept: "application/vnd.github+json",
-          "user-agent": `spring-boot-mcp/${this.currentVersion}`,
+          "user-agent": `app-services-manager-mcp/${this.currentVersion}`,
         },
         signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
       });

@@ -1,3 +1,4 @@
+import { getAppEnv } from "../runtime/appPaths.js";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -114,7 +115,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   }
 
   const server = new McpServer({
-    name: "spring-boot-mcp",
+    name: "app-services-manager-mcp",
     version: "0.2.0",
   });
 
@@ -122,7 +123,8 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // (sanitized) arguments, how long it took, and whether it succeeded.
   const pendingAudits = new Set<Promise<void>>();
   const resolveClientName = (): string => {
-    if (process.env.SPRING_MCP_CLIENT?.trim()) return process.env.SPRING_MCP_CLIENT.trim();
+    const clientEnv = getAppEnv("CLIENT")?.trim();
+    if (clientEnv) return clientEnv;
     try {
       const info = server.server.getClientVersion();
       if (info?.name) return info.version ? `${info.name}/${info.version}` : info.name;
@@ -182,7 +184,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 1. list_services
   server.tool(
     "list_services",
-    "List Spring Boot services grouped by project. Every service carries projectName, projectRoot and a unique serviceId '<projectName>/<serviceName>' so identically named services in different projects are never confused. Optionally filter by project (projectName, alias, or project root path).",
+    "List local application services (Java/Spring Boot, frontend, and future language adapters) grouped by project. Every service carries projectName, projectRoot and a unique serviceId '<projectName>/<serviceName>' so identically named services in different projects are never confused. Optionally filter by project (projectName, alias, or project root path).",
     {
       project: z
         .string()
@@ -236,7 +238,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 2. start_service
   server.tool(
     "start_service",
-    "Start a Spring Boot service managed by the persistent daemon. Waits for startup readiness by default, detects port conflicts with external processes, and optionally enables JDWP debug or upstream Maven build.",
+    "Start a local application service (Spring Boot, frontend dev server, etc.) managed by the persistent daemon. Waits for startup readiness by default, detects port conflicts with external processes, and optionally enables JDWP debug or upstream Maven build.",
     {
       serviceName: z
         .string()
@@ -313,7 +315,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 3. stop_service
   server.tool(
     "stop_service",
-    "Safely stop a managed Spring Boot service by terminating its process tree. Refuses to kill external processes not started by spring-mcp.",
+    "Safely stop a managed local application service by terminating its process tree. Refuses to kill external processes not started by app-services-manager-mcp.",
     {
       serviceName: z
         .string()
@@ -341,7 +343,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 4. restart_service
   server.tool(
     "restart_service",
-    "Restart a managed Spring Boot service cleanly (stops managed process tree if running, then starts again with options).",
+    "Restart a managed local application service cleanly (stops managed process tree if running, then starts again with options).",
     {
       serviceName: z
         .string()
@@ -476,7 +478,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 6. check_health
   server.tool(
     "check_health",
-    "Check process liveness, TCP port reachability, and Spring Boot Actuator /health endpoint for a service.",
+    "Check process liveness, TCP port reachability, and Spring Boot Actuator /health endpoint (or HTTP root for frontend services).",
     {
       serviceName: z
         .string()

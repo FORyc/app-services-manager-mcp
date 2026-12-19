@@ -1,3 +1,4 @@
+import { getAppEnv } from "../runtime/appPaths.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -44,8 +45,8 @@ export class DaemonClient {
     this.host = options.host ?? DEFAULT_DAEMON_HOST;
     this.port =
       options.port ??
-      (process.env.SPRING_MCP_DAEMON_PORT
-        ? Number.parseInt(process.env.SPRING_MCP_DAEMON_PORT, 10)
+      (getAppEnv("DAEMON_PORT")
+        ? Number.parseInt(getAppEnv("DAEMON_PORT") as string, 10)
         : DEFAULT_DAEMON_PORT);
     this.stateDir = options.stateDir ?? getDefaultStateDir();
     this.autoStart = options.autoStart ?? true;
@@ -142,7 +143,9 @@ export class DaemonClient {
       windowsHide: true,
       env: {
         ...process.env,
+        APP_SERVICES_MCP_DAEMON_PORT: String(this.port),
         SPRING_MCP_DAEMON_PORT: String(this.port),
+        APP_SERVICES_MCP_STATE_DIR: this.stateDir,
         SPRING_MCP_STATE_DIR: this.stateDir,
       },
     });

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Spring Boot MCP",
+  "productName": "App Services Manager MCP",
   "version": "0.2.0",
-  "identifier": "com.springmcp.desktop",
+  "identifier": "com.appservices.manager.mcp",
   "build": {
     "devUrl": "http://127.0.0.1:47891",
     "frontendDist": "http://127.0.0.1:47891"
@@ -10,7 +10,7 @@
   "app": {
     "windows": [
       {
-        "title": "Spring Boot MCP · 桌面控制台",
+        "title": "App Services Manager MCP — 多语言本地服务控制台",
         "width": 1360,
         "height": 860,
         "minWidth": 980,
@@ -35,8 +35,8 @@
       "rpm"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "Spring Boot + 前端全栈本地服务管理桌面控制台",
-    "longDescription": "面向 AI Coding Agent 的本地多微服务 Spring Boot 与前端全栈服务管理、运行环境依赖管理与调试桌面控制台（常驻 Daemon + MCP Server + 低内存 Tauri v2 原生壳）。需要系统已安装 Node.js >= 20。",
+    "shortDescription": "多语言本地应用服务管理 MCP 桌面控制台",
+    "longDescription": "面向 AI Agent 的多语言本地应用服务管理 MCP Server 桌面控制台：统一管理 Java/Spring Boot、前端（Vite/Next.js 等）及后续更多语言的本地服务，提供运行环境依赖管理、日志与调试能力（常驻 Daemon + MCP Server + 低内存 Tauri v2 原生壳）。需要系统已安装 Node.js >= 20。",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Spring Boot MCP · 桌面控制台</title>
+  <title>App Services Manager MCP — 多语言本地服务控制台</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -11,10 +11,10 @@
     <!-- Left Sidebar -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-logo">SB</div>
+        <div class="brand-logo">ASM</div>
         <div>
-          <div class="brand-title">Spring Boot MCP</div>
-          <div class="brand-sub">本地微服务控制台</div>
+          <div class="brand-title">App Services Manager</div>
+          <div class="brand-sub">多语言本地服务 MCP 控制台</div>
         </div>
       </div>
 
@@ -101,7 +101,7 @@
       <section class="services-panel">
         <div class="panel-header">
           <div class="panel-title">
-            受管微服务与前端应用
+            受管应用服务（后端 / 前端）
             <span class="count-badge" id="serviceCountBadge">0</span>
           </div>
           <div class="panel-filter">
@@ -158,12 +158,12 @@
   <div class="modal-backdrop hidden" id="importModal">
     <div class="modal">
       <div class="modal-header">
-        <h2>导入 Spring Boot 项目</h2>
+        <h2>导入项目（Spring Boot / 前端 / 全栈）</h2>
         <button class="btn btn-xs btn-ghost" id="btnCloseImport">✕</button>
       </div>
       <div class="modal-body">
         <div class="import-hint">
-          优先自动识别 <strong>IntelliJ IDEA (.idea)</strong> 运行配置参数（Profile、VM 参数、程序参数、环境变量），并兼容 Maven / Gradle 多模块扫描。
+          优先自动识别 <strong>IntelliJ IDEA (.idea)</strong> 运行配置参数（Profile、VM 参数、程序参数、环境变量），并兼容 Maven / Gradle 多模块扫描，以及前端项目与 Java + 前端全栈项目。
         </div>
 
         <div class="import-row">
@@ -217,7 +217,7 @@
 
         <div class="import-row">
           <label class="alias-label" for="verRepoInput">更新仓库</label>
-          <input type="text" id="verRepoInput" class="input flex-1 mono" placeholder="owner/spring-boot-mcp" />
+          <input type="text" id="verRepoInput" class="input flex-1 mono" placeholder="owner/app-services-manager-mcp" />
           <button class="btn btn-secondary" id="btnSaveRepo">保存</button>
           <button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>
         </div>
@@ -317,7 +317,7 @@
         <div class="env-rt-grid" id="envRuntimesGrid"></div>
 
         <div class="env-section-row">
-          <div class="env-section-label">下载镜像源与一键托管安装（安装至 ~/.spring-mcp/runtimes）</div>
+          <div class="env-section-label">下载镜像源与一键托管安装（安装至状态目录 runtimes/）</div>
           <div class="env-mirror-bar">
             <select id="envMirrorPreset" class="select select-sm">
               <option value="official">官方源 (Adoptium / Apache / nodejs.org)</option>

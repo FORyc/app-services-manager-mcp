@@ -1,11 +1,17 @@
 {
-  "name": "spring-boot-mcp",
+  "name": "app-services-manager-mcp",
   "version": "0.2.0",
-  "description": "AI-friendly local multi-service Spring Boot manager and MCP server (persistent daemon + thin MCP layer)",
+  "description": "Agent-friendly multi-language local application service manager and MCP server (persistent daemon + thin MCP layer + low-memory desktop console). Built-in service adapters: Java/Spring Boot and Frontend (Vite/Next.js/...); more languages on the roadmap.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FORyc/app-services-manager-mcp.git"
+  },
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
+    "app-services-manager-mcp": "dist/cli.js",
+    "asm-mcp": "dist/cli.js",
     "spring-mcp": "dist/cli.js"
   },
   "scripts": {
@@ -33,5 +39,16 @@
     "tsx": "^4.19.0",
     "typescript": "^5.8.0",
     "vitest": "^3.1.0"
-  }
+  },
+  "keywords": [
+    "mcp",
+    "service-manager",
+    "multi-language",
+    "agent",
+    "ai",
+    "microservices",
+    "spring-boot",
+    "frontend",
+    "desktop"
+  ]
 }

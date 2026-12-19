@@ -1,3 +1,4 @@
+import { resolveStateDir, getAppEnv } from "../runtime/appPaths.js";
 import http from "node:http";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -30,7 +31,7 @@ export const DEFAULT_DAEMON_PORT = 47891;
 export const DAEMON_VERSION = "0.2.0";
 
 export function getDefaultStateDir(): string {
-  return process.env.SPRING_MCP_STATE_DIR || path.join(os.homedir(), ".spring-mcp");
+  return resolveStateDir();
 }
 
 export function getStateFilePath(stateDir = getDefaultStateDir()): string {
@@ -123,8 +124,8 @@ export class DaemonServer {
     this.host = options.host ?? DEFAULT_DAEMON_HOST;
     this.requestedPort =
       options.port ??
-      (process.env.SPRING_MCP_DAEMON_PORT
-        ? Number.parseInt(process.env.SPRING_MCP_DAEMON_PORT, 10)
+      (getAppEnv("DAEMON_PORT")
+        ? Number.parseInt(getAppEnv("DAEMON_PORT") as string, 10)
         : DEFAULT_DAEMON_PORT);
     this.actualPort = this.requestedPort;
     this.stateDir = options.stateDir ?? getDefaultStateDir();
@@ -865,7 +866,7 @@ export class DaemonServer {
       const kind = reqUrl.searchParams.get("kind") === "agent" ? "agent" : "system";
       const content = kind === "agent" ? await logger.agentFile.readAll() : await logger.systemFile.readAll();
       const buf = Buffer.from(content, "utf8");
-      const filename = kind === "agent" ? "spring-mcp-agent-calls.jsonl" : "spring-mcp-system.jsonl";
+      const filename = kind === "agent" ? "asm-mcp-agent-calls.jsonl" : "asm-mcp-system.jsonl";
       res.writeHead(200, {
         "content-type": "application/x-ndjson; charset=utf-8",
         "content-disposition": `attachment; filename="${filename}"`,

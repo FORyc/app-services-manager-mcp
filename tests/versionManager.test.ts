@@ -37,10 +37,16 @@ describe("Software Version & Update Management", () => {
     const stateDir = await makeTempDir("spring-mcp-ver-");
     const vm = new VersionManager({ stateDir, currentVersion: "0.2.0" });
 
-    // Unconfigured initially
-    const initial = await vm.getVersionInfo({ forceCheck: true });
+    // No custom repo configured: falls back to the default GitHub repository (offline mock fetch)
+    const defaultFetch = (async () =>
+      new Response(JSON.stringify({ tag_name: "v0.2.0" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    const initial = await vm.getVersionInfo({ forceCheck: true, fetchImpl: defaultFetch });
     expect(initial.currentVersion).toBe("0.2.0");
-    expect(initial.checkStatus).toBe("unconfigured");
+    expect(initial.updateRepo).toBe("FORyc/app-services-manager-mcp");
+    expect(initial.checkStatus).toBe("ok");
     expect(initial.updateAvailable).toBe(false);
 
     // Save GitHub repo & check against mocked GitHub Releases API

@@ -9,7 +9,12 @@ export interface NormalizedProjectConfig {
   configPath?: string;
 }
 
-const CONFIG_FILENAMES = [".spring-mcp.yaml", ".spring-mcp.yml"];
+export const CONFIG_FILENAMES = [
+  ".app-services-mcp.yaml",
+  ".app-services-mcp.yml",
+  ".spring-mcp.yaml",
+  ".spring-mcp.yml",
+];
 
 export async function loadProjectConfig(projectRoot: string): Promise<NormalizedProjectConfig> {
   const normalized: NormalizedProjectConfig = {
