@@ -1,6 +1,8 @@
 import { getAppEnv } from "../runtime/appPaths.js";
 import path from "node:path";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { PluginManager } from "../plugins/pluginManager.js";
+import type { PluginMcpTool } from "../plugins/types.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DaemonClient } from "../daemon/client.js";
@@ -17,6 +19,7 @@ import {
 export interface SpringMcpServerOptions {
   client: DaemonClient;
   defaultProjects?: string[];
+  pluginManager?: PluginManager;
 }
 
 function formatJsonResult(data: unknown) {
@@ -726,6 +729,77 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
       }
     }
   );
+
+
+  // Dynamic plugin MCP tools (synced automatically when plugins are enabled/disabled)
+  if (options.pluginManager) {
+    const pm = options.pluginManager;
+    const registeredPluginTools = new Map<string, { tool: PluginMcpTool; handle: RegisteredTool }>();
+
+    const buildZodShape = (schema?: Record<string, unknown>): Record<string, z.ZodTypeAny> => {
+      if (!schema || typeof schema !== "object") return {};
+      const props = (schema.properties && typeof schema.properties === "object"
+        ? schema.properties
+        : schema) as Record<string, unknown>;
+      const required = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
+      const shape: Record<string, z.ZodTypeAny> = {};
+      for (const [key, def] of Object.entries(props)) {
+        if (key === "type" || key === "properties" || key === "required") continue;
+        const d = (def && typeof def === "object" ? def : {}) as { type?: string; description?: string };
+        let field: z.ZodTypeAny =
+          d.type === "number" || d.type === "integer"
+            ? z.number()
+            : d.type === "boolean"
+              ? z.boolean()
+              : d.type === "array"
+                ? z.array(z.any())
+                : d.type === "object"
+                  ? z.record(z.any())
+                  : z.string();
+        if (d.description) field = field.describe(d.description);
+        if (!required.has(key)) field = field.optional();
+        shape[key] = field;
+      }
+      return shape;
+    };
+
+    const syncPluginTools = () => {
+      const current = new Map(pm.getMcpTools().map((t) => [t.name, t]));
+      // Remove tools no longer active
+      for (const [name, entry] of Array.from(registeredPluginTools.entries())) {
+        if (!current.has(name) || current.get(name) !== entry.tool) {
+          try {
+            entry.handle.remove();
+          } catch {
+            // ignore
+          }
+          registeredPluginTools.delete(name);
+        }
+      }
+      // Add new tools
+      for (const [name, tool] of current.entries()) {
+        if (registeredPluginTools.has(name)) continue;
+        const shape = buildZodShape(tool.inputSchema);
+        const handle = server.tool(
+          tool.name,
+          tool.description,
+          shape,
+          async (args: Record<string, unknown>) => {
+            try {
+              const out = await tool.handler(args ?? {});
+              return formatJsonResult(out);
+            } catch (err) {
+              return formatErrorResult(err);
+            }
+          }
+        );
+        registeredPluginTools.set(name, { tool, handle });
+      }
+    };
+
+    syncPluginTools();
+    pm.onToolsChanged(syncPluginTools);
+  }
 
   return server;
 }

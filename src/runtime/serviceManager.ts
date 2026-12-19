@@ -28,6 +28,7 @@ import type {
 } from "../types.js";
 import { discoverServices } from "../discovery/scanner.js";
 import { defaultLanguageRegistry, type LanguageAdapterRegistry } from "../languages/registry.js";
+import type { PluginManager } from "../plugins/pluginManager.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
 import { EnvManager, type EffectiveServiceEnv } from "./envManager.js";
@@ -122,6 +123,7 @@ export class ServiceManager {
   private readonly logStore?: ServiceLogStore;
   private readonly envManager?: EnvManager;
   private readonly languageRegistry: LanguageAdapterRegistry;
+  private readonly pluginManager?: PluginManager;
   private readonly stateDir: string;
   public readonly arthasManager: ArthasManager;
   public readonly fastCompiler: FastCompiler;
@@ -137,6 +139,7 @@ export class ServiceManager {
       logStore?: ServiceLogStore;
       envManager?: EnvManager;
       languageRegistry?: LanguageAdapterRegistry;
+      pluginManager?: PluginManager;
       callbacks?: ServiceManagerCallbacks;
     }
   ) {
@@ -144,6 +147,7 @@ export class ServiceManager {
     this.logStore = options?.logStore;
     this.envManager = options?.envManager;
     this.languageRegistry = options?.languageRegistry ?? defaultLanguageRegistry;
+    this.pluginManager = options?.pluginManager;
     this.stateDir = options?.stateDir ?? resolveStateDir();
     this.callbacks = options?.callbacks ?? {};
     this.arthasManager = new ArthasManager({
@@ -323,6 +327,10 @@ export class ServiceManager {
 
   public getLanguageRegistry(): LanguageAdapterRegistry {
     return this.languageRegistry;
+  }
+
+  public getPluginManager(): PluginManager | undefined {
+    return this.pluginManager;
   }
 
   public getRegisteredProjects(): string[] {
@@ -1062,6 +1070,12 @@ export class ServiceManager {
       };
     }
 
+    await this.pluginManager?.emitHook("beforeServiceStart", {
+      projectRoot: service.projectRoot,
+      serviceName: service.name,
+      service,
+      options,
+    });
     const inst = this.getOrCreateInstance(service);
     inst.logBuffer.clear();
     inst.stdoutRemainder = "";
@@ -1167,6 +1181,12 @@ export class ServiceManager {
     inst.pid = child.pid;
     inst.startedAt = new Date().toISOString();
     this.emitStatus(inst);
+    void this.pluginManager?.emitHook("afterServiceStart", {
+      projectRoot: service.projectRoot,
+      serviceName: service.name,
+      pid: child.pid,
+      service,
+    });
 
     const onLine = (line: string) => {
       if (settled) return;
@@ -1182,6 +1202,12 @@ export class ServiceManager {
         inst.status = "running";
         inst.logBuffer.setPhase("runtime");
         this.emitStatus(inst);
+        void this.pluginManager?.emitHook("serviceReady", {
+          projectRoot: service.projectRoot,
+          serviceName: service.name,
+          pid: inst.pid,
+          reason: adapterMatch.reason ?? "Matched startup log pattern",
+        });
         finishReady(true, adapterMatch.reason ?? "Matched startup log pattern");
       }
     };
@@ -1256,6 +1282,12 @@ export class ServiceManager {
           inst.status = "running";
           inst.logBuffer.setPhase("runtime");
           this.emitStatus(inst);
+          void this.pluginManager?.emitHook("serviceReady", {
+            projectRoot: service.projectRoot,
+            serviceName: service.name,
+            pid: inst.pid,
+            reason: `Health endpoint ${healthUrl} returned HTTP ${res.status}`,
+          });
           finishReady(true, `Health endpoint ${healthUrl} returned HTTP ${res.status}`);
         }
       } catch {
@@ -1340,6 +1372,12 @@ export class ServiceManager {
     inst.pid = undefined;
     inst.child = undefined;
     this.emitStatus(inst);
+    void this.pluginManager?.emitHook("serviceStop", {
+      projectRoot: service.projectRoot,
+      serviceName: service.name,
+      pid: targetPid,
+      killed,
+    });
 
     return {
       serviceName: service.name,
@@ -1405,7 +1443,31 @@ export class ServiceManager {
   ): Promise<LogErrorsResult> {
     const service = await this.resolveService(projectRootInput, serviceName);
     const inst = this.getOrCreateInstance(service);
-    const groups = inst.logBuffer.getErrorGroups();
+    const groups = [...inst.logBuffer.getErrorGroups()];
+    if (this.pluginManager) {
+      const parsers = this.pluginManager.getLogParsers();
+      if (parsers.length > 0) {
+        const allEntries = inst.logBuffer.query({ lines: 2000 }).entries;
+        for (const parser of parsers) {
+          try {
+            if (parser.matches && !parser.matches(service)) continue;
+            const extra = parser.parse(allEntries);
+            if (Array.isArray(extra) && extra.length > 0) {
+              groups.push(...extra);
+            }
+          } catch {
+            // isolate plugin parser errors
+          }
+        }
+      }
+      if (groups.length > 0) {
+        void this.pluginManager.emitHook("logError", {
+          projectRoot: service.projectRoot,
+          serviceName: service.name,
+          uniqueErrors: groups.length,
+        });
+      }
+    }
     const totalErrors = groups.reduce((sum, g) => sum + g.count, 0);
     const projectName = this.getProjectName(service.projectRoot);
     const fileStats = this.logStore

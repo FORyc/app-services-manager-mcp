@@ -2242,3 +2242,248 @@ async function saveStopDaemonOnUiClose(checked) {
     }
   });
 })();
+
+// ===== Plugin Manager Modal =====
+(function initPluginsModal() {
+  const modal = document.getElementById("pluginsModal");
+  const btnOpen = document.getElementById("btnOpenPlugins");
+  const btnClose = document.getElementById("btnClosePlugins");
+  const btnReload = document.getElementById("btnReloadPlugins");
+  const dirHint = document.getElementById("pluginsDirHint");
+  const summaryBar = document.getElementById("pluginsSummaryBar");
+  const listEl = document.getElementById("pluginsList");
+  if (!modal || !btnOpen) return;
+
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  const categoryLabels = {
+    language: "语言适配",
+    devtools: "开发调试",
+    logs: "日志解析",
+    env: "环境管理",
+    mcp: "MCP 工具",
+    custom: "自定义",
+  };
+
+  function renderPlugins(data) {
+    const plugins = Array.isArray(data?.plugins) ? data.plugins : [];
+    if (dirHint && data?.pluginsDir) {
+      dirHint.textContent = "外部插件目录: " + data.pluginsDir;
+    }
+    const enabledCount = plugins.filter((p) => p.status === "enabled").length;
+    const errorCount = plugins.filter((p) => p.status === "error").length;
+    if (summaryBar) {
+      summaryBar.innerHTML =
+        "<span>共 <b>" +
+        plugins.length +
+        "</b> 个插件 · 已启用 <b>" +
+        enabledCount +
+        "</b>" +
+        (errorCount > 0 ? " · <span style=\"color:var(--red)\">加载失败 " + errorCount + "</span>" : "") +
+        "</span><span class=\"mono\" style=\"font-size:11px\">放入 .mjs/.js 即可热扫描</span>";
+    }
+    if (!listEl) return;
+    if (plugins.length === 0) {
+      listEl.innerHTML = '<div class="plugin-desc" style="padding:16px;text-align:center;">暂无已注册插件</div>';
+      return;
+    }
+
+    listEl.innerHTML = plugins
+      .map((pl) => {
+        const statusText =
+          pl.status === "enabled" ? "已启用" : pl.status === "error" ? "加载失败" : "已禁用";
+        const statusClass = "status-" + pl.status;
+        const catLabel = categoryLabels[pl.category] || pl.category;
+        const c = pl.counts || {};
+        const caps = [];
+        if (c.languageAdapters) caps.push("语言适配器: " + c.languageAdapters);
+        if (c.mcpTools) caps.push("MCP 工具: " + c.mcpTools);
+        if (c.hooks) caps.push("钩子: " + c.hooks);
+        if (c.debugProviders) caps.push("调试能力: " + c.debugProviders);
+        if (c.logParsers) caps.push("日志解析: " + c.logParsers);
+        if (c.envInstallers) caps.push("环境安装器: " + c.envInstallers);
+
+        const schema = Array.isArray(pl.configSchema) ? pl.configSchema : [];
+        const cfg = pl.config || {};
+        const configHtml =
+          schema.length > 0
+            ? '<div class="plugin-config-form" data-plugin-config-form="' +
+              esc(pl.id) +
+              '">' +
+              schema
+                .map((f) => {
+                  const val = cfg[f.key] !== undefined ? cfg[f.key] : f.defaultValue ?? "";
+                  const inputHtml =
+                    f.type === "boolean"
+                      ? '<input type="checkbox" data-cfg-key="' +
+                        esc(f.key) +
+                        '" data-cfg-type="boolean"' +
+                        (val ? " checked" : "") +
+                        " />"
+                      : '<input class="input input-sm mono" type="' +
+                        (f.type === "number" ? "number" : "text") +
+                        '" data-cfg-key="' +
+                        esc(f.key) +
+                        '" data-cfg-type="' +
+                        esc(f.type) +
+                        '" value="' +
+                        esc(val) +
+                        '" />';
+                  return (
+                    '<div class="plugin-config-row"><div><div class="plugin-config-label">' +
+                    esc(f.label) +
+                    "</div>" +
+                    (f.description ? '<div class="plugin-config-desc">' + esc(f.description) + "</div>" : "") +
+                    "</div><div>" +
+                    inputHtml +
+                    "</div></div>"
+                  );
+                })
+                .join("") +
+              '<div style="display:flex;justify-content:flex-end;"><button class="btn btn-xs btn-secondary" data-save-plugin-cfg="' +
+              esc(pl.id) +
+              '">保存配置</button></div></div>'
+            : "";
+
+        return (
+          '<div class="plugin-card' +
+          (pl.status === "error" ? " plugin-error" : "") +
+          '">' +
+          '<div class="plugin-card-head">' +
+          '<div><div class="plugin-title-row">' +
+          '<span class="plugin-name">' +
+          esc(pl.name) +
+          "</span>" +
+          '<span class="plugin-badge mono">v' +
+          esc(pl.version) +
+          "</span>" +
+          '<span class="plugin-badge">' +
+          (pl.builtin ? "内置" : "外部") +
+          "</span>" +
+          '<span class="plugin-badge cat">' +
+          esc(catLabel) +
+          "</span>" +
+          '<span class="plugin-badge ' +
+          statusClass +
+          '">' +
+          statusText +
+          "</span>" +
+          "</div>" +
+          '<div class="plugin-desc" style="margin-top:4px;">' +
+          esc(pl.description || pl.id) +
+          "</div></div>" +
+          '<label class="plugin-switch"><input type="checkbox" data-toggle-plugin="' +
+          esc(pl.id) +
+          '"' +
+          (pl.enabled ? " checked" : "") +
+          (pl.status === "error" && !pl.builtin && pl.id.startsWith("external:") ? " disabled" : "") +
+          " /><span>" +
+          (pl.enabled ? "启用" : "禁用") +
+          "</span></label>" +
+          "</div>" +
+          (caps.length > 0
+            ? '<div class="plugin-caps">' +
+              caps.map((x) => '<span class="plugin-cap-pill">' + esc(x) + "</span>").join("") +
+              "</div>"
+            : "") +
+          (pl.error ? '<div class="plugin-err-box mono">错误: ' + esc(pl.error) + "</div>" : "") +
+          configHtml +
+          "</div>"
+        );
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-toggle-plugin]").forEach((el) => {
+      el.addEventListener("change", async () => {
+        const id = el.getAttribute("data-toggle-plugin");
+        const enabled = el.checked;
+        el.disabled = true;
+        try {
+          const res = await fetch("/api/plugins/" + encodeURIComponent(id) + "/toggle", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ enabled }),
+          });
+          const out = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(out.error || "HTTP " + res.status);
+          showToast((enabled ? "已启用插件: " : "已禁用插件: ") + id);
+          await loadPlugins();
+        } catch (err) {
+          showToast("切换插件状态失败: " + (err?.message || err));
+          el.checked = !enabled;
+          el.disabled = false;
+        }
+      });
+    });
+
+    listEl.querySelectorAll("[data-save-plugin-cfg]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-save-plugin-cfg");
+        const form = listEl.querySelector('[data-plugin-config-form="' + CSS.escape(id) + '"]');
+        if (!form) return;
+        const config = {};
+        form.querySelectorAll("[data-cfg-key]").forEach((inp) => {
+          const key = inp.getAttribute("data-cfg-key");
+          const type = inp.getAttribute("data-cfg-type");
+          if (type === "boolean") config[key] = inp.checked;
+          else if (type === "number") config[key] = Number(inp.value);
+          else config[key] = inp.value;
+        });
+        btn.disabled = true;
+        try {
+          const res = await fetch("/api/plugins/" + encodeURIComponent(id) + "/config", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ config }),
+          });
+          const out = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(out.error || "HTTP " + res.status);
+          showToast("已保存插件配置并重新加载: " + id);
+          await loadPlugins();
+        } catch (err) {
+          showToast("保存插件配置失败: " + (err?.message || err));
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  async function loadPlugins() {
+    try {
+      const res = await fetch("/api/plugins");
+      const data = await res.json();
+      renderPlugins(data);
+    } catch (err) {
+      if (summaryBar) summaryBar.textContent = "加载插件列表失败: " + (err?.message || err);
+    }
+  }
+
+  btnOpen.addEventListener("click", () => {
+    modal.classList.remove("hidden");
+    void loadPlugins();
+  });
+  if (btnClose) btnClose.addEventListener("click", () => modal.classList.add("hidden"));
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) modal.classList.add("hidden");
+  });
+  if (btnReload) {
+    btnReload.addEventListener("click", async () => {
+      btnReload.disabled = true;
+      try {
+        const res = await fetch("/api/plugins/reload", { method: "POST" });
+        const data = await res.json();
+        renderPlugins(data);
+        showToast("已重新扫描外部插件目录");
+      } catch (err) {
+        showToast("重新扫描失败: " + (err?.message || err));
+      } finally {
+        btnReload.disabled = false;
+      }
+    });
+  }
+})();

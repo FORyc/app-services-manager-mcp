@@ -86,6 +86,12 @@
 - **统一 `LanguageAdapter` 接口与注册表**（`src/languages/`）：抽象项目发现、运行环境探测、依赖配置注入、生命周期启动与就绪判断、默认健康检查与日志异常聚合六大标准能力，内置 `JavaLanguageAdapter` 与 `FrontendLanguageAdapter`，并通过 `GET /api/languages` 动态暴露语言元数据与能力声明。
 - **标准化接入指南与脚手架模板**：提供中文接入文档（`docs/LANGUAGE_ADAPTER_GUIDE.md`）、适配器与测试模板（`templates/language-adapter/`）以及一键脚手架命令 `npm run scaffold:language -- <id> --name "<Name>"`，新语言只需实现适配器并注册即可自动联动桌面端、Daemon 与 MCP 工具。
 
+
+### 14. 轻量级功能插件化架构与第三方插件加载
+- **零依赖插件核心与自动清理机制**（`src/plugins/`）：定义 `AppPlugin` 与 `PluginContext`，支持插件注册语言适配器、自定义日志解析器、调试能力、环境安装器、生命周期钩子（`beforeServiceStart` / `afterServiceStart` / `serviceReady` / `serviceStop` / `logError`）以及动态 MCP 工具；禁用插件时自动调用 disposer 彻底释放全部已注册资源。
+- **内置模块化插件**：将现有核心能力封装为 `builtin-java`（Java/Spring Boot 语言适配器）、`builtin-frontend`（Frontend/Node.js 语言适配器）与 `builtin-java-devtools`（Arthas Debug / 快速编译 / HotSwap 调试能力及可配置项），支持独立启停且 100% 向后兼容。
+- **外部插件目录与错误隔离**：自动扫描 `~/.app-services-manager-mcp/plugins/` 下的 `.mjs` / `.js` 文件与插件子目录，跨平台采用 `pathToFileURL` 动态导入并进行完整错误隔离（坏插件仅标记为加载失败，绝不拖垮 Daemon），启停状态与配置持久化至 `<stateDir>/plugins.json`。
+- **桌面端「插件管理」面板与 API**：提供 `GET /api/plugins`、`POST /api/plugins/:id/toggle`、`POST /api/plugins/:id/config` 与 `POST /api/plugins/reload`，桌面端顶栏新增「插件」管理弹窗支持启停开关、配置表单保存与一键重新扫描，配套中文开发指南（`docs/PLUGIN_GUIDE.md`）。
 ---
 
 ## 核心特性

@@ -27,3 +27,6 @@ export * from "./languages/types.js";
 export * from "./languages/registry.js";
 export * from "./languages/adapters/javaAdapter.js";
 export * from "./languages/adapters/frontendAdapter.js";
+export * from "./plugins/types.js";
+export * from "./plugins/pluginManager.js";
+export * from "./plugins/builtins/index.js";

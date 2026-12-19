@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+- **功能插件化架构（TODO #9）**：
+  - 新增轻量级零依赖插件核心 `src/plugins/types.ts` 与 `src/plugins/pluginManager.ts`，支持 `AppPlugin` / `PluginContext` 自动 disposer 清理、生命周期钩子（`beforeServiceStart` / `afterServiceStart` / `serviceReady` / `serviceStop` / `logError`）、动态 MCP 工具同步、状态与配置持久化（`<stateDir>/plugins.json`）以及基于 `pathToFileURL` 的外部 `.mjs/.js` 插件跨平台错误隔离加载。
+  - 将核心内置能力封装为 3 个内置插件（`builtin-java`、`builtin-frontend`、`builtin-java-devtools`），并提供 `createDefaultPluginManager` 工厂方法，保持 100% 向后兼容。
+  - 接入 `ServiceManager`、`McpServer`（启用/禁用插件实时同步动态 MCP 工具）与 `DaemonServer`（新增 `GET /api/plugins`、`POST /api/plugins/:id/toggle`、`POST /api/plugins/:id/config`、`POST /api/plugins/reload`）。
+  - 桌面端顶栏新增「插件」按钮与「插件管理」弹窗，支持查看内置/外部插件状态、能力计数、开关切换、配置表单保存与重新扫描插件目录；新增中文开发指南 `docs/PLUGIN_GUIDE.md` 与跨平台单元测试 `tests/pluginManager.test.ts`。
+
 ### Changed
 - **项目更名与多语言定位（`spring-boot-mcp` → `app-services-manager-mcp`）**：
   - 软件定位调整为**面向 AI Agent 的多语言本地应用服务管理 MCP Server + 低内存跨平台桌面控制台**；Spring Boot 与前端是首批内置服务适配器，Python / Go 等语言在后续规划中。

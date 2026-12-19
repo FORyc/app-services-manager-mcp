@@ -20,7 +20,9 @@ import { ServiceLogStore } from "../runtime/logStore.js";
 import { VersionManager } from "../runtime/versionManager.js";
 import { readSettingsFile, toPublicSettings, updateSettingsFile } from "../runtime/settingsStore.js";
 import { EnvManager } from "../runtime/envManager.js";
-import type { LanguageAdapterRegistry } from "../languages/registry.js";
+import { createDefaultLanguageRegistry, LanguageAdapterRegistry } from "../languages/registry.js";
+import { PluginManager } from "../plugins/pluginManager.js";
+import { javaBuiltinPlugin, frontendBuiltinPlugin, javaDevtoolsBuiltinPlugin } from "../plugins/builtins/index.js";
 import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
 import {
   SystemLogger,
@@ -97,6 +99,7 @@ export interface DaemonServerOptions {
   persistLogs?: boolean;
   maxLogFileBytes?: number;
   languageRegistry?: LanguageAdapterRegistry;
+  pluginManager?: PluginManager;
   maxRotatedLogs?: number;
   initialProjects?: string[];
   persistSystemLogs?: boolean;
@@ -106,6 +109,10 @@ export interface DaemonServerOptions {
 
 export class DaemonServer {
   public readonly manager: ServiceManager;
+  public readonly languageRegistry: LanguageAdapterRegistry;
+  public readonly pluginManager: PluginManager;
+  private readonly ownsDefaultPluginManager: boolean;
+  private pluginsInitialized = false;
   public readonly registry: ProjectRegistry;
   public readonly logStore: ServiceLogStore;
   public readonly versionManager: VersionManager;
@@ -192,12 +199,27 @@ export class DaemonServer {
       },
     });
 
+    this.languageRegistry =
+      options.languageRegistry ??
+      options.pluginManager?.languageRegistry ??
+      createDefaultLanguageRegistry();
+    this.ownsDefaultPluginManager = !options.pluginManager;
+    this.pluginManager =
+      options.pluginManager ??
+      new PluginManager({
+        stateDir: this.stateDir,
+        languageRegistry: this.languageRegistry,
+        systemLogger: this.systemLogger,
+        persist: persistProjects,
+      });
+
     this.manager = new ServiceManager(options.initialProjects ?? [], {
       stateDir: this.stateDir,
       registry: this.registry,
       logStore: this.logStore,
       envManager: this.envManager,
-      languageRegistry: options?.languageRegistry,
+      languageRegistry: this.languageRegistry,
+      pluginManager: this.pluginManager,
       callbacks: {
         onStatusChange: (info) => {
           if (info.status === "failed") {
@@ -243,6 +265,10 @@ export class DaemonServer {
 
   public get url(): string {
     return `http://${this.host}:${this.actualPort}`;
+  }
+
+  public getPluginManager(): PluginManager {
+    return this.pluginManager;
   }
 
   public getStats(): DaemonStats {
@@ -537,6 +563,57 @@ export class DaemonServer {
         });
         return;
       }
+
+      // Plugin Architecture API
+      if (method === "GET" && pathname === "/api/plugins") {
+        sendJson(res, 200, {
+          pluginsDir: this.pluginManager.pluginsDir,
+          plugins: this.pluginManager.list(),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/plugins/reload") {
+        await this.pluginManager.loadExternalPlugins();
+        sendJson(res, 200, {
+          pluginsDir: this.pluginManager.pluginsDir,
+          plugins: this.pluginManager.list(),
+        });
+        return;
+      }
+
+      const pluginToggleMatch = pathname.match(/^\/api\/plugins\/([^/]+)\/toggle$/);
+      if (method === "POST" && pluginToggleMatch) {
+        const pluginId = decodeURIComponent(pluginToggleMatch[1]);
+        const body = await readJsonBody<{ enabled?: boolean }>(req);
+        if (typeof body.enabled !== "boolean") {
+          sendJson(res, 400, { error: "Field 'enabled' (boolean) is required." });
+          return;
+        }
+        const plugin = await this.pluginManager.toggle(pluginId, body.enabled);
+        sendJson(res, 200, {
+          plugin,
+          plugins: this.pluginManager.list(),
+        });
+        return;
+      }
+
+      const pluginConfigMatch = pathname.match(/^\/api\/plugins\/([^/]+)\/config$/);
+      if (method === "POST" && pluginConfigMatch) {
+        const pluginId = decodeURIComponent(pluginConfigMatch[1]);
+        const body = await readJsonBody<{ config?: Record<string, unknown> }>(req);
+        if (!body.config || typeof body.config !== "object") {
+          sendJson(res, 400, { error: "Field 'config' (object) is required." });
+          return;
+        }
+        const plugin = await this.pluginManager.updateConfig(pluginId, body.config);
+        sendJson(res, 200, {
+          plugin,
+          plugins: this.pluginManager.list(),
+        });
+        return;
+      }
+
 
       // Runtime Environment Dependency Management APIs
       if (method === "GET" && (pathname === "/api/env" || pathname === "/api/env/check")) {
@@ -1113,6 +1190,21 @@ export class DaemonServer {
       });
     }
 
+    if (this.ownsDefaultPluginManager && !this.pluginsInitialized) {
+      this.pluginsInitialized = true;
+      await this.pluginManager.loadState();
+      this.languageRegistry.unregister("java");
+      this.languageRegistry.unregister("frontend");
+      await this.pluginManager.register(javaBuiltinPlugin, { source: "builtin" });
+      await this.pluginManager.register(frontendBuiltinPlugin, { source: "builtin" });
+      await this.pluginManager.register(javaDevtoolsBuiltinPlugin, { source: "builtin" });
+      await this.pluginManager.loadExternalPlugins();
+      this.systemLogger.info(
+        "daemon",
+        "plugins.loaded",
+        `Initialized ${this.pluginManager.list().length} plugin(s) (dir: ${this.pluginManager.pluginsDir})`
+      );
+    }
     await this.manager.loadPersistedProjects();
     this.systemLogger.info("daemon", "projects.loaded", `Loaded ${this.manager.getRegisteredProjects().length} registered project(s)`);
 

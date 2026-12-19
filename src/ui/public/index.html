@@ -59,6 +59,7 @@
           <span class="view-subtitle mono" id="viewSubtitle"></span>
         </div>
         <div class="topbar-actions">
+          <button class="btn btn-ghost" id="btnOpenPlugins" title="查看与管理内置及第三方扩展插件">插件</button>
           <button class="btn btn-ghost syslogs-btn" id="btnOpenEnv" title="查看本机 JDK / Maven / Node 运行环境与依赖诊断">
             运行环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
           </button>
@@ -360,6 +361,27 @@
           <button class="btn btn-xs btn-primary hidden" id="btnFsPickerSelectDir">选择当前目录</button>
         </div>
         <div class="fs-picker-list" id="fsPickerList"></div>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- Plugin Manager Modal -->
+  <div class="modal-backdrop hidden" id="pluginsModal">
+    <div class="modal plugins-modal">
+      <div class="modal-header">
+        <div class="syslogs-title">
+          <h2>插件管理</h2>
+          <span class="log-meta mono" id="pluginsDirHint">~/.app-services-manager-mcp/plugins/</span>
+        </div>
+        <div class="modal-header-actions" style="display:flex;gap:8px;align-items:center;">
+          <button class="btn btn-xs btn-secondary" id="btnReloadPlugins">重新扫描插件目录</button>
+          <button class="btn btn-xs btn-ghost" id="btnClosePlugins">✕</button>
+        </div>
+      </div>
+      <div class="modal-body plugins-body">
+        <div class="plugins-summary-bar" id="pluginsSummaryBar">加载插件列表中...</div>
+        <div class="plugins-list" id="pluginsList"></div>
       </div>
     </div>
   </div>
