@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { BuildTool, DiscoveredService } from "../types.js";
-import { parseSpringResourcesDir } from "./configParser.js";
+import { parseSpringResourcesDir, type ParsedSpringConfig } from "./configParser.js";
 import { loadProjectConfig } from "./projectConfig.js";
 import { expandIdeaMacros, loadIdeaRunConfigs, type IdeaRunConfig } from "./ideaConfig.js";
 import { discoverFrontendServices } from "./frontendDiscovery.js";
@@ -264,6 +264,7 @@ export async function discoverServices(projectRootInput: string): Promise<{
 
   const discoveredByKey = new Map<string, DiscoveredService>();
   const autoDiscoveredByModulePath = new Map<string, DiscoveredService>();
+  const springConfigByModuleDir = new Map<string, ParsedSpringConfig>();
 
   for (const candidate of candidates) {
     const mainClass = await findSpringBootMainClass(candidate.moduleDir);
@@ -271,9 +272,26 @@ export async function discoverServices(projectRootInput: string): Promise<{
     const hasResources = await fileExists(resourcesDir);
 
     // Must have @SpringBootApplication OR (Spring Boot build marker + src/main/resources with app config)
-    const springConfig = hasResources
+    const springConfig: ParsedSpringConfig = hasResources
       ? await parseSpringResourcesDir(resourcesDir)
       : { profiles: [], profileConfigs: {} };
+
+    // Also inspect optional <moduleDir>/config directory (Spring Boot external config dir)
+    const externalConfigDir = path.join(candidate.moduleDir, "config");
+    if (await fileExists(externalConfigDir)) {
+      const extCfg = await parseSpringResourcesDir(externalConfigDir);
+      if (extCfg.applicationName) springConfig.applicationName = extCfg.applicationName;
+      if (extCfg.port !== undefined) springConfig.port = extCfg.port;
+      if (extCfg.managementPort !== undefined) springConfig.managementPort = extCfg.managementPort;
+      if (extCfg.actuatorBasePath) springConfig.actuatorBasePath = extCfg.actuatorBasePath;
+      for (const p of extCfg.profiles) {
+        if (!springConfig.profiles.includes(p)) springConfig.profiles.push(p);
+      }
+      for (const [p, pc] of Object.entries(extCfg.profileConfigs)) {
+        springConfig.profileConfigs[p] = { ...(springConfig.profileConfigs[p] ?? {}), ...pc };
+      }
+      springConfig.profiles.sort();
+    }
 
     const hasAppConfig =
       springConfig.applicationName !== undefined ||
@@ -309,6 +327,7 @@ export async function discoverServices(projectRootInput: string): Promise<{
 
     discoveredByKey.set(name, service);
     autoDiscoveredByModulePath.set(modulePath, service);
+    springConfigByModuleDir.set(candidate.moduleDir, springConfig);
   }
 
   // Apply IntelliJ IDEA Run Configurations (.idea/runConfigurations/*.xml & .idea/workspace.xml)
@@ -353,22 +372,47 @@ export async function discoverServices(projectRootInput: string): Promise<{
     };
 
     const applyIdeaToService = (target: DiscoveredService, cfg: IdeaRunConfig): void => {
+      const springCfg = springConfigByModuleDir.get(target.moduleDir);
       target.configSource = "idea";
       target.ideaConfigName = cfg.name;
       if (cfg.mainClass && !target.mainClass) {
         target.mainClass = cfg.mainClass;
       }
-      if (cfg.activeProfiles) {
-        target.defaultProfile = cfg.activeProfiles;
-        for (const p of cfg.activeProfiles.split(",").map((s) => s.trim()).filter(Boolean)) {
+
+      // Resolve active profiles from IDEA ACTIVE_PROFILES / VM / program args / SPRING_PROFILES_ACTIVE env
+      const resolvedProfilesStr =
+        cfg.activeProfiles ?? cfg.env.SPRING_PROFILES_ACTIVE ?? target.defaultProfile;
+      if (resolvedProfilesStr) {
+        target.defaultProfile = resolvedProfilesStr;
+        const activeList = resolvedProfilesStr
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const p of activeList) {
           if (!target.profiles.includes(p)) {
             target.profiles = [...target.profiles, p].sort();
           }
+          // Apply application-<profile>.yml/.yaml/.properties overrides in profile order
+          const profCfg = springCfg?.profileConfigs[p];
+          if (profCfg) {
+            if (profCfg.port !== undefined) target.port = profCfg.port;
+            if (profCfg.managementPort !== undefined) target.managementPort = profCfg.managementPort;
+            if (profCfg.actuatorBasePath) target.actuatorBasePath = profCfg.actuatorBasePath;
+          }
+        }
+      }
+
+      // Explicit port overrides take highest precedence: SERVER_PORT env, then -Dserver.port / --server.port
+      if (cfg.env.SERVER_PORT) {
+        const envPort = Number.parseInt(cfg.env.SERVER_PORT.trim(), 10);
+        if (Number.isFinite(envPort) && envPort > 0 && envPort <= 65535) {
+          target.port = envPort;
         }
       }
       if (cfg.portOverride !== undefined) {
         target.port = cfg.portOverride;
       }
+
       if (cfg.vmParameters.length > 0) {
         target.jvmArgs = [...cfg.vmParameters];
       }
@@ -400,10 +444,15 @@ export async function discoverServices(projectRootInput: string): Promise<{
         if (discoveredByKey.has(variantName)) {
           variantName = `${matched.name} (${cfg.name})`;
         }
+        const baseCfg = springConfigByModuleDir.get(matched.moduleDir);
         const clone: DiscoveredService = {
           ...matched,
           name: variantName,
-          profiles: [...matched.profiles],
+          port: baseCfg?.port ?? 8080,
+          managementPort: baseCfg?.managementPort,
+          actuatorBasePath: baseCfg?.actuatorBasePath ?? "/actuator",
+          defaultProfile: undefined,
+          profiles: [...(baseCfg?.profiles ?? matched.profiles)],
           jvmArgs: undefined,
           programArgs: undefined,
           env: undefined,

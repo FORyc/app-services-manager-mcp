@@ -51,7 +51,7 @@
 
 ### 7. 软件自身运行日志与审计记录
 - **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.app-services-manager-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从磁盘恢复，重启后日志不丢失。
-- **Agent 调用审计日志**：每次 MCP 工具调用（`list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`、`check_health`）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。
+- **Agent 调用审计日志**：每次 MCP 工具调用（全部 10 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。
 - **桌面 UI 与 Tauri 异常上报**：前端捕获 `window.error`、`unhandledrejection` 以及接口请求失败（非 2xx / 网络错误，带递归保护），Tauri 壳层把启动、Node 解析、Daemon 拉起失败等写入同一系统日志，统一通过 `POST /api/system-logs/report` 汇总。
 - **系统日志查看入口**：桌面端顶栏「系统日志」按钮（有 ERROR 时显示红色计数角标）打开「系统日志与 Agent 调用记录」面板，含「软件运行日志」（来源/级别/关键词筛选、展开堆栈与 Meta、实时更新）与「Agent 调用记录」（工具/状态筛选、耗时与统计）两个标签，支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
 

@@ -102,6 +102,10 @@ function makeServiceKey(projectRoot: string, serviceName: string): string {
   return `${path.resolve(projectRoot)}::${serviceName}`;
 }
 
+export function buildMavenUpstreamArgs(modulePath: string): string[] {
+  return ["-pl", modulePath, "-am", "install", "-DskipTests"];
+}
+
 export class ServiceManager {
   private readonly registeredProjects = new Set<string>();
   private readonly instances = new Map<string, ManagedInstance>();
@@ -810,7 +814,7 @@ export class ServiceManager {
     }
 
     const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir, effectiveEnv?.mavenBin);
-    const args = ["-pl", service.modulePath, "-am", "test-compile", "-DskipTests"];
+    const args = buildMavenUpstreamArgs(service.modulePath);
     inst.logBuffer.push(
       `[asm-mcp] Building upstream modules: ${mvn} ${args.join(" ")}`,
       "stdout",

@@ -208,6 +208,7 @@ export class HotSwapManager {
       serviceName: service.name,
       pid: runtimeInfo.pid,
       javaBin,
+      mainClass: service.mainClass,
     };
 
     const arthasRes = await this.arthasManager.execAction(target, {

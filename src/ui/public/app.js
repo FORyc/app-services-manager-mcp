@@ -640,7 +640,9 @@ function renderVersionInfo(info) {
     ? "v" + info.latestVersion
     : info.checkStatus === "unconfigured"
       ? "未配置仓库"
-      : "—";
+      : info.checkStatus === "ok"
+        ? "暂无 Release"
+        : "检查失败";
   if (info.updateRepo) {
     document.getElementById("verRepoInput").value = info.updateRepo;
   }
@@ -660,13 +662,17 @@ function renderVersionInfo(info) {
       btnDl.classList.remove("hidden");
     }
   } else if (info.checkStatus === "ok") {
-    box.textContent = info.errorMessage || `当前已是最新版本 v${info.currentVersion}。`;
+    if (!info.latestVersion) {
+      box.textContent = info.errorMessage || `仓库暂未发布 Release 版本（当前 v${info.currentVersion}）。`;
+    } else {
+      box.textContent = `当前已是最新版本 v${info.currentVersion}（最新 Release：v${info.latestVersion}）。`;
+    }
     btnDl.classList.add("hidden");
   } else if (info.checkStatus === "unconfigured") {
     box.textContent = "尚未配置 GitHub 仓库（owner/repo）。填写并保存后即可自动检查 GitHub Releases 更新。";
     btnDl.classList.add("hidden");
   } else {
-    box.textContent = "检查更新失败（可能处于离线状态）：" + (info.errorMessage || info.checkStatus);
+    box.textContent = "检查失败：" + (info.errorMessage || info.checkStatus);
     btnDl.classList.add("hidden");
   }
 
@@ -682,8 +688,12 @@ async function loadVersionInfo(forceCheck = false) {
   try {
     const info = await api("/api/version" + (forceCheck ? "?check=1" : ""));
     renderVersionInfo(info);
+    return info;
   } catch (e) {
-    if (forceCheck) showToast("检查更新失败: " + e.message);
+    const box = document.getElementById("verStatusBox");
+    if (box) box.textContent = "检查失败：" + e.message;
+    if (forceCheck) showToast("检查更新失败: " + e.message, 4000);
+    return null;
   }
 }
 
@@ -1024,8 +1034,29 @@ document.getElementById("btnCloseVersion").addEventListener("click", () => {
   document.getElementById("versionModal").classList.add("hidden");
 });
 document.getElementById("btnCheckUpdate").addEventListener("click", async () => {
-  showToast("正在检查更新...");
-  await loadVersionInfo(true);
+  const btn = document.getElementById("btnCheckUpdate");
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "检查中...";
+  try {
+    const info = await loadVersionInfo(true);
+    if (info) {
+      if (info.updateAvailable) {
+        showToast(`发现新版本 v${info.latestVersion}`, 4000);
+      } else if (info.checkStatus === "ok" && !info.latestVersion) {
+        showToast(info.errorMessage || "仓库暂未发布 Release 版本", 3500);
+      } else if (info.checkStatus === "ok") {
+        showToast(`当前已是最新版本 v${info.currentVersion}`, 3000);
+      } else if (info.checkStatus === "unconfigured") {
+        showToast("尚未配置 GitHub 更新仓库", 3000);
+      } else {
+        showToast("检查失败：" + (info.errorMessage || info.checkStatus), 4000);
+      }
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
 });
 document.getElementById("btnSaveRepo").addEventListener("click", async () => {
   const repo = document.getElementById("verRepoInput").value.trim() || null;

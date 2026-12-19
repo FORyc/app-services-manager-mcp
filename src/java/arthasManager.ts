@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
+import zlib from "node:zlib";
 import { spawn } from "node:child_process";
 import { getAppEnv } from "../runtime/appPaths.js";
 import type { EnvManager } from "../runtime/envManager.js";
@@ -11,6 +12,291 @@ import type {
   ArthasDebugResult,
   ArthasSessionStatus,
 } from "../types.js";
+
+export const MIN_ARTHAS_BOOT_JAR_BYTES = 100 * 1024; // Real arthas-boot fat-jar is ~145 KB; thin jar is ~29 KB
+
+const BUILD_LAUNCHER_PATTERNS: RegExp[] = [
+  /org\.codehaus\.plexus\.classworlds\.launcher\.Launcher/i,
+  /org\.apache\.maven\.wrapper\.MavenWrapperMain/i,
+  /org\.gradle\.wrapper\.GradleWrapperMain/i,
+  /org\.gradle\.launcher\.daemon\.bootstrap\.GradleDaemon/i,
+  /arthas-boot(?:-[^\s/\\]+)?\.jar/i,
+];
+
+export interface JarValidationResult {
+  valid: boolean;
+  reason?: string;
+  mainClass?: string;
+}
+
+/**
+ * Inspect a JAR/ZIP buffer and confirm it is an executable fat-jar (>= 100 KB)
+ * whose META-INF/MANIFEST.MF declares a Main-Class attribute.
+ */
+export function validateExecutableJarBuffer(
+  buf: Buffer,
+  minBytes = MIN_ARTHAS_BOOT_JAR_BYTES
+): JarValidationResult {
+  if (buf.length < minBytes) {
+    return {
+      valid: false,
+      reason: `JAR too small (${buf.length} bytes < ${minBytes} bytes; likely a non-executable thin jar)`,
+    };
+  }
+  if (buf.length < 22 || buf.readUInt32LE(0) !== 0x04034b50) {
+    return { valid: false, reason: "Invalid ZIP/JAR header (missing PK signature)" };
+  }
+
+  // Find End of Central Directory (EOCD) signature 0x06054b50 scanning backwards
+  const maxCommentLen = Math.min(buf.length - 22, 65535);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= buf.length - 22 - maxCommentLen; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    return { valid: false, reason: "Corrupted ZIP/JAR (missing End of Central Directory)" };
+  }
+
+  const cdCount = buf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  let pos = cdOffset;
+
+  for (let i = 0; i < cdCount && pos + 46 <= buf.length; i++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const compressionMethod = buf.readUInt16LE(pos + 10);
+    const compressedSize = buf.readUInt32LE(pos + 20);
+    const fileNameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const fileName = buf.subarray(pos + 46, pos + 46 + fileNameLen).toString("utf8");
+    pos += 46 + fileNameLen + extraLen + commentLen;
+
+    if (fileName.toUpperCase() !== "META-INF/MANIFEST.MF") continue;
+
+    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      return { valid: false, reason: "Corrupted local header for META-INF/MANIFEST.MF" };
+    }
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > buf.length) {
+      return { valid: false, reason: "Truncated META-INF/MANIFEST.MF entry" };
+    }
+
+    const rawEntry = buf.subarray(dataStart, dataEnd);
+    let manifestText: string;
+    try {
+      if (compressionMethod === 0) {
+        manifestText = rawEntry.toString("utf8");
+      } else if (compressionMethod === 8) {
+        manifestText = zlib.inflateRawSync(rawEntry).toString("utf8");
+      } else {
+        return { valid: false, reason: `Unsupported ZIP compression method ${compressionMethod}` };
+      }
+    } catch (err) {
+      return {
+        valid: false,
+        reason: `Failed to decompress META-INF/MANIFEST.MF: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    // Unfold RFC822-style JAR manifest continuation lines (CRLF/LF + single space)
+    const unfolded = manifestText.replace(/\r?\n /g, "");
+    const m = /^Main-Class\s*:\s*([^\r\n]+)$/im.exec(unfolded);
+    if (!m || !m[1].trim()) {
+      return { valid: false, reason: "META-INF/MANIFEST.MF has no Main-Class attribute" };
+    }
+    return { valid: true, mainClass: m[1].trim() };
+  }
+
+  return { valid: false, reason: "JAR is missing META-INF/MANIFEST.MF" };
+}
+
+export async function isValidArthasBootJar(
+  filePath: string,
+  minBytes = MIN_ARTHAS_BOOT_JAR_BYTES
+): Promise<JarValidationResult> {
+  try {
+    const stat = await fsp.stat(filePath);
+    if (!stat.isFile()) return { valid: false, reason: "Not a regular file" };
+    if (stat.size < minBytes) {
+      return {
+        valid: false,
+        reason: `JAR too small (${stat.size} bytes < ${minBytes} bytes; likely a non-executable thin jar)`,
+      };
+    }
+    const buf = await fsp.readFile(filePath);
+    return validateExecutableJarBuffer(buf, minBytes);
+  } catch (err) {
+    return { valid: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export interface ProcessEntry {
+  pid: number;
+  ppid: number;
+  args: string;
+}
+
+export function parseUnixPsOutput(stdout: string): ProcessEntry[] {
+  const entries: ProcessEntry[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const pid = Number.parseInt(m[1], 10);
+    const ppid = Number.parseInt(m[2], 10);
+    if (Number.isFinite(pid) && Number.isFinite(ppid)) {
+      entries.push({ pid, ppid, args: m[3] ?? "" });
+    }
+  }
+  return entries;
+}
+
+function isJavaCommand(args: string): boolean {
+  const trimmed = args.trim();
+  if (!trimmed) return false;
+  // Extract first token (handles quoted Windows paths or POSIX paths)
+  const firstToken = trimmed.startsWith('"')
+    ? trimmed.slice(1, Math.max(1, trimmed.indexOf('"', 1)))
+    : trimmed.split(/\s+/)[0];
+  return /(?:^|[/\\])java(?:w)?(?:\.exe)?$/i.test(firstToken);
+}
+
+function isBuildLauncherJava(args: string): boolean {
+  return BUILD_LAUNCHER_PATTERNS.some((re) => re.test(args));
+}
+
+/**
+ * Walk the descendant process tree of rootPid and pick the actual application JVM PID
+ * instead of a Maven/Gradle wrapper/launcher parent process.
+ */
+export function selectTargetJavaPid(
+  entries: ProcessEntry[],
+  rootPid: number,
+  mainClass?: string
+): number {
+  const childrenByPpid = new Map<number, ProcessEntry[]>();
+  for (const e of entries) {
+    const list = childrenByPpid.get(e.ppid);
+    if (list) list.push(e);
+    else childrenByPpid.set(e.ppid, [e]);
+  }
+
+  // BFS all descendants of rootPid, recording depth
+  const descendants: Array<{ entry: ProcessEntry; depth: number }> = [];
+  const visited = new Set<number>([rootPid]);
+  const queue: Array<{ pid: number; depth: number }> = [{ pid: rootPid, depth: 0 }];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const kids = childrenByPpid.get(cur.pid) ?? [];
+    for (const kid of kids) {
+      if (visited.has(kid.pid)) continue;
+      visited.add(kid.pid);
+      descendants.push({ entry: kid, depth: cur.depth + 1 });
+      queue.push({ pid: kid.pid, depth: cur.depth + 1 });
+    }
+  }
+
+  const appJavaDescendants = descendants.filter(
+    ({ entry }) => isJavaCommand(entry.args) && !isBuildLauncherJava(entry.args)
+  );
+
+  if (appJavaDescendants.length === 0) {
+    return rootPid;
+  }
+
+  if (mainClass && mainClass.trim()) {
+    const needle = mainClass.trim();
+    const simpleName = needle.split(".").pop() ?? needle;
+    const exactMatches = appJavaDescendants.filter(({ entry }) => entry.args.includes(needle));
+    if (exactMatches.length > 0) {
+      exactMatches.sort((a, b) => b.depth - a.depth || b.entry.pid - a.entry.pid);
+      return exactMatches[0].entry.pid;
+    }
+    const simpleMatches = appJavaDescendants.filter(({ entry }) => entry.args.includes(simpleName));
+    if (simpleMatches.length > 0) {
+      simpleMatches.sort((a, b) => b.depth - a.depth || b.entry.pid - a.entry.pid);
+      return simpleMatches[0].entry.pid;
+    }
+  }
+
+  // Otherwise pick the deepest non-launcher descendant Java process
+  appJavaDescendants.sort((a, b) => b.depth - a.depth || b.entry.pid - a.entry.pid);
+  return appJavaDescendants[0].entry.pid;
+}
+
+function execQuick(cmd: string, args: string[], timeoutMs = 5000): Promise<string> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    try {
+      const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        resolve(stdout);
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout?.on("data", (d: Buffer) => {
+        stdout += d.toString("utf8");
+      });
+      child.once("error", () => {
+        clearTimeout(timer);
+        resolve("");
+      });
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve(stdout);
+      });
+    } catch {
+      resolve("");
+    }
+  });
+}
+
+export async function resolveTargetJavaPid(
+  rootPid: number,
+  mainClass?: string
+): Promise<number> {
+  if (process.platform === "win32") {
+    const out = await execQuick("powershell.exe", [
+      "-NoProfile",
+      "-Command",
+      "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress",
+    ]);
+    try {
+      const raw = JSON.parse(out.trim()) as
+        | Array<{ ProcessId?: number; ParentProcessId?: number; CommandLine?: string | null }>
+        | { ProcessId?: number; ParentProcessId?: number; CommandLine?: string | null };
+      const arr = Array.isArray(raw) ? raw : [raw];
+      const entries: ProcessEntry[] = arr
+        .filter((p) => typeof p?.ProcessId === "number" && typeof p?.ParentProcessId === "number")
+        .map((p) => ({
+          pid: p.ProcessId as number,
+          ppid: p.ParentProcessId as number,
+          args: p.CommandLine ?? "",
+        }));
+      return selectTargetJavaPid(entries, rootPid, mainClass);
+    } catch {
+      return rootPid;
+    }
+  }
+
+  const out = await execQuick("ps", ["-eo", "pid=,ppid=,args="]);
+  if (!out.trim()) return rootPid;
+  const entries = parseUnixPsOutput(out);
+  return selectTargetJavaPid(entries, rootPid, mainClass);
+}
 
 export const DEFAULT_ARTHAS_VERSION = "4.1.2";
 export const DEFAULT_ARTHAS_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
@@ -281,6 +567,7 @@ export interface ArthasAttachTarget {
   serviceName: string;
   pid: number;
   javaBin?: string;
+  mainClass?: string;
 }
 
 export interface ArthasManagerOptions {
@@ -536,14 +823,24 @@ export class ArthasManager {
     // 1. Explicit env var override
     const fromEnv = getAppEnv("ARTHAS_JAR");
     if (fromEnv && (await fileExists(fromEnv))) {
-      return path.resolve(fromEnv);
+      const resolved = path.resolve(fromEnv);
+      const check = await isValidArthasBootJar(resolved);
+      if (check.valid) return resolved;
+      throw new Error(
+        `Configured ARTHAS_JAR at "${resolved}" is not a valid executable arthas-boot fat-jar: ${check.reason}`
+      );
     }
 
-    // 2. Managed tools directory
+    // 2. Managed tools directory (validate cached jar; auto-purge broken thin jars)
     const toolsDir = this.getToolsDir();
     const directBoot = path.join(toolsDir, "arthas-boot.jar");
     if (await fileExists(directBoot)) {
-      return directBoot;
+      const check = await isValidArthasBootJar(directBoot);
+      if (check.valid) {
+        return directBoot;
+      }
+      // Remove invalid/thin cached jar so we re-download the real executable fat-jar cleanly
+      await fsp.unlink(directBoot).catch(() => {});
     }
 
     // Check unpacked arthas-packaging-* directory
@@ -552,21 +849,27 @@ export class ArthasManager {
       for (const e of entries) {
         if (e.isDirectory() && e.name.startsWith("arthas")) {
           const nested = path.join(toolsDir, e.name, "arthas-boot.jar");
-          if (await fileExists(nested)) return nested;
+          if (await fileExists(nested)) {
+            const check = await isValidArthasBootJar(nested);
+            if (check.valid) return nested;
+          }
         }
       }
     } catch {
       // dir doesn't exist yet
     }
 
-    // 3. Auto-download arthas-boot.jar with official + Aliyun mirror fallback
+    // 3. Auto-download executable arthas-boot fat-jar (jar-with-dependencies / official quickstart)
     await fsp.mkdir(toolsDir, { recursive: true });
     const ver = this.arthasVersion;
-    const aliyunUrl = `https://maven.aliyun.com/repository/public/com/taobao/arthas/arthas-boot/${ver}/arthas-boot-${ver}.jar`;
-    const mavenCentralUrl = `https://repo1.maven.org/maven2/com/taobao/arthas/arthas-boot/${ver}/arthas-boot-${ver}.jar`;
+    const officialQuickstartUrl = "https://arthas.aliyun.com/arthas-boot.jar";
+    const aliyunFatUrl = `https://maven.aliyun.com/repository/public/com/taobao/arthas/arthas-boot/${ver}/arthas-boot-${ver}-jar-with-dependencies.jar`;
+    const mavenCentralFatUrl = `https://repo1.maven.org/maven2/com/taobao/arthas/arthas-boot/${ver}/arthas-boot-${ver}-jar-with-dependencies.jar`;
 
     const isChinaMirror = (await this.envManager?.loadConfig())?.mirrors.preset === "china";
-    const urls = isChinaMirror ? [aliyunUrl, mavenCentralUrl] : [mavenCentralUrl, aliyunUrl];
+    const urls = isChinaMirror
+      ? [officialQuickstartUrl, aliyunFatUrl, mavenCentralFatUrl]
+      : [officialQuickstartUrl, mavenCentralFatUrl, aliyunFatUrl];
 
     const errors: string[] = [];
     for (const url of urls) {
@@ -577,8 +880,9 @@ export class ArthasManager {
           continue;
         }
         const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length < 1024) {
-          errors.push(`${url} -> response too small (${buf.length} bytes)`);
+        const validation = validateExecutableJarBuffer(buf);
+        if (!validation.valid) {
+          errors.push(`${url} -> invalid jar (${validation.reason})`);
           continue;
         }
         const tmpPath = `${directBoot}.${process.pid}.tmp`;
@@ -591,7 +895,7 @@ export class ArthasManager {
     }
 
     throw new Error(
-      `Could not locate or download arthas-boot.jar (v${ver}). Tried: ${errors.join("; ")}. ` +
+      `Could not locate or download executable arthas-boot.jar (v${ver}). Tried: ${errors.join("; ")}. ` +
         `You can manually place arthas-boot.jar at "${directBoot}" or set APP_SERVICES_MCP_ARTHAS_JAR.`
     );
   }
@@ -611,8 +915,12 @@ export class ArthasManager {
    */
   public async attach(target: ArthasAttachTarget): Promise<ArthasSessionStatus> {
     const key = this.sessionKey(target.projectRoot, target.serviceName);
+    const effectivePid = this.customAttacher
+      ? target.pid
+      : await resolveTargetJavaPid(target.pid, target.mainClass);
+
     const existing = this.sessions.get(key);
-    if (existing && existing.pid === target.pid) {
+    if (existing && (existing.pid === effectivePid || existing.pid === target.pid)) {
       this.resetIdleTimer(existing);
       return this.getSessionStatus(target.projectRoot, target.serviceName, target.serviceId);
     }
@@ -656,7 +964,7 @@ export class ArthasManager {
       if ((await this.envManager?.loadConfig())?.mirrors.preset === "china") {
         args.push("--repo-mirror", "aliyun");
       }
-      args.push(String(target.pid));
+      args.push(String(effectivePid));
 
       const attachOut = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
         (resolve, reject) => {
@@ -672,7 +980,7 @@ export class ArthasManager {
             } catch {
               // ignore
             }
-            reject(new Error(`Arthas attach timed out after 30s for PID ${target.pid}`));
+            reject(new Error(`Arthas attach timed out after 30s for PID ${effectivePid}`));
           }, 30000);
           timer.unref?.();
 
@@ -705,7 +1013,7 @@ export class ArthasManager {
           );
         }
         throw new Error(
-          `Arthas failed to attach to PID ${target.pid} (exit ${attachOut.code}): ${combined.trim().slice(0, 600)}`
+          `Arthas failed to attach to PID ${effectivePid} (exit ${attachOut.code}): ${combined.trim().slice(0, 600)}`
         );
       }
     }

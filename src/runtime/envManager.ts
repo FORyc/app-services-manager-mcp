@@ -593,16 +593,16 @@ export class EnvManager {
       }
     }
 
+    for (const bin of await findOnPath([nodeExe])) {
+      const binDir = path.dirname(bin);
+      const home = path.basename(binDir).toLowerCase() === "bin" ? path.dirname(binDir) : binDir;
+      candidates.push({ nodeBin: bin, nodeHome: home, source: "system" });
+    }
     const currentNode = process.execPath;
     if (currentNode && path.basename(currentNode).toLowerCase().startsWith("node")) {
       const binDir = path.dirname(currentNode);
       const home = path.basename(binDir).toLowerCase() === "bin" ? path.dirname(binDir) : binDir;
       candidates.push({ nodeBin: currentNode, nodeHome: home, source: "system" });
-    }
-    for (const bin of await findOnPath([nodeExe])) {
-      const binDir = path.dirname(bin);
-      const home = path.basename(binDir).toLowerCase() === "bin" ? path.dirname(binDir) : binDir;
-      candidates.push({ nodeBin: bin, nodeHome: home, source: "system" });
     }
 
     const nvmDirs: string[] = [path.join(os.homedir(), ".nvm", "versions", "node")];
@@ -652,8 +652,28 @@ export class EnvManager {
       const realBin = await safeRealpath(c.nodeBin);
       if (seen.has(realBin)) continue;
       seen.add(realBin);
-      const r = await execCapture(realBin, ["-v"]);
-      const ver = (r.stdout || r.stderr).trim().replace(/^v/i, "");
+
+      // Query both version and canonical process.execPath so wrapper scripts (e.g. /usr/local/bin/node -> /usr/local/lib/nodejs/node)
+      // and symlinks resolve to the same underlying binary and deduplicate cleanly.
+      let ver = "";
+      let canonicalBin = realBin;
+      const probe = await execCapture(realBin, ["-p", "process.version + '\\n' + process.execPath"]);
+      if (probe.ok && probe.stdout.trim()) {
+        const lines = probe.stdout.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        ver = (lines[0] ?? "").replace(/^v/i, "");
+        if (lines[1]) {
+          canonicalBin = await safeRealpath(lines[1]);
+        }
+      } else {
+        const r = await execCapture(realBin, ["-v"]);
+        ver = (r.stdout || r.stderr).trim().replace(/^v/i, "");
+      }
+
+      if (canonicalBin !== realBin) {
+        if (seen.has(canonicalBin)) continue;
+        seen.add(canonicalBin);
+      }
+
       const major = parseMajorVersion(ver);
       if (!major) continue;
       results.push({

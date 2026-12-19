@@ -356,6 +356,9 @@ export class DaemonServer {
           pathname === "/index.html" ||
           pathname === "/styles.css" ||
           pathname === "/app.js" ||
+          pathname === "/logo.png" ||
+          pathname === "/favicon.png" ||
+          pathname === "/favicon.ico" ||
           pathname === "/favicon.svg")
       ) {
         const served = await this.serveStaticAsset(pathname, res);
