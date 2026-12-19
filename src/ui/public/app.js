@@ -1756,3 +1756,91 @@ if (!qsInit.has("nosse")) {
 if (!new URLSearchParams(location.search).has("nosse")) {
   window.addEventListener("load", () => setTimeout(connectSse, 80));
 }
+
+// ---------------------------------------------------------------------------
+// Setting: stop the MCP / Daemon service when the desktop UI is closed
+// ---------------------------------------------------------------------------
+const uiCloseSetting = { stopDaemonOnUiClose: false, loaded: false };
+
+function isTauriShell() {
+  return Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
+}
+
+function renderStopDaemonToggle() {
+  const input = document.getElementById("toggleStopDaemonOnUiClose");
+  const hint = document.getElementById("stopDaemonToggleHint");
+  if (!input) return;
+  input.checked = uiCloseSetting.stopDaemonOnUiClose;
+  if (hint) {
+    hint.textContent = uiCloseSetting.stopDaemonOnUiClose
+      ? "开启：关闭界面时同步停止 MCP 后台服务与受管进程"
+      : "关闭：退出界面后 MCP 后台服务继续常驻";
+  }
+}
+
+async function loadAppSettings() {
+  try {
+    const res = await fetch("/api/settings", { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    uiCloseSetting.stopDaemonOnUiClose = data.stopDaemonOnUiClose === true;
+    uiCloseSetting.loaded = true;
+  } catch (e) {
+    console.warn("[settings] failed to load settings", e);
+  }
+  renderStopDaemonToggle();
+}
+
+async function saveStopDaemonOnUiClose(checked) {
+  const input = document.getElementById("toggleStopDaemonOnUiClose");
+  if (input) input.disabled = true;
+  try {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stopDaemonOnUiClose: checked }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    uiCloseSetting.stopDaemonOnUiClose = data.stopDaemonOnUiClose === true;
+    showToast(
+      uiCloseSetting.stopDaemonOnUiClose
+        ? "已开启：关闭界面时将同步停止 MCP 后台服务"
+        : "已关闭：关闭界面后 MCP 后台服务继续常驻"
+    );
+  } catch (e) {
+    showToast("保存设置失败: " + (e && e.message ? e.message : e));
+  } finally {
+    if (input) input.disabled = false;
+    renderStopDaemonToggle();
+  }
+}
+
+(function initStopDaemonToggle() {
+  const input = document.getElementById("toggleStopDaemonOnUiClose");
+  if (input) {
+    input.addEventListener("change", () => void saveStopDaemonOnUiClose(input.checked));
+  }
+  void loadAppSettings();
+
+  // Browser / "spring-mcp ui" mode only: inside Tauri the native shell (main.rs)
+  // handles window close, so reloading the webview never stops the Daemon.
+  window.addEventListener("pagehide", (event) => {
+    if (event.persisted) return;
+    if (isTauriShell()) return;
+    if (!uiCloseSetting.stopDaemonOnUiClose) return;
+    try {
+      if (navigator.sendBeacon) {
+        const blob = new Blob(["{}"], { type: "text/plain" });
+        if (navigator.sendBeacon("/api/shutdown", blob)) return;
+      }
+    } catch {
+      // fall through to keepalive fetch
+    }
+    try {
+      void fetch("/api/shutdown", { method: "POST", keepalive: true }).catch(() => undefined);
+    } catch {
+      // ignore
+    }
+  });
+})();

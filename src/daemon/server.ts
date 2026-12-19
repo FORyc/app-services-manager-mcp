@@ -15,6 +15,7 @@ import { ServiceManager } from "../runtime/serviceManager.js";
 import { ProjectRegistry } from "../runtime/projectRegistry.js";
 import { ServiceLogStore } from "../runtime/logStore.js";
 import { VersionManager } from "../runtime/versionManager.js";
+import { readSettingsFile, toPublicSettings, updateSettingsFile } from "../runtime/settingsStore.js";
 import { EnvManager } from "../runtime/envManager.js";
 import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
 import {
@@ -392,6 +393,42 @@ export class DaemonServer {
         return;
       }
 
+      // Application settings (persisted in <stateDir>/settings.json)
+      if (method === "GET" && pathname === "/api/settings") {
+        const settings = await readSettingsFile(this.stateDir);
+        sendJson(res, 200, toPublicSettings(settings));
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/settings") {
+        const body = await readJsonBody<{ stopDaemonOnUiClose?: unknown; updateRepo?: unknown }>(req);
+        if (body.stopDaemonOnUiClose !== undefined && typeof body.stopDaemonOnUiClose !== "boolean") {
+          sendJson(res, 400, { error: "stopDaemonOnUiClose must be a boolean" });
+          return;
+        }
+        if (
+          body.updateRepo !== undefined &&
+          body.updateRepo !== null &&
+          typeof body.updateRepo !== "string"
+        ) {
+          sendJson(res, 400, { error: "updateRepo must be a string or null" });
+          return;
+        }
+        const patch: { stopDaemonOnUiClose?: boolean; updateRepo?: string | null } = {};
+        if (typeof body.stopDaemonOnUiClose === "boolean") patch.stopDaemonOnUiClose = body.stopDaemonOnUiClose;
+        if (body.updateRepo !== undefined) patch.updateRepo = body.updateRepo as string | null;
+        const updated = toPublicSettings(await updateSettingsFile(this.stateDir, patch));
+        if (patch.updateRepo !== undefined) {
+          await this.versionManager.setUpdateRepo(patch.updateRepo ?? null);
+        }
+        this.systemLogger.info("daemon", "settings.update", "Application settings updated", {
+          changed: Object.keys(patch),
+          stopDaemonOnUiClose: updated.stopDaemonOnUiClose,
+        });
+        sendJson(res, 200, updated);
+        return;
+      }
+
       // Version & Update Management APIs
       if (method === "GET" && pathname === "/api/version") {
         const forceCheck = reqUrl.searchParams.get("check") === "1" || reqUrl.searchParams.get("check") === "true";
@@ -734,7 +771,12 @@ export class DaemonServer {
         return;
       }
 
-      if (method === "POST" && pathname === "/shutdown") {
+      if (
+        method === "POST" &&
+        (pathname === "/shutdown" || pathname === "/api/shutdown" || pathname === "/api/daemon/shutdown")
+      ) {
+        // Body is intentionally ignored so navigator.sendBeacon (text/plain) works too.
+        req.resume();
         sendJson(res, 200, { ok: true, message: "Shutting down daemon" });
         setTimeout(() => {
           void this.stop();

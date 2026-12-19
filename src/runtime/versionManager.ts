@@ -151,7 +151,23 @@ export class VersionManager {
     this.cache = null;
     if (this.persistSettings) {
       await fsp.mkdir(path.dirname(this.settingsPath), { recursive: true });
-      const payload: SettingsFile = normalized ? { updateRepo: normalized } : {};
+      // Preserve unrelated settings (e.g. stopDaemonOnUiClose) already stored in settings.json.
+      let existing: Record<string, unknown> = {};
+      try {
+        const raw = await fsp.readFile(this.settingsPath, "utf8");
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          existing = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // ignore
+      }
+      const payload: Record<string, unknown> = { ...existing };
+      if (normalized) {
+        payload.updateRepo = normalized;
+      } else {
+        delete payload.updateRepo;
+      }
       await fsp.writeFile(this.settingsPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
     }
     return normalized;

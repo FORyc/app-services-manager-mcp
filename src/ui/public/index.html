@@ -33,6 +33,14 @@
       </nav>
 
       <div class="sidebar-footer">
+        <label class="setting-toggle" id="stopDaemonToggleRow" title="开启时关闭窗口会同步停止 MCP 后台服务与受管进程；关闭时保持后台常驻">
+          <span class="setting-toggle-text">
+            <span class="setting-toggle-label">关闭界面时停止服务</span>
+            <span class="setting-toggle-sub" id="stopDaemonToggleHint">关闭：退出界面后 MCP 后台服务继续常驻</span>
+          </span>
+          <input type="checkbox" id="toggleStopDaemonOnUiClose" role="switch" aria-label="关闭界面时停止服务" />
+          <span class="setting-switch" aria-hidden="true"></span>
+        </label>
         <button class="version-pill" id="btnOpenVersion" title="查看版本与检查更新">
           <span class="mono" id="versionPillText">v0.2.0</span>
           <span class="update-badge hidden" id="updateBadge">有新版本</span>

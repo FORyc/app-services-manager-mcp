@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- **关闭界面时停止服务开关**：
+  - 新增 `stopDaemonOnUiClose` 设置（默认 `false`，关闭界面后 Daemon / MCP 服务继续后台常驻），持久化于 `<stateDir>/settings.json`，合并写入并保留 `updateRepo` 等已有字段；`POST /api/version/repo` 保存更新仓库时也不再覆盖其他设置字段。
+  - 新增 `GET /api/settings` 与 `POST /api/settings`（记录 `settings.update` 系统日志）；`POST /api/shutdown` 作为现有 `POST /shutdown` 的别名，停止所有受管服务并退出 Daemon，兼容 `text/plain` 请求体。
+  - Tauri 桌面壳记录自身拉起的 Daemon 子进程，在应用退出时按设置决定是否调用 `POST /api/shutdown` 优雅关闭 Daemon（失败时终止自身拉起的 Daemon），并写入系统日志。
+  - 桌面 UI 侧边栏底部新增「关闭界面时停止服务」开关；浏览器 / `spring-mcp ui` 模式下开启时在 `pagehide` 通过 `sendBeacon` 关闭 Daemon，Tauri 内由原生壳处理。
+  - 新增 `src/runtime/settingsStore.ts` 与 `tests/settings.test.ts`。
 - **Linux 打包与运行支持**：
   - `desktop/src-tauri/tauri.conf.json`：`bundle.targets` 扩展为 `dmg` / `app` / `nsis` / `msi` / `deb` / `appimage` / `rpm`，新增 `category: DeveloperTool`、简介/详细描述与 `bundle.linux`（`deb.section: devel`、`recommends: nodejs`，`appimage.bundleMediaFramework: false`）。
   - Tauri 壳（`desktop/src-tauri/src/main.rs`）：Linux 下 Node 解析依次检查 `SPRING_MCP_NODE`、`PATH`、`~/.spring-mcp/runtimes/node`、nvm（含 `NVM_DIR`）、fnm、volta、asdf、`~/.local/bin`、`/usr/local/bin`、`/usr/bin`、`/snap/bin`；`dist/cli.js` 定位支持 `.deb`/`.rpm` 的 `/usr/lib/<product>/_up_/_up_/dist`、AppImage 的 `$APPDIR` 与独立二进制旁的资源目录；Unix 下 Daemon 以独立进程组启动，关闭窗口不影响常驻 Daemon。

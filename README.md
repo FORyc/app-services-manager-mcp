@@ -58,6 +58,12 @@
 - **前端与 Monorepo 自动发现**：自动识别独立前端仓库、`pnpm-workspace.yaml` / `package.json#workspaces` Monorepo 以及 Java + 前端混合全栈项目，支持 Vite、Next.js、Nuxt、Vue CLI、CRA、Angular、Webpack、Astro、SvelteKit 等框架，自动推断包管理器、可运行脚本（`dev`/`start`/`serve`/`preview`）与监听端口。
 - **全栈统一启停、日志与健康检查**：前端应用与 Spring Boot 微服务在同一项目分组下统一展示与联调，支持脚本切换、就绪检测、外部进程识别、HTTP 健康检查以及 JS/TS/Vite/Webpack 报错堆栈聚合；全部 7 个 MCP 工具均支持统一控制前后端服务。
 
+### 10. 关闭界面时停止服务开关
+- **侧边栏开关「关闭界面时停止服务」**：位于侧边栏底部版本号上方，用于控制关闭桌面 UI 后 MCP / Daemon 后台服务是否跟随一起关闭；设置持久化到 `<stateDir>/settings.json` 的 `stopDaemonOnUiClose` 字段（默认 `false`，即关闭界面后 Daemon / MCP 服务继续在后台常驻，AI 会话可继续使用）。
+- **Tauri 原生窗口关闭**：开启后，Tauri 桌面壳在窗口/应用退出时读取该设置，向 `POST /api/shutdown` 发送优雅关闭请求（停止所有受管服务并退出 Daemon），失败时仅终止由本窗口拉起的 Daemon 进程，并将处理结果写入系统日志。
+- **浏览器 / `spring-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭；Tauri 内嵌页面不注册该行为，刷新页面不会误停 Daemon。
+- **设置 API**：`GET /api/settings` / `POST /api/settings` 读写设置，合并写入时保留 `settings.json` 中的其他字段（如 `updateRepo`）。
+
 ---
 
 ## 核心特性
@@ -133,6 +139,9 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `GET /api/health`（别名 `GET /ping`） | Daemon 存活检查：返回 `ok`、PID、监听地址与端口、版本与运行时长 |
 | `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果 |
 | `POST /api/version/repo` | 保存用于检测更新的 GitHub `owner/repo` 至 `~/.spring-mcp/settings.json` |
+| `GET /api/settings` | 读取应用设置 `{ stopDaemonOnUiClose: boolean, updateRepo?: string }`（`stopDaemonOnUiClose` 默认 `false`） |
+| `POST /api/settings` | 合并保存应用设置（`{ stopDaemonOnUiClose?: boolean, updateRepo?: string }`）至 `<stateDir>/settings.json`，不影响其他字段 |
+| `POST /api/shutdown`（兼容 `POST /shutdown`） | 停止所有受管服务并退出 Daemon；同时接受 `application/json` 与 `text/plain` 请求体（支持 `navigator.sendBeacon`） |
 | `GET /api/system-logs` | 查询软件运行日志（支持 `source` / `level` / `keyword` / `limit`），返回 ERROR 计数与磁盘统计（`bytes` / `files`） |
 | `GET /api/system-logs/agent-calls` | 查询 Agent/MCP 工具调用审计记录（支持 `tool` / `status=ok\|error` / `keyword` / `limit`），返回 `total` / `errors` / `avgDurationMs` 统计 |
 | `GET /api/system-logs/stream` | SSE 实时推送 `system_log` 与 `agent_call` 事件 |

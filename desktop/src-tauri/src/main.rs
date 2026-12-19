@@ -382,6 +382,155 @@ fn post_to_daemon(port: u16, path: &str, body: &str) -> bool {
     stream.write_all(req.as_bytes()).is_ok()
 }
 
+
+// ---------------------------------------------------------------------------
+// "Stop Daemon when the UI closes" setting (<stateDir>/settings.json -> stopDaemonOnUiClose)
+// ---------------------------------------------------------------------------
+
+/// Daemon child process spawned by this shell (None if the Daemon was already running).
+static SPAWNED_DAEMON: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+static CLOSE_HANDLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Minimal JSON boolean lookup for a key (no external crates).
+fn json_bool_field(raw: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{}\"", key);
+    let idx = raw.find(&needle)?;
+    let rest = raw[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn stop_daemon_on_ui_close_enabled() -> bool {
+    std::fs::read_to_string(state_dir().join("settings.json"))
+        .ok()
+        .and_then(|raw| json_bool_field(&raw, "stopDaemonOnUiClose"))
+        .unwrap_or(false)
+}
+
+/// POST to the Daemon and return true when it answers with a 2xx status.
+fn post_to_daemon_checked(port: u16, path: &str, body: &str, timeout: Duration) -> bool {
+    use std::io::Read;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        port,
+        body.len(),
+        body
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 2") || head.starts_with("HTTP/1.0 2")
+        }
+        // The Daemon may close the connection while shutting down after accepting the request.
+        _ => true,
+    }
+}
+
+fn terminate_spawned_daemon() -> bool {
+    let mut child = match SPAWNED_DAEMON.lock() {
+        Ok(mut slot) => match slot.take() {
+            Some(c) => c,
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        // Ask the Daemon to shut down gracefully (stops managed services) before force killing.
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    true
+}
+
+/// Called when the desktop window/app is closing.
+fn handle_ui_close(port: u16) {
+    if CLOSE_HANDLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if !stop_daemon_on_ui_close_enabled() {
+        tauri_log(
+            "INFO",
+            "tauri.ui_closed_daemon_kept",
+            "Desktop UI closed; Daemon kept running in background (stopDaemonOnUiClose=false)",
+            None,
+        );
+        return;
+    }
+    if !is_daemon_reachable(port) {
+        tauri_log(
+            "INFO",
+            "tauri.ui_closed_daemon_not_running",
+            "Desktop UI closed with stopDaemonOnUiClose=true, but Daemon was not running",
+            None,
+        );
+        return;
+    }
+    let http_ok = post_to_daemon_checked(port, "/api/shutdown", "{}", Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && is_daemon_reachable(port) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !is_daemon_reachable(port) {
+        tauri_log(
+            "INFO",
+            "tauri.ui_closed_daemon_stopped",
+            "Desktop UI closed; Daemon and managed services stopped (stopDaemonOnUiClose=true)",
+            Some(&format!(
+                "{{\"httpShutdownAccepted\":{},\"port\":{}}}",
+                http_ok, port
+            )),
+        );
+        return;
+    }
+    let killed = terminate_spawned_daemon();
+    tauri_log(
+        if killed { "WARN" } else { "ERROR" },
+        "tauri.ui_closed_daemon_stop_failed",
+        if killed {
+            "Graceful Daemon shutdown did not complete; terminated the Daemon process spawned by this shell"
+        } else {
+            "Graceful Daemon shutdown did not complete and the Daemon was not spawned by this shell; leaving it running"
+        },
+        Some(&format!(
+            "{{\"httpShutdownAccepted\":{},\"port\":{}}}",
+            http_ok, port
+        )),
+    );
+}
+
 fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
     if is_daemon_reachable(port) {
         tauri_log("INFO", "tauri.daemon_already_running", "Daemon already reachable", None);
@@ -428,11 +577,19 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
 
     match cmd.spawn() {
         Ok(child) => {
+            if let Ok(mut slot) = SPAWNED_DAEMON.lock() {
+                *slot = Some(child);
+            }
+            let spawned_pid = SPAWNED_DAEMON
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|c| c.id()))
+                .unwrap_or(0);
             let meta = format!(
                 "{{\"node\":\"{}\",\"cli\":\"{}\",\"pid\":{},\"port\":{}}}",
                 json_escape(&node_bin.display().to_string()),
                 json_escape(&cli_script.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "spring-mcp".to_string())),
-                child.id(),
+                spawned_pid,
                 port
             );
             tauri_log("INFO", "tauri.daemon_spawned", "Spawned background Node daemon", Some(&meta));
@@ -475,7 +632,7 @@ fn main() {
     let port = daemon_port();
     DAEMON_PORT_FOR_LOG.store(port, std::sync::atomic::Ordering::Relaxed);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(move |app| {
             let res_dir = app.path().resource_dir().ok();
             tauri_log(
@@ -492,13 +649,23 @@ fn main() {
             ensure_daemon_running(port, res_dir);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .unwrap_or_else(|err| {
+        .build(tauri::generate_context!());
+
+    match app {
+        Ok(app) => {
+            app.run(move |_app_handle, event| {
+                if let tauri::RunEvent::Exit = event {
+                    handle_ui_close(port);
+                }
+            });
+        }
+        Err(err) => {
             tauri_log(
                 "ERROR",
                 "tauri.run_failed",
                 &format!("Tauri application failed: {}", err),
                 None,
             );
-        });
+        }
+    }
 }
