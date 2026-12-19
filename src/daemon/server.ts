@@ -20,6 +20,7 @@ import { ServiceLogStore } from "../runtime/logStore.js";
 import { VersionManager } from "../runtime/versionManager.js";
 import { readSettingsFile, toPublicSettings, updateSettingsFile } from "../runtime/settingsStore.js";
 import { EnvManager } from "../runtime/envManager.js";
+import type { LanguageAdapterRegistry } from "../languages/registry.js";
 import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
 import {
   SystemLogger,
@@ -95,6 +96,7 @@ export interface DaemonServerOptions {
   persistProjects?: boolean;
   persistLogs?: boolean;
   maxLogFileBytes?: number;
+  languageRegistry?: LanguageAdapterRegistry;
   maxRotatedLogs?: number;
   initialProjects?: string[];
   persistSystemLogs?: boolean;
@@ -195,6 +197,7 @@ export class DaemonServer {
       registry: this.registry,
       logStore: this.logStore,
       envManager: this.envManager,
+      languageRegistry: options?.languageRegistry,
       callbacks: {
         onStatusChange: (info) => {
           if (info.status === "failed") {
@@ -523,6 +526,14 @@ export class DaemonServer {
         req.once("close", () => {
           set?.delete(res);
           if (set && set.size === 0) this.logStreams.delete(key);
+        });
+        return;
+      }
+
+      // Standardized Language Adapters Metadata API
+      if (method === "GET" && pathname === "/api/languages") {
+        sendJson(res, 200, {
+          languages: this.manager.getLanguageRegistry().listMetadata(),
         });
         return;
       }

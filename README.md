@@ -82,6 +82,10 @@
 - **专属依赖配置文件管理与自动注入**：支持按项目指定相对或绝对路径的 Maven `settings.xml`（自动注入 `-s`）、Maven 自定义本地仓库（`-Dmaven.repo.local=...`）、Gradle `init.gradle` / `init.gradle.kts`（`--init-script`）、`GRADLE_USER_HOME` 以及前端 `.npmrc`（`NPM_CONFIG_USERCONFIG` / `npm_config_userconfig`），在增量编译、上游模块安装（`buildUpstream`）、classpath 缓存（变更 `settings.xml` 或本地仓库自动失效重建）及服务启动全链路生效。
 - **桌面端本地文件/目录选择器**：Daemon 提供 `GET /api/fs/browse?path=...&mode=file|dir&ext=...`，在 Tauri 桌面端与 Web 控制台的「运行环境」弹窗中均可直接浏览选择 `settings.xml`、`init.gradle`、`.npmrc` 或本地仓库目录，并实时展示文件存在状态徽标。
 
+### 13. 标准化语言适配器体系与脚手架接入流程
+- **统一 `LanguageAdapter` 接口与注册表**（`src/languages/`）：抽象项目发现、运行环境探测、依赖配置注入、生命周期启动与就绪判断、默认健康检查与日志异常聚合六大标准能力，内置 `JavaLanguageAdapter` 与 `FrontendLanguageAdapter`，并通过 `GET /api/languages` 动态暴露语言元数据与能力声明。
+- **标准化接入指南与脚手架模板**：提供中文接入文档（`docs/LANGUAGE_ADAPTER_GUIDE.md`）、适配器与测试模板（`templates/language-adapter/`）以及一键脚手架命令 `npm run scaffold:language -- <id> --name "<Name>"`，新语言只需实现适配器并注册即可自动联动桌面端、Daemon 与 MCP 工具。
+
 ---
 
 ## 核心特性
@@ -173,6 +177,7 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `GET /api/env`（`?refresh=1`） | 获取本机已探测运行时清单、镜像配置、各项目依赖诊断及安装任务 |
 | `POST /api/env/config`（别名 `/api/env/override`） | 保存镜像源预设及全局/项目/服务级 JDK、Maven、Gradle、Node、包管理器版本与 `settings.xml` / `init.gradle` / `.npmrc` 等专属依赖配置 |
 | `GET /api/fs/browse?path=...&mode=file\|dir&ext=...` | 浏览本机目录或按扩展名筛选配置文件（用于导入项目及选择 `settings.xml` / `init.gradle` / `.npmrc`） |
+| `GET /api/languages` | 返回当前注册的所有语言适配器元数据（`id`、`displayName`、`kind`、`capabilities`、`dependencyConfigFields`） |
 | `POST /api/env/install` | 触发一键托管安装（`{ "kind": "jdk" \| "maven" \| "node", "version": "..." }`） |
 | `GET /api/env/install-jobs` | 查询当前及历史运行环境安装任务进度 |
 | `GET /api/services/:id/debug/status` | 查看指定 Java 服务的 Arthas MCP 附着状态与端口 |

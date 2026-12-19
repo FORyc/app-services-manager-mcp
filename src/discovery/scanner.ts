@@ -4,7 +4,7 @@ import type { BuildTool, DiscoveredService } from "../types.js";
 import { parseSpringResourcesDir, type ParsedSpringConfig } from "./configParser.js";
 import { loadProjectConfig } from "./projectConfig.js";
 import { expandIdeaMacros, loadIdeaRunConfigs, type IdeaRunConfig } from "./ideaConfig.js";
-import { discoverFrontendServices } from "./frontendDiscovery.js";
+import { defaultLanguageRegistry, type LanguageAdapterRegistry } from "../languages/registry.js";
 import { extractJavaRequirement } from "../runtime/envManager.js";
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -241,12 +241,11 @@ async function collectGradleModules(
   }
 }
 
-export async function discoverServices(projectRootInput: string): Promise<{
-  projectRoot: string;
-  services: DiscoveredService[];
-  groups: Record<string, string[]>;
-  configPath?: string;
-}> {
+/**
+ * Discover Java / Spring Boot services (Maven & Gradle + IntelliJ IDEA Run Configurations).
+ * Called by the built-in JavaLanguageAdapter.
+ */
+export async function discoverJavaServices(projectRootInput: string): Promise<DiscoveredService[]> {
   const projectRoot = path.resolve(projectRootInput);
   const candidates: CandidateModule[] = [];
 
@@ -464,15 +463,28 @@ export async function discoverServices(projectRootInput: string): Promise<{
     }
   }
 
-  // Discover Frontend apps (standalone or monorepo / full-stack subdirs)
-  const frontendServices = await discoverFrontendServices(projectRoot);
-  for (const fe of frontendServices) {
-    if (discoveredByKey.has(fe.name)) {
-      fe.name = fe.name + "-frontend";
-    }
-    discoveredByKey.set(fe.name, fe);
-    if (!autoDiscoveredByModulePath.has(fe.modulePath)) {
-      autoDiscoveredByModulePath.set(fe.modulePath, fe);
+  return Array.from(discoveredByKey.values());
+}
+
+export async function discoverServices(
+  projectRootInput: string,
+  options?: { registry?: LanguageAdapterRegistry }
+): Promise<{
+  projectRoot: string;
+  services: DiscoveredService[];
+  groups: Record<string, string[]>;
+  configPath?: string;
+}> {
+  const projectRoot = path.resolve(projectRootInput);
+  const registry = options?.registry ?? defaultLanguageRegistry;
+  const adapterServices = await registry.discoverAll({ projectRoot });
+
+  const discoveredByKey = new Map<string, DiscoveredService>();
+  const autoDiscoveredByModulePath = new Map<string, DiscoveredService>();
+  for (const svc of adapterServices) {
+    discoveredByKey.set(svc.name, svc);
+    if (!autoDiscoveredByModulePath.has(svc.modulePath)) {
+      autoDiscoveredByModulePath.set(svc.modulePath, svc);
     }
   }
 

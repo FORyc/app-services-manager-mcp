@@ -27,6 +27,7 @@ import type {
   HotReloadServiceResult,
 } from "../types.js";
 import { discoverServices } from "../discovery/scanner.js";
+import { defaultLanguageRegistry, type LanguageAdapterRegistry } from "../languages/registry.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
 import { EnvManager, type EffectiveServiceEnv } from "./envManager.js";
@@ -120,6 +121,7 @@ export class ServiceManager {
   private readonly registry?: ProjectRegistry;
   private readonly logStore?: ServiceLogStore;
   private readonly envManager?: EnvManager;
+  private readonly languageRegistry: LanguageAdapterRegistry;
   private readonly stateDir: string;
   public readonly arthasManager: ArthasManager;
   public readonly fastCompiler: FastCompiler;
@@ -134,12 +136,14 @@ export class ServiceManager {
       registry?: ProjectRegistry;
       logStore?: ServiceLogStore;
       envManager?: EnvManager;
+      languageRegistry?: LanguageAdapterRegistry;
       callbacks?: ServiceManagerCallbacks;
     }
   ) {
     this.registry = options?.registry;
     this.logStore = options?.logStore;
     this.envManager = options?.envManager;
+    this.languageRegistry = options?.languageRegistry ?? defaultLanguageRegistry;
     this.stateDir = options?.stateDir ?? resolveStateDir();
     this.callbacks = options?.callbacks ?? {};
     this.arthasManager = new ArthasManager({
@@ -317,6 +321,10 @@ export class ServiceManager {
     return services;
   }
 
+  public getLanguageRegistry(): LanguageAdapterRegistry {
+    return this.languageRegistry;
+  }
+
   public getRegisteredProjects(): string[] {
     return Array.from(this.registeredProjects);
   }
@@ -439,7 +447,7 @@ export class ServiceManager {
 
     const findInProject = async (projectRoot: string, name: string): Promise<ResolvedServiceRef> => {
       this.registeredProjects.add(projectRoot);
-      const { services } = await discoverServices(projectRoot);
+      const { services } = await discoverServices(projectRoot, { registry: this.languageRegistry });
       this.discoveryCache.set(projectRoot, services);
       const projectName = this.getProjectName(projectRoot);
       let match = services.find((s) => s.name === name);
@@ -480,7 +488,7 @@ export class ServiceManager {
     for (const proj of identities) {
       let services: DiscoveredService[] = [];
       try {
-        const discovered = await discoverServices(proj.projectRoot);
+        const discovered = await discoverServices(proj.projectRoot, { registry: this.languageRegistry });
         services = discovered.services;
         this.discoveryCache.set(proj.projectRoot, services);
       } catch {
@@ -520,7 +528,7 @@ export class ServiceManager {
       const projectName = nameMap.get(projPath) ?? path.basename(projPath);
       let services: ServiceRuntimeInfo[] = [];
       try {
-        const { services: discovered } = await discoverServices(projPath);
+        const { services: discovered } = await discoverServices(projPath, { registry: this.languageRegistry });
         this.discoveryCache.set(projPath, discovered);
         for (const svc of discovered) {
           services.push(await this.buildRuntimeInfo(svc, jpsCache));
@@ -641,7 +649,7 @@ export class ServiceManager {
     serviceName: string
   ): Promise<DiscoveredService> {
     const projectRoot = this.registerProject(projectRootInput);
-    const { services } = await discoverServices(projectRoot);
+    const { services } = await discoverServices(projectRoot, { registry: this.languageRegistry });
     this.discoveryCache.set(projectRoot, services);
 
     const found = services.find((s) => s.name === serviceName);
@@ -757,7 +765,7 @@ export class ServiceManager {
       projects.map(async (projectRoot) => {
         let services = this.discoveryCache.get(projectRoot);
         if (!services) {
-          const discovered = await discoverServices(projectRoot);
+          const discovered = await discoverServices(projectRoot, { registry: this.languageRegistry });
           services = discovered.services;
           this.discoveryCache.set(projectRoot, services);
         }
@@ -783,7 +791,7 @@ export class ServiceManager {
     const results: ServiceRuntimeInfo[] = [];
 
     for (const proj of projects) {
-      const { services } = await discoverServices(proj);
+      const { services } = await discoverServices(proj, { registry: this.languageRegistry });
       this.discoveryCache.set(proj, services);
       for (const svc of services) {
         results.push(await this.buildRuntimeInfo(svc, jpsCache));
@@ -882,6 +890,19 @@ export class ServiceManager {
     const jvmArgs: string[] = [...(service.jvmArgs ?? []), ...(options.jvmArgs ?? [])];
     if (options.debugPort) {
       jvmArgs.push(buildJdwpAgentArg(options.debugPort));
+    }
+
+    const owningAdapter = this.languageRegistry.findForService(service);
+    if (!service.command && owningAdapter?.buildLaunchSpec) {
+      const spec = await owningAdapter.buildLaunchSpec(service, {
+        profile: options.profile,
+        debugPort: options.debugPort,
+        effectiveEnv: options.effectiveEnv,
+      });
+      return {
+        ...spec,
+        shell: spec.shell ?? false,
+      };
     }
 
     if (service.command) {
@@ -1148,11 +1169,20 @@ export class ServiceManager {
     this.emitStatus(inst);
 
     const onLine = (line: string) => {
-      if (!settled && readyPattern.test(line)) {
+      if (settled) return;
+      const customMatched = service.readiness?.logPattern ? readyPattern.test(line) : false;
+      const adapterMatch = !service.readiness?.logPattern
+        ? this.languageRegistry.detectReadiness(service, line)
+        : { ready: false };
+      if (
+        customMatched ||
+        adapterMatch.ready ||
+        (!this.languageRegistry.findForService(service) && readyPattern.test(line))
+      ) {
         inst.status = "running";
         inst.logBuffer.setPhase("runtime");
         this.emitStatus(inst);
-        finishReady(true, "Matched startup log pattern");
+        finishReady(true, adapterMatch.reason ?? "Matched startup log pattern");
       }
     };
 

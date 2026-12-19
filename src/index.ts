@@ -23,3 +23,7 @@ export * from "./java/jdwpClient.js";
 export * from "./java/arthasManager.js";
 export * from "./java/fastCompiler.js";
 export * from "./java/hotSwapManager.js";
+export * from "./languages/types.js";
+export * from "./languages/registry.js";
+export * from "./languages/adapters/javaAdapter.js";
+export * from "./languages/adapters/frontendAdapter.js";
