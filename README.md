@@ -35,7 +35,7 @@
 - **Java 异常堆栈聚合**：自动把多行 `Exception`、`\tat ...` 和 `Caused by:` 聚合成去重后的异常卡片，统计出现次数并高亮提取底层 `Root Cause`。
 
 ### 4. AI 专属 MCP 能力
-- **7 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health` 和 `check_environment`。
+- **10 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health`、`check_environment`、`debug_java_service`、`compile_service` 和 `hot_reload_service`。
 - **低 Token 排查**：返回结构化 `errorSummary` 与同名服务消歧提示，便于 AI 自主启停服务与定位根因。
 - **常驻轻量化 Daemon**：MCP 客户端退出或重启时，后台受管微服务保持运行。
 
@@ -69,6 +69,13 @@
 - **Tauri 原生窗口关闭**：开启后，Tauri 桌面壳在窗口/应用退出时读取该设置，向 `POST /api/shutdown` 发送优雅关闭请求（停止所有受管服务并退出 Daemon），失败时仅终止由本窗口拉起的 Daemon 进程，并将处理结果写入系统日志。
 - **浏览器 / `asm-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭；Tauri 内嵌页面不注册该行为，刷新页面不会误停 Daemon。
 - **设置 API**：`GET /api/settings` / `POST /api/settings` 读写设置，合并写入时保留 `settings.json` 中的其他字段（如 `updateRepo`）。
+
+### 11. Agent 友好的 Java Debug、混合快速增量编译与标准 HotSwap 热发布
+- **JDWP 回环安全加固**：远程调试默认绑定 `127.0.0.1:<port>`（不再暴露 `*:<port>`），防止无鉴权 JDWP 端口被局域网访问。
+- **按需附着 Arthas MCP 调试代理（零常驻内存）**：启动 Java 服务时不预装 Agent；仅在调用 `debug_java_service` 时按需拉起 Arthas 4.x MCP Streamable HTTP（支持自动下载 `arthas-boot.jar` 与官方/阿里云镜像切换），提供精选非阻塞诊断动作（`watch` / `trace` / `stack` / `thread` / `ognl` / `jad` / `sc` / `sm` / `list_tools`），默认空闲 10 分钟或服务停止时自动断开。
+- **混合快速增量编译（`compile_service`）**：Maven 项目在 `pom.xml` 未变更且仅改动 1~5 个 `.java` 文件时，直接复用缓存 classpath 调用 `javac-fast`（零常驻内存）；遇 `pom.xml` 变更、多文件改动或 Lombok/MapStruct 注解处理失败时自动回退至 `mvnd`（`-Dmvnd.idleTimeout=10m`）或 `mvn`；Gradle 项目启用 `-Dorg.gradle.daemon.idletimeout=600000` 增量编译；统一输出结构化编译报错位置。
+- **双路径标准热发布（`hot_reload_service`）**：默认先增量编译，若服务已开启 JDWP 则通过原生 TypeScript JDWP `RedefineClasses` 直接热替换字节码（零额外 Agent）；未开启 JDWP 时自动回退至 Arthas `retransform`（不与 `watch`/`trace` 冲突）；遇到新增/删减方法或字段等结构性变更时明确返回 `requiresRestart: true` 与重启建议。
+- **桌面端快捷操作**：Java 服务卡片新增「增量编译」「热发布」按钮，并在 Arthas 附着时显示 `Arthas :<port>` 徽标与「断开 Debug」按钮。
 
 ---
 
@@ -119,7 +126,7 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 
 ---
 
-## 暴露的 7 个 MCP 工具
+## 暴露的 10 个 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -130,6 +137,9 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `get_logs` | 按条件检索日志（`lines`、`level`、`keyword`、`startupOnly`、`errorsOnly`），同时返回结构化 `errorSummary` 异常摘要 |
 | `check_health` | 检查进程存活、TCP 端口监听与 Actuator `/health`（或前端服务 HTTP 根路径）状态 |
 | `check_environment` | 探测本机 JDK / Maven / Gradle / Node / 包管理器、镜像源配置与各项目依赖缺失/版本不匹配诊断 |
+| `debug_java_service` | 按需附着 Arthas MCP 执行安全限流 Java 诊断（`status`/`attach`/`detach`/`watch`/`trace`/`stack`/`thread`/`ognl`/`jad`/`sc`/`sm`/`list_tools`），空闲自动断开 |
+| `compile_service` | Java 混合快速增量编译（`javac-fast` → `mvnd`/`mvn` 或 Gradle 增量编译），返回结构化编译错误与新生成的 `.class` 列表 |
+| `hot_reload_service` | 增量编译并热发布 Java 类（JDWP `RedefineClasses` 优先，无 JDWP 时回退 Arthas `retransform`；结构性变更返回 `requiresRestart: true`） |
 
 ---
 
@@ -159,6 +169,10 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `POST /api/env/config` | 保存镜像源预设及全局/项目/服务级 JDK、Maven、Gradle、Node 版本覆盖 |
 | `POST /api/env/install` | 触发一键托管安装（`{ "kind": "jdk" \| "maven" \| "node", "version": "..." }`） |
 | `GET /api/env/install-jobs` | 查询当前及历史运行环境安装任务进度 |
+| `GET /api/services/:id/debug/status` | 查看指定 Java 服务的 Arthas MCP 附着状态与端口 |
+| `POST /api/services/:id/debug/attach` / `detach` / `exec` | 按需附着、断开或执行精选 Arthas MCP 诊断动作 |
+| `POST /api/services/:id/compile` | 触发 Java 混合快速增量编译并返回结构化诊断与编译类列表 |
+| `POST /api/services/:id/hot-reload` | 触发增量编译 + JDWP / Arthas `retransform` 双路径热发布 |
 
 ---
 

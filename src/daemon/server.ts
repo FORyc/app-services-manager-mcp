@@ -11,6 +11,8 @@ import type {
   DaemonStats,
   LogLevel,
   StartServiceOptions,
+  ArthasDebugAction,
+  ArthasDebugRequest,
 } from "../types.js";
 import { ServiceManager } from "../runtime/serviceManager.js";
 import { ProjectRegistry } from "../runtime/projectRegistry.js";
@@ -189,6 +191,7 @@ export class DaemonServer {
     });
 
     this.manager = new ServiceManager(options.initialProjects ?? [], {
+      stateDir: this.stateDir,
       registry: this.registry,
       logStore: this.logStore,
       envManager: this.envManager,
@@ -760,6 +763,151 @@ export class DaemonServer {
         });
         sendJson(res, 200, result);
         return;
+      }
+
+      // Java Debug (Arthas MCP Proxy), Hybrid Fast Compile & Standard HotSwap APIs
+      const svcActionMatch = /^\/api\/services\/([^/]+)\/(debug\/(?:status|attach|detach|exec)|compile|hot-reload)$/.exec(
+        pathname
+      );
+      if (svcActionMatch) {
+        const rawId = decodeURIComponent(svcActionMatch[1]);
+        const sub = svcActionMatch[2];
+
+        const resolveTarget = async (body?: { projectRoot?: string; serviceName?: string }) => {
+          if (body?.projectRoot && body?.serviceName) {
+            return { projectRoot: body.projectRoot, serviceName: body.serviceName };
+          }
+          const qpRoot = reqUrl.searchParams.get("projectRoot");
+          const qpName = reqUrl.searchParams.get("serviceName");
+          if (qpRoot && qpName) {
+            return { projectRoot: qpRoot, serviceName: qpName };
+          }
+          const ref = await this.manager.resolveServiceRef({ serviceName: rawId });
+          return { projectRoot: ref.projectRoot, serviceName: ref.serviceName };
+        };
+
+        if (method === "GET" && sub === "debug/status") {
+          const target = await resolveTarget();
+          const status = await this.manager.getArthasStatus(target.projectRoot, target.serviceName);
+          sendJson(res, 200, status);
+          return;
+        }
+
+        if (method === "POST" && sub === "debug/attach") {
+          const body = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
+          const target = await resolveTarget(body);
+          const result = await this.manager.debugJavaService({
+            projectRoot: target.projectRoot,
+            serviceName: target.serviceName,
+            action: "attach",
+          });
+          this.systemLogger.log({
+            level: result.ok ? "INFO" : "WARN",
+            source: "runtime",
+            event: "java.debug.attach",
+            message: result.message,
+            meta: { serviceId: result.serviceId, ok: result.ok, durationMs: result.durationMs },
+          });
+          sendJson(res, result.ok ? 200 : 400, result);
+          return;
+        }
+
+        if (method === "POST" && sub === "debug/detach") {
+          const body = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
+          const target = await resolveTarget(body);
+          const result = await this.manager.debugJavaService({
+            projectRoot: target.projectRoot,
+            serviceName: target.serviceName,
+            action: "detach",
+          });
+          this.systemLogger.info("runtime", "java.debug.detach", result.message, {
+            serviceId: result.serviceId,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === "POST" && sub === "debug/exec") {
+          const body = await readJsonBody<Partial<ArthasDebugRequest> & { action?: ArthasDebugAction }>(req);
+          const target = await resolveTarget(body);
+          const action = body.action ?? "status";
+          const result = await this.manager.debugJavaService({
+            ...body,
+            projectRoot: target.projectRoot,
+            serviceName: target.serviceName,
+            action,
+          });
+          sendJson(res, result.ok ? 200 : 400, result);
+          return;
+        }
+
+        if (method === "POST" && sub === "compile") {
+          const body = await readJsonBody<{
+            projectRoot?: string;
+            serviceName?: string;
+            mode?: "auto" | "fast" | "full";
+            files?: string[];
+          }>(req);
+          const target = await resolveTarget(body);
+          const result = await this.manager.compileService({
+            projectRoot: target.projectRoot,
+            serviceName: target.serviceName,
+            mode: body.mode,
+            files: body.files,
+          });
+          this.systemLogger.log({
+            level: result.ok ? "INFO" : "WARN",
+            source: "runtime",
+            event: "java.compile",
+            message: result.message,
+            meta: {
+              serviceId: result.serviceId,
+              strategy: result.strategy,
+              ok: result.ok,
+              durationMs: result.durationMs,
+              compiledCount: result.compiledClasses.length,
+              errorCount: result.errors.length,
+            },
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === "POST" && sub === "hot-reload") {
+          const body = await readJsonBody<{
+            projectRoot?: string;
+            serviceName?: string;
+            compile?: boolean;
+            mode?: "auto" | "fast" | "full";
+            files?: string[];
+            classes?: string[];
+          }>(req);
+          const target = await resolveTarget(body);
+          const result = await this.manager.hotReloadService({
+            projectRoot: target.projectRoot,
+            serviceName: target.serviceName,
+            compile: body.compile,
+            mode: body.mode,
+            files: body.files,
+            classes: body.classes,
+          });
+          this.systemLogger.log({
+            level: result.ok ? "INFO" : "WARN",
+            source: "runtime",
+            event: "java.hot_reload",
+            message: result.message,
+            meta: {
+              serviceId: result.serviceId,
+              method: result.method,
+              ok: result.ok,
+              requiresRestart: result.requiresRestart,
+              durationMs: result.durationMs,
+              reloadedCount: result.reloadedClasses.length,
+            },
+          });
+          sendJson(res, 200, result);
+          return;
+        }
       }
 
       if (method === "GET" && pathname === "/services/health") {

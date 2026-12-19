@@ -18,6 +18,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
   - `package.json` 新增 `repository` 指向 `https://github.com/FORyc/app-services-manager-mcp`；未配置自定义更新仓库时，更新检查默认使用 `FORyc/app-services-manager-mcp`。
 
 ### Added
+- **Agent 友好的 Java Debug、混合快速增量编译与标准 HotSwap 热发布**：
+  - **JDWP 安全加固**：默认 JDWP 监听地址由 `address=*:<port>` 改为仅回环 `address=127.0.0.1:<port>`。
+  - **Arthas MCP 按需调试代理**（`src/java/arthasManager.ts`）：零常驻内存，按需拉起 Arthas 4.x MCP Streamable HTTP（支持 JSON + SSE 响应解析与 `Mcp-Session-Id`、自动下载 `arthas-boot.jar` 与镜像回退、空闲自动断开及服务停止自动清理），通过精选 MCP 工具 `debug_java_service` 与 `/api/services/:id/debug/*` 暴露。
+  - **混合快速增量编译**（`src/java/fastCompiler.ts`）：Maven 1~5 文件且 `pom.xml` 未变时走零内存 `javac-fast`（带 classpath 缓存），自动回退 `mvnd`（10m 空闲退出）/ `mvn`；Gradle 走 `compileJava` + 10m 空闲退出；统一解析结构化编译错误，通过 `compile_service` 与 `POST /api/services/:id/compile` 暴露。
+  - **双路径标准 HotSwap 热发布**（`src/java/jdwpClient.ts`、`src/java/hotSwapManager.ts`）：原生 Node `net.Socket` 实现 JDWP `RedefineClasses`（显式映射 63/64/66/67/68/69/70/71 结构性变更拒绝为 `requiresRestart: true`），无 JDWP 时自动回退 Arthas `retransform`，通过 `hot_reload_service` 与 `POST /api/services/:id/hot-reload` 暴露。
+  - **桌面 UI**：Java 服务卡片新增「增量编译」「热发布」按钮，Arthas 附着时显示 `Arthas :<port>` 徽标与「断开 Debug」按钮。
 - **关闭界面时停止服务开关**：
   - 新增 `stopDaemonOnUiClose` 设置（默认 `false`，关闭界面后 Daemon / MCP 服务继续后台常驻），持久化于 `<stateDir>/settings.json`，合并写入并保留 `updateRepo` 等已有字段；`POST /api/version/repo` 保存更新仓库时也不再覆盖其他设置字段。
   - 新增 `GET /api/settings` 与 `POST /api/settings`（记录 `settings.update` 系统日志）；`POST /api/shutdown` 作为现有 `POST /shutdown` 的别名，停止所有受管服务并退出 Daemon，兼容 `text/plain` 请求体。

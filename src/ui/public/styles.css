@@ -957,3 +957,19 @@ img.brand-logo {
   background: transparent;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
+
+/* Java Arthas Debug badge & HotSwap button */
+.badge-arthas {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--cyan);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+.btn-accent {
+  background: rgba(167, 139, 250, 0.18);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.4);
+}
+.btn-accent:hover:not(:disabled) {
+  background: rgba(167, 139, 250, 0.28);
+  border-color: var(--idea);
+}

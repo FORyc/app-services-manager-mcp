@@ -157,6 +157,8 @@ export interface ServiceRuntimeInfo {
   requiredJavaVersion?: string;
   requiredNodeVersion?: string;
   envWarnings?: string[];
+  arthasAttached?: boolean;
+  arthasHttpPort?: number;
 }
 
 export interface StartServiceOptions {
@@ -487,4 +489,154 @@ export interface VersionInfo {
   checkedAt: string | null;
   checkStatus: "ok" | "unconfigured" | "offline" | "error";
   errorMessage?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Java Agent-Friendly Debug (Arthas MCP Proxy), Fast Compile & HotSwap Types
+// ---------------------------------------------------------------------------
+
+export type ArthasDebugAction =
+  | "status"
+  | "attach"
+  | "detach"
+  | "watch"
+  | "trace"
+  | "stack"
+  | "thread"
+  | "ognl"
+  | "jad"
+  | "sc"
+  | "sm"
+  | "list_tools"
+  | "retransform";
+
+export interface ArthasSessionStatus {
+  attached: boolean;
+  serviceId: string;
+  projectRoot: string;
+  serviceName: string;
+  pid?: number;
+  httpPort?: number;
+  telnetPort?: number;
+  mcpUrl?: string;
+  attachedAt?: string;
+  lastActivityAt?: string;
+  idleTimeoutMs: number;
+  arthasJarPath?: string;
+  error?: string;
+}
+
+export interface ArthasDebugRequest {
+  projectRoot: string;
+  serviceName: string;
+  action: ArthasDebugAction;
+  /** Target class pattern (for watch/trace/stack/jad/sc/sm) */
+  classPattern?: string;
+  /** Target method pattern (for watch/trace/stack/sm) */
+  methodPattern?: string;
+  /** OGNL expression (for watch express or ognl action) */
+  express?: string;
+  /** Optional OGNL condition filter (for watch/trace/stack) */
+  condition?: string;
+  /** Max captured invocations (bounded for Agent safety; default 2, max 20) */
+  count?: number;
+  /** Max wait timeout in seconds (bounded for Agent safety; default 15, max 60) */
+  timeoutSeconds?: number;
+  /** Optional thread id or busy thread count (for thread action) */
+  threadId?: number;
+  busyTopN?: number;
+  /** Optional expand depth for watch/ognl object display */
+  expandDepth?: number;
+  /** Optional class file paths for retransform action */
+  classFiles?: string[];
+  /** Optional extra raw args merged into Arthas MCP tool arguments */
+  extraArgs?: Record<string, unknown>;
+}
+
+export interface ArthasDebugResult {
+  ok: boolean;
+  action: ArthasDebugAction;
+  serviceId: string;
+  session?: ArthasSessionStatus;
+  toolName?: string;
+  output?: unknown;
+  text?: string;
+  durationMs: number;
+  message: string;
+  error?: string;
+}
+
+export interface CompilerDiagnostic {
+  file: string;
+  line: number;
+  column?: number;
+  severity: "error" | "warning";
+  message: string;
+}
+
+export interface CompiledClassInfo {
+  className: string;
+  classFile: string;
+  sourceFile?: string;
+}
+
+export type CompileStrategy = "javac-fast" | "mvnd" | "mvn" | "gradle";
+
+export interface CompileServiceOptions {
+  projectRoot: string;
+  serviceName: string;
+  mode?: "auto" | "fast" | "full";
+  files?: string[];
+}
+
+export interface CompileServiceResult {
+  ok: boolean;
+  serviceId: string;
+  strategy: CompileStrategy;
+  fallbackReason?: string;
+  durationMs: number;
+  compiledClasses: CompiledClassInfo[];
+  errors: CompilerDiagnostic[];
+  stdout: string;
+  stderr: string;
+  message: string;
+}
+
+export interface JdwpRedefineClassInput {
+  className: string;
+  bytecode: Buffer;
+}
+
+export interface JdwpRedefineResult {
+  ok: boolean;
+  redefinedClasses: string[];
+  skippedClasses?: string[];
+  requiresRestart?: boolean;
+  reasonCode?: number;
+  reasonName?: string;
+  message: string;
+  recommendation?: string;
+}
+
+export interface HotReloadServiceOptions {
+  projectRoot: string;
+  serviceName: string;
+  compile?: boolean;
+  mode?: "auto" | "fast" | "full";
+  files?: string[];
+  classes?: string[];
+}
+
+export interface HotReloadServiceResult {
+  ok: boolean;
+  serviceId: string;
+  method: "jdwp" | "arthas-retransform" | "none";
+  requiresRestart?: boolean;
+  reasonCode?: number;
+  reasonName?: string;
+  recommendation?: string;
+  compileResult?: CompileServiceResult;
+  reloadedClasses: string[];
+  durationMs: number;
+  message: string;
 }

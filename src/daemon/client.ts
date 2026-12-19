@@ -16,6 +16,12 @@ import type {
   StartServiceOptions,
   StartServiceResult,
   StopServiceResult,
+  ArthasDebugRequest,
+  ArthasDebugResult,
+  CompileServiceOptions,
+  CompileServiceResult,
+  HotReloadServiceOptions,
+  HotReloadServiceResult,
 } from "../types.js";
 import {
   DEFAULT_DAEMON_HOST,
@@ -259,6 +265,30 @@ export class DaemonClient {
   public async getEnvironment(refresh = false): Promise<EnvInventory> {
     const qs = refresh ? "?refresh=1" : "";
     return this.requestJson<EnvInventory>("GET", `/api/env${qs}`);
+  }
+
+  public async debugJavaService(
+    serviceIdOrName: string,
+    req: ArthasDebugRequest
+  ): Promise<ArthasDebugResult> {
+    const id = encodeURIComponent(serviceIdOrName);
+    return this.requestJson<ArthasDebugResult>("POST", `/api/services/${id}/debug/exec`, req);
+  }
+
+  public async compileService(
+    serviceIdOrName: string,
+    options: CompileServiceOptions
+  ): Promise<CompileServiceResult> {
+    const id = encodeURIComponent(serviceIdOrName);
+    return this.requestJson<CompileServiceResult>("POST", `/api/services/${id}/compile`, options);
+  }
+
+  public async hotReloadService(
+    serviceIdOrName: string,
+    options: HotReloadServiceOptions
+  ): Promise<HotReloadServiceResult> {
+    const id = encodeURIComponent(serviceIdOrName);
+    return this.requestJson<HotReloadServiceResult>("POST", `/api/services/${id}/hot-reload`, options);
   }
 
   public async shutdownDaemon(): Promise<void> {

@@ -19,3 +19,7 @@ export * from "./daemon/server.js";
 export * from "./daemon/client.js";
 export * from "./mcp/server.js";
 export * from "./runtime/appPaths.js";
+export * from "./java/jdwpClient.js";
+export * from "./java/arthasManager.js";
+export * from "./java/fastCompiler.js";
+export * from "./java/hotSwapManager.js";

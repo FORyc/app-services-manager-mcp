@@ -249,6 +249,7 @@ function renderServiceCard(svc) {
               <span class="spec-item">端口: <strong>${portHtml}</strong></span>
               <span class="spec-item">PID: <strong class="mono">${svc.pid ?? svc.externalProcess?.pid ?? "-"}</strong></span>
               ${svc.debugPort ? `<span class="spec-item">JDWP: <strong class="mono">:${svc.debugPort}</strong></span>` : ""}
+              ${svc.arthasAttached ? `<span class="badge badge-arthas" title="Arthas MCP 调试已附着（空闲自动断开）">Arthas :${svc.arthasHttpPort || ""}</span>` : ""}
               <span class="spec-item">运行时长: <strong class="mono">${formatUptime(svc.uptimeSeconds)}</strong></span>
             </div>
 
@@ -268,6 +269,17 @@ function renderServiceCard(svc) {
                 isRunning
                   ? `<button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">重启</button>
                      <button class="btn btn-sm btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
+                  : ""
+              }
+${
+                !isFrontend
+                  ? `<button class="btn btn-sm btn-ghost" ${busy ? "disabled" : ""} data-action="compile" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="快速增量编译（javac-fast / mvnd / mvn / Gradle）">增量编译</button>` +
+                    (isRunning
+                      ? ` <button class="btn btn-sm btn-accent" ${busy ? "disabled" : ""} data-action="hot-reload" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="增量编译并热发布（JDWP RedefineClasses / Arthas retransform）">热发布</button>`
+                      : "") +
+                    (svc.arthasAttached
+                      ? ` <button class="btn btn-sm btn-ghost danger-text" ${busy ? "disabled" : ""} data-action="debug-detach" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="断开 Arthas Debug 附着释放内存">断开 Debug</button>`
+                      : "")
                   : ""
               }
               <button class="btn btn-sm btn-ghost" data-action="health" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">健康检查</button>
@@ -411,6 +423,40 @@ async function handleServiceAction(action, projectRoot, serviceName) {
         body: JSON.stringify({ projectRoot, serviceName, profile }),
       });
       showToast(res.message || "重启完成", 3500);
+    } else if (action === "compile") {
+      showToast(`正在增量编译 ${serviceName}...`);
+      const res = await api("/api/services/" + encodeURIComponent(serviceName) + "/compile", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectRoot, serviceName, mode: "auto" }),
+      });
+      if (res.ok) {
+        showToast(`编译成功 [${res.strategy}] · ${(res.compiledClasses || []).length} 个类 · ${res.durationMs}ms`, 4200);
+      } else {
+        const firstErr = res.errors && res.errors[0] ? ` (${res.errors[0].file}:${res.errors[0].line} ${res.errors[0].message})` : "";
+        showToast(`编译失败 [${res.strategy}]: ${res.message}${firstErr}`, 5500);
+      }
+    } else if (action === "hot-reload") {
+      showToast(`正在编译并热发布 ${serviceName}...`);
+      const res = await api("/api/services/" + encodeURIComponent(serviceName) + "/hot-reload", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectRoot, serviceName, compile: true }),
+      });
+      if (res.ok) {
+        showToast(`热发布成功 [${res.method}] · ${(res.reloadedClasses || []).length} 个类 · ${res.durationMs}ms`, 4200);
+      } else if (res.requiresRestart) {
+        showToast(`结构性变更无法热替换（${res.reasonName || "STRUCTURAL"}），请点击「重启」生效`, 5500);
+      } else {
+        showToast(`热发布失败: ${res.message}`, 5500);
+      }
+    } else if (action === "debug-detach") {
+      const res = await api("/api/services/" + encodeURIComponent(serviceName) + "/debug/detach", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectRoot, serviceName }),
+      });
+      showToast(res.message || "已断开 Arthas Debug", 3000);
     } else if (action === "stop") {
       const res = await api("/services/stop", {
         method: "POST",

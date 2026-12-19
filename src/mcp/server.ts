@@ -557,6 +557,176 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     }
   );
 
+  // 8. debug_java_service (Arthas MCP on-demand proxy, zero resident memory when unused)
+  server.tool(
+    "debug_java_service",
+    "Run Agent-friendly Java diagnostics against a running Java service via on-demand Arthas MCP (zero resident memory when unused; auto-detaches after idle timeout). Supports status, attach, detach, watch, trace, stack, thread, ognl, jad, sc, sm, list_tools.",
+    {
+      serviceName: z
+        .string()
+        .describe("Service name or composite serviceId '<projectName>/<serviceName>'."),
+      project: z
+        .string()
+        .optional()
+        .describe("Optional projectName (folder name or alias) to disambiguate."),
+      projectRoot: z
+        .string()
+        .optional()
+        .describe("Optional project root path."),
+      action: z
+        .enum([
+          "status",
+          "attach",
+          "detach",
+          "watch",
+          "trace",
+          "stack",
+          "thread",
+          "ognl",
+          "jad",
+          "sc",
+          "sm",
+          "list_tools",
+        ])
+        .describe("Curated Arthas diagnostic action."),
+      classPattern: z
+        .string()
+        .optional()
+        .describe("Class pattern (e.g. 'com.example.OrderService') for watch/trace/stack/jad/sc/sm."),
+      methodPattern: z
+        .string()
+        .optional()
+        .describe("Method pattern (e.g. 'createOrder' or '*') for watch/trace/stack/sm/jad."),
+      express: z
+        .string()
+        .optional()
+        .describe("OGNL expression (for watch return/params expression or ognl evaluation)."),
+      condition: z
+        .string()
+        .optional()
+        .describe("Optional OGNL condition filter for watch/trace/stack."),
+      count: z
+        .number()
+        .int()
+        .min(1)
+        .max(20)
+        .optional()
+        .describe("Max captured invocations (default 2, max 20 for safe non-blocking execution)."),
+      timeoutSeconds: z
+        .number()
+        .int()
+        .min(1)
+        .max(60)
+        .optional()
+        .describe("Max wait timeout in seconds (default 15, max 60)."),
+      threadId: z.number().int().optional().describe("Thread ID for 'thread' action."),
+      busyTopN: z.number().int().min(1).max(30).optional().describe("Top N busiest threads for 'thread' action."),
+      expandDepth: z.number().int().min(1).max(4).optional().describe("Object expansion depth (1-4) for watch/ognl."),
+    },
+    async (args) => {
+      try {
+        const target = await resolveTarget(args);
+        const result = await client.debugJavaService(args.serviceName, {
+          projectRoot: target.projectRoot,
+          serviceName: target.serviceName,
+          action: args.action,
+          classPattern: args.classPattern,
+          methodPattern: args.methodPattern,
+          express: args.express,
+          condition: args.condition,
+          count: args.count,
+          timeoutSeconds: args.timeoutSeconds,
+          threadId: args.threadId,
+          busyTopN: args.busyTopN,
+          expandDepth: args.expandDepth,
+        });
+        return formatJsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 9. compile_service (Hybrid Fast Incremental Compiler: javac-fast -> mvnd -> mvn / Gradle)
+  server.tool(
+    "compile_service",
+    "Fast incremental compile for a Java (Maven/Gradle) service. Uses zero-resident-memory javac-fast when 1-5 Java files changed and pom.xml is unchanged, automatically falling back to mvnd/mvn or Gradle incremental compile. Returns structured compiler diagnostics and compiled .class files.",
+    {
+      serviceName: z
+        .string()
+        .describe("Service name or composite serviceId '<projectName>/<serviceName>'."),
+      project: z.string().optional().describe("Optional projectName to disambiguate."),
+      projectRoot: z.string().optional().describe("Optional project root path."),
+      mode: z
+        .enum(["auto", "fast", "full"])
+        .optional()
+        .describe("'auto' (default: javac-fast with fallback), 'fast', or 'full' (force Maven/Gradle compile)."),
+      files: z
+        .array(z.string())
+        .optional()
+        .describe("Optional list of changed .java file paths to compile."),
+    },
+    async (args) => {
+      try {
+        const target = await resolveTarget(args);
+        const result = await client.compileService(args.serviceName, {
+          projectRoot: target.projectRoot,
+          serviceName: target.serviceName,
+          mode: args.mode,
+          files: args.files,
+        });
+        return formatJsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 10. hot_reload_service (Dual-path Standard JVM HotSwap: JDWP RedefineClasses or Arthas retransform)
+  server.tool(
+    "hot_reload_service",
+    "Hot-reload modified Java classes into a running service without a full restart. Compiles changes by default, then uses Standard JVM JDWP RedefineClasses if debugPort is active, or falls back to Arthas retransform. Detects structural changes (add/delete method/field) and returns requiresRestart=true with guidance.",
+    {
+      serviceName: z
+        .string()
+        .describe("Service name or composite serviceId '<projectName>/<serviceName>'."),
+      project: z.string().optional().describe("Optional projectName to disambiguate."),
+      projectRoot: z.string().optional().describe("Optional project root path."),
+      compile: z
+        .boolean()
+        .optional()
+        .describe("Run compile_service first before reloading classes (default true)."),
+      mode: z
+        .enum(["auto", "fast", "full"])
+        .optional()
+        .describe("Compile mode when compile=true (default 'auto')."),
+      files: z
+        .array(z.string())
+        .optional()
+        .describe("Optional list of changed .java or .class file paths."),
+      classes: z
+        .array(z.string())
+        .optional()
+        .describe("Optional explicit class names (e.g. 'com.example.OrderService') to reload."),
+    },
+    async (args) => {
+      try {
+        const target = await resolveTarget(args);
+        const result = await client.hotReloadService(args.serviceName, {
+          projectRoot: target.projectRoot,
+          serviceName: target.serviceName,
+          compile: args.compile,
+          mode: args.mode,
+          files: args.files,
+          classes: args.classes,
+        });
+        return formatJsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
   return server;
 }
 

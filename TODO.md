@@ -22,9 +22,9 @@
 - [x] **缺失依赖引导与一键安装**：在缺少 JDK / Maven 等运行环境的机器上，提供清晰缺失提示，并支持自动下载/托管安装（如 Adoptium/Temurin JDK、Maven Wrapper/二进制包等）或引导配置镜像源。
 
 ### 3. 面向 Agent 友好的 Java Debug、快速编译与热发布
-- [ ] **Agent 友好 Debug 能力**：提供面向 AI 的 JDWP 断点、单步/条件断点、表达式求值与变量快照读取等 MCP 工具，避免人工反复操作 IDE 调试。
-- [ ] **快速增量编译**：优化 Maven / Gradle 增量编译与单模块编译策略，缩短改代码到生效的等待时间。
-- [ ] **热发布 / 热重载（HotSwap）**：支持 JVM HotSwap、Spring DevTools / DCEVM / JRebel 或类文件热替换，在不断开完整重启的情况下快速生效代码改动。
+- [x] **Agent 友好 Debug 能力**：提供面向 AI 的 JDWP 断点、单步/条件断点、表达式求值与变量快照读取等 MCP 工具，避免人工反复操作 IDE 调试。
+- [x] **快速增量编译**：优化 Maven / Gradle 增量编译与单模块编译策略，缩短改代码到生效的等待时间。
+- [x] **热发布 / 热重载（HotSwap）**：支持 JVM HotSwap、Spring DevTools / DCEVM / JRebel 或类文件热替换，在不断开完整重启的情况下快速生效代码改动。
 
 ### 4. 前端项目支持
 - [x] **前端项目自动发现**：识别 `package.json`（含 Monorepo / pnpm / yarn / npm / Vite / Next.js / Webpack 等）及常用 dev/build 脚本与端口。

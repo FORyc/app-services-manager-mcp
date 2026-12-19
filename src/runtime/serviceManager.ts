@@ -18,11 +18,23 @@ import type {
   StartServiceOptions,
   StartServiceResult,
   StopServiceResult,
+  ArthasDebugRequest,
+  ArthasDebugResult,
+  ArthasSessionStatus,
+  CompileServiceOptions,
+  CompileServiceResult,
+  HotReloadServiceOptions,
+  HotReloadServiceResult,
 } from "../types.js";
 import { discoverServices } from "../discovery/scanner.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
 import { EnvManager, type EffectiveServiceEnv } from "./envManager.js";
+import { resolveStateDir } from "./appPaths.js";
+import { ArthasManager } from "../java/arthasManager.js";
+import { FastCompiler } from "../java/fastCompiler.js";
+import { HotSwapManager } from "../java/hotSwapManager.js";
+import { buildJdwpAgentArg } from "../java/jdwpClient.js";
 import { ProjectRegistry, computeProjectNames, normalizeAlias } from "./projectRegistry.js";
 import {
   isProcessAlive,
@@ -97,12 +109,17 @@ export class ServiceManager {
   private readonly registry?: ProjectRegistry;
   private readonly logStore?: ServiceLogStore;
   private readonly envManager?: EnvManager;
+  private readonly stateDir: string;
+  public readonly arthasManager: ArthasManager;
+  public readonly fastCompiler: FastCompiler;
+  public readonly hotSwapManager: HotSwapManager;
   private readonly callbacks: ServiceManagerCallbacks;
   private nextDebugPort = BASE_DEBUG_PORT;
 
   constructor(
     initialProjects: string[] = [],
     options?: {
+      stateDir?: string;
       registry?: ProjectRegistry;
       logStore?: ServiceLogStore;
       envManager?: EnvManager;
@@ -112,7 +129,24 @@ export class ServiceManager {
     this.registry = options?.registry;
     this.logStore = options?.logStore;
     this.envManager = options?.envManager;
+    this.stateDir = options?.stateDir ?? resolveStateDir();
     this.callbacks = options?.callbacks ?? {};
+    this.arthasManager = new ArthasManager({
+      stateDir: this.stateDir,
+      envManager: this.envManager,
+      onSessionChange: (projectRoot, serviceName) => {
+        const inst = this.instances.get(makeServiceKey(projectRoot, serviceName));
+        if (inst) this.emitStatus(inst);
+      },
+    });
+    this.fastCompiler = new FastCompiler({
+      stateDir: this.stateDir,
+      envManager: this.envManager,
+    });
+    this.hotSwapManager = new HotSwapManager({
+      compiler: this.fastCompiler,
+      arthasManager: this.arthasManager,
+    });
     for (const p of initialProjects) {
       if (p.trim()) {
         this.registeredProjects.add(path.resolve(p.trim()));
@@ -699,6 +733,8 @@ export class ServiceManager {
       requiredJavaVersion: service.requiredJavaVersion,
       requiredNodeVersion: service.requiredNodeVersion,
       envWarnings: envWarnings.length > 0 ? envWarnings : undefined,
+      arthasAttached: this.arthasManager.isAttached(service.projectRoot, service.name).attached || undefined,
+      arthasHttpPort: this.arthasManager.isAttached(service.projectRoot, service.name).httpPort,
     };
   }
 
@@ -831,9 +867,7 @@ export class ServiceManager {
 
     const jvmArgs: string[] = [...(service.jvmArgs ?? []), ...(options.jvmArgs ?? [])];
     if (options.debugPort) {
-      jvmArgs.push(
-        `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:${options.debugPort}`
-      );
+      jvmArgs.push(buildJdwpAgentArg(options.debugPort));
     }
 
     if (service.command) {
@@ -1124,6 +1158,7 @@ export class ServiceManager {
       const wasStarting = inst.status === "starting";
       inst.child = undefined;
       inst.pid = undefined;
+      void this.arthasManager.onServiceStopped(service.projectRoot, service.name);
 
       if (wasStarting) {
         const reason = `Process exited prematurely (code=${code}, signal=${signal})`;
@@ -1246,6 +1281,7 @@ export class ServiceManager {
     inst.status = "stopped";
     inst.logBuffer.push(`[asm-mcp] Stopping process tree for PID ${targetPid}...`, "stdout");
 
+    await this.arthasManager.onServiceStopped(service.projectRoot, service.name);
     const killed = await killProcessTree(targetPid);
     inst.pid = undefined;
     inst.child = undefined;
@@ -1442,7 +1478,81 @@ export class ServiceManager {
     };
   }
 
+  public async getArthasStatus(
+    projectRootInput: string,
+    serviceName: string
+  ): Promise<ArthasSessionStatus> {
+    const service = await this.resolveService(projectRootInput, serviceName);
+    const projectName = this.getProjectName(service.projectRoot);
+    return this.arthasManager.getSessionStatus(
+      service.projectRoot,
+      service.name,
+      `${projectName}/${service.name}`
+    );
+  }
+
+  public async debugJavaService(req: ArthasDebugRequest): Promise<ArthasDebugResult> {
+    const service = await this.resolveService(req.projectRoot, req.serviceName);
+    const runtime = await this.buildRuntimeInfo(service);
+
+    if (service.kind === "frontend") {
+      return {
+        ok: false,
+        action: req.action,
+        serviceId: runtime.serviceId,
+        durationMs: 0,
+        message: `Service "${runtime.serviceId}" is a frontend service; debug_java_service is only for Java services.`,
+        error: "UNSUPPORTED_SERVICE_KIND",
+      };
+    }
+
+    const pid = runtime.pid ?? runtime.externalProcess?.pid;
+    const effEnv = this.envManager ? await this.envManager.resolveEffectiveEnv(service) : undefined;
+    const target = pid
+      ? {
+          serviceId: runtime.serviceId,
+          projectRoot: service.projectRoot,
+          serviceName: service.name,
+          pid,
+          javaBin: effEnv?.javaBin,
+        }
+      : null;
+
+    return this.arthasManager.execAction(target, {
+      ...req,
+      projectRoot: service.projectRoot,
+      serviceName: service.name,
+    });
+  }
+
+  public async compileService(options: CompileServiceOptions): Promise<CompileServiceResult> {
+    const service = await this.resolveService(options.projectRoot, options.serviceName);
+    const projectName = this.getProjectName(service.projectRoot);
+    return this.fastCompiler.compileService(service, `${projectName}/${service.name}`, {
+      ...options,
+      projectRoot: service.projectRoot,
+      serviceName: service.name,
+    });
+  }
+
+  public async hotReloadService(options: HotReloadServiceOptions): Promise<HotReloadServiceResult> {
+    const service = await this.resolveService(options.projectRoot, options.serviceName);
+    const runtime = await this.buildRuntimeInfo(service);
+    const effEnv = this.envManager ? await this.envManager.resolveEffectiveEnv(service) : undefined;
+    return this.hotSwapManager.hotReloadService(
+      service,
+      runtime,
+      {
+        ...options,
+        projectRoot: service.projectRoot,
+        serviceName: service.name,
+      },
+      effEnv?.javaBin
+    );
+  }
+
   public async shutdownAll(): Promise<void> {
+    await this.arthasManager.shutdownAll().catch(() => undefined);
     const stops: Promise<unknown>[] = [];
     for (const inst of this.instances.values()) {
       if (inst.pid && isProcessAlive(inst.pid)) {
