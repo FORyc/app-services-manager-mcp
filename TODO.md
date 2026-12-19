@@ -4,7 +4,7 @@
 
 ## 接下来的行动
 
-- [ ] 创建 GitHub 仓库并推送本地 `main` 分支代码
+- [x] 创建 GitHub 仓库并推送本地 `main` 分支代码
 - [ ] 推送 `v0.2.0` 标签，验证 GitHub Actions 自动打包 macOS（arm64 / x64）、Windows（x64）与 Linux（x64：`.deb` / `.rpm` / `.AppImage`）桌面安装包及应用内更新检测
 - [x] **Linux 环境打包与运行支持**：Tauri v2 Linux 打包配置（`.deb` / `.rpm` / `.AppImage`）、Linux Node 多路径解析与资源定位、`asm-mcp ui` Linux/无头回退、CI 增加 `ubuntu-22.04`，并在 Linux 上实际打包与运行验证
 
