@@ -224,7 +224,7 @@ server:
       ".spring-mcp.yaml",
       `services:
   probe-service:
-    command: ["${process.execPath}", "${probeScript}"]
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(probeScript)}]
 `
     );
 

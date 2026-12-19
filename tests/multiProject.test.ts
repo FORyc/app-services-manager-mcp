@@ -45,7 +45,7 @@ async function writeProject(dir: string, appName: string, port: number): Promise
       "  user-service:",
       "    modulePath: .",
       `    port: ${port}`,
-      `    command: ["${process.execPath}", "${mockScriptPath}"]`,
+      `    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(mockScriptPath)}]`,
       "    env:",
       `      MOCK_PORT: "${port}"`,
       `      MOCK_APP_NAME: "${appName}"`,

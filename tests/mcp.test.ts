@@ -47,7 +47,7 @@ describe("MCP Server End-to-End", () => {
   billing-service:
     modulePath: .
     port: ${servicePort}
-    command: ["${process.execPath}", "${mockScriptPath}"]
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(mockScriptPath)}]
     env:
       MOCK_PORT: "${servicePort}"
       MOCK_APP_NAME: "BillingApplication"

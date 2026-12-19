@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
 import { discoverServices } from "../src/discovery/scanner.js";
 import { resolvePlaceholder } from "../src/discovery/configParser.js";
+import { loadProjectConfig } from "../src/discovery/projectConfig.js";
 
 const tempDirs: string[] = [];
 
@@ -228,5 +229,27 @@ class GatewayApp`
     expect(res.services[0].buildTool).toBe("gradle");
     expect(res.services[0].port).toBe(8888);
     expect(res.services[0].mainClass).toBe("com.example.gw.GatewayApp");
+  });
+
+  it("parses Windows backslash command paths when YAML flow arrays use JSON.stringify", async () => {
+    const root = await makeTempDir("spring-mcp-win-yaml-");
+    const winNode = "C:\\hostedtoolcache\\windows\\node\\22.24.0\\x64\\node.exe";
+    const winScript = "D:\\a\\app-services-manager-mcp\\app-services-manager-mcp\\tests\\fixtures\\mock-spring-app.mjs";
+    const yaml = [
+      "services:",
+      "  win-svc:",
+      "    modulePath: .",
+      "    command: [" + JSON.stringify(winNode) + ", " + JSON.stringify(winScript) + "]",
+      "",
+    ].join("\n");
+    await fs.writeFile(path.join(root, ".spring-mcp.yaml"), yaml, "utf8");
+    const cfg = await loadProjectConfig(root);
+    const svc = cfg.services.get("win-svc");
+    expect(svc?.command).toEqual([winNode, winScript]);
+
+    // Unescaped backslashes inside YAML double quotes are invalid (the Windows CI failure mode).
+    const broken = 'services:\n  win-svc:\n    command: ["' + winNode + '", "' + winScript + '"]\n';
+    await fs.writeFile(path.join(root, ".spring-mcp.yaml"), broken, "utf8");
+    await expect(loadProjectConfig(root)).rejects.toThrow(/escape sequence/i);
   });
 });

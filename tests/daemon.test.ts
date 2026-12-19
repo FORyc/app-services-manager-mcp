@@ -40,14 +40,14 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
   demo-service:
     modulePath: .
     port: ${demoPort}
-    command: ["${process.execPath}", "${mockScriptPath}"]
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(mockScriptPath)}]
     env:
       MOCK_PORT: "${demoPort}"
       MOCK_APP_NAME: "DemoApplication"
   crash-service:
     modulePath: .
     port: ${crashPort}
-    command: ["${process.execPath}", "${mockScriptPath}"]
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(mockScriptPath)}]
     env:
       MOCK_PORT: "${crashPort}"
       MOCK_APP_NAME: "CrashApplication"

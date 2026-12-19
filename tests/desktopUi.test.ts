@@ -59,7 +59,7 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
   mall-api:
     modulePath: .
     port: ${svcPort}
-    command: ["${process.execPath}", "${mockScriptPath}"]
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(mockScriptPath)}]
     env:
       MOCK_PORT: "${svcPort}"
       MOCK_APP_NAME: "MallApiApplication"

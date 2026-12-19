@@ -124,6 +124,12 @@ describe("Project Runtime Environment Dependency Management", () => {
       "#!/bin/sh\necho 'Apache Maven 3.9.9'\n",
       { mode: 0o755 }
     );
+    // Windows detection looks for bin/mvn.cmd (real Apache Maven distributions ship both).
+    await fs.writeFile(
+      path.join(mockMvnRoot, "bin", "mvn.cmd"),
+      "@echo off\r\necho Apache Maven 3.9.9\r\n",
+      "utf8"
+    );
     const tarPath = path.join(fixtureSrc, "maven.tar.gz");
     await execFileAsync("tar", ["-czf", tarPath, "-C", fixtureSrc, "apache-maven-3.9.9"]);
     const tarBytes = await fs.readFile(tarPath);

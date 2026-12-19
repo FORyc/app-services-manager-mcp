@@ -148,7 +148,7 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
   order-service:
     modulePath: .
     port: ${port}
-    command: ["${process.execPath}", "${appScript}"]
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(appScript)}]
 `,
       "utf8"
     );
