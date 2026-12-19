@@ -947,3 +947,13 @@ html, body {
 .setting-toggle input:checked + .setting-switch::after { transform: translateX(16px); }
 .setting-toggle input:focus-visible + .setting-switch { outline: 2px solid var(--primary); outline-offset: 2px; }
 .setting-toggle input:disabled + .setting-switch { opacity: 0.6; }
+
+img.brand-logo {
+  display: block;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  object-fit: cover;
+  background: transparent;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}

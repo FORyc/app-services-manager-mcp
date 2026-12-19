@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/logo.png" alt="App Services Manager MCP Logo" width="112" height="112" />
+</p>
+
 # app-services-manager-mcp
 
 面向 AI Agent 的多语言本地应用服务管理 MCP Server + 低内存跨平台桌面控制台。
