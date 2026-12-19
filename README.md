@@ -2,7 +2,7 @@
 
 面向 AI Coding Agent（Cursor、Claude Code 等）的 **本地多微服务 Spring Boot + 前端全栈服务管理、运行环境依赖管理与调试 MCP Server + 低内存可视化桌面控制台**。
 
-采用 **「常驻 Daemon + 极简 MCP 层 + 零框架桌面端 / Tauri v2 双平台原生壳」** 架构，专为本地多微服务开发联调设计，全面支持 **macOS (Apple Silicon / Intel) 与 Windows**（同时兼容 Linux）。
+采用 **「常驻 Daemon + 极简 MCP 层 + 零框架桌面端 / Tauri v2 跨平台原生壳」** 架构，专为本地多微服务开发联调设计，全面支持 **macOS (Apple Silicon / Intel)、Windows 与 Linux**（`.deb` / `.rpm` / `.AppImage`）。
 
 ---
 
@@ -34,14 +34,14 @@
 - **常驻轻量化 Daemon**：MCP 客户端退出或重启时，后台受管微服务保持运行。
 
 ### 5. 极低内存跨平台桌面端
-- **macOS & Windows 双端支持**：基于 Tauri v2 打包（macOS `.dmg` / `.app`、Windows `.exe` / `.msi`），亦可通过 `spring-mcp ui` 独立窗口启动。
+- **macOS / Windows / Linux 三端支持**：基于 Tauri v2 打包（macOS `.dmg` / `.app`、Windows `.exe` / `.msi`、Linux `.deb` / `.rpm` / `.AppImage`），亦可通过 `spring-mcp ui` 独立窗口启动。
 - **超低内存占用**：零框架原生前端（约 44 KB），Daemon + UI 总内存约 40~80 MB RSS。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控、一键复制 MCP 配置。
 
 ### 6. 版本与更新管理
 - **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP 与 Tauri 桌面端所有配置文件的版本号。
 - **应用内更新检查**：桌面端内置版本与更新管理弹窗，支持配置 GitHub 仓库、自动比对 GitHub Releases 新版本与查看更新说明。
-- **自动发版流水线**：内置 GitHub Actions 配置，推送 `v*` 标签即可自动构建 macOS（Apple Silicon + Intel）与 Windows（x64）安装包并发布到 Releases。
+- **自动发版流水线**：内置 GitHub Actions 配置，推送 `v*` 标签即可自动构建 macOS（Apple Silicon + Intel）、Windows（x64）与 Linux（x64：`.deb` / `.rpm` / `.AppImage`）安装包并发布到 Releases。
 
 ### 7. 软件自身运行日志与审计记录
 - **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.spring-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从磁盘恢复，重启后日志不丢失。
@@ -75,13 +75,14 @@
    - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。
    - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。
    - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.2.0`）及新版本提示红/蓝点，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令及下载链接。
-4. **macOS & Windows 原生桌面端支持（低内存、零 Electron 负担）**
+4. **macOS / Windows / Linux 原生桌面端支持（低内存、零 Electron 负担）**
    - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务，Daemon 内存约 **40~80 MB RSS**）。
    - **跨平台一键独立窗口**：`spring-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
-   - **Tauri v2 双平台原生安装包**（`desktop/`）：
+   - **Tauri v2 跨平台原生安装包**（`desktop/`）：
      - **macOS**：支持 Apple Silicon（`aarch64-apple-darwin`）与 Intel（`x86_64-apple-darwin`）`.dmg` / `.app`，内置 Finder 启动场景下的多路径 Node 解析（Homebrew / `/usr/local` / nvm / fnm / volta / `PATH`）。
      - **Windows**：支持 `.exe`（NSIS）与 `.msi` 安装包，复用系统 WebView2 且拉起后台 Daemon 时自动设置 `CREATE_NO_WINDOW`，彻底避免黑框闪烁。
-   - **GitHub Actions 自动跨平台发版**：推送 `v*` 标签或手动触发 `.github/workflows/release-desktop.yml` 即可自动构建 macOS（arm64 + x64）与 Windows（x64）安装包并发布到 GitHub Releases。
+     - **Linux**：支持 `.deb`、`.rpm` 与 `.AppImage`（x64），复用系统 WebKitGTK 4.1；桌面启动器 PATH 不含 Node 时依次回退到托管运行时（`~/.spring-mcp/runtimes/node`）、nvm、fnm、volta、asdf、`/usr/local/bin`、`/usr/bin`、`/snap/bin`；安装包内置 `dist/cli.js`、桌面 UI 与生产依赖（`dist/node_modules`），无需另行 `npm install`。
+   - **GitHub Actions 自动跨平台发版**：推送 `v*` 标签或手动触发 `.github/workflows/release-desktop.yml` 即可自动构建 macOS（arm64 + x64）、Windows（x64）与 Linux（x64）安装包并发布到 GitHub Releases。
 5. **两层架构、多项目隔离与安全启停**
    - **常驻 Daemon**（默认监听 `127.0.0.1:47891`，状态写入 `~/.spring-mcp/daemon.json`）：统一托管子进程、日志与项目注册表，AI 会话断开后微服务依然保活。
    - 结合端口探测与 `jps -l` 区分 `stopped` / `starting` / `running` / `failed` / `external_running`，**绝不误杀外部进程**；POSIX 使用进程组停止，Windows 使用 `taskkill /PID <pid> /T /F`。
@@ -129,6 +130,7 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `GET /api/logs/stream?projectRoot=...&serviceName=...` | SSE 实时日志推送流（`event: log_line`） |
 | `GET /api/logs/download?projectRoot=...&serviceName=...` | 下载当前服务完整磁盘日志（`Content-Disposition: attachment`） |
 | `POST /api/logs/clear` | 清空指定服务的内存日志缓冲与磁盘持久化日志文件 |
+| `GET /api/health`（别名 `GET /ping`） | Daemon 存活检查：返回 `ok`、PID、监听地址与端口、版本与运行时长 |
 | `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果 |
 | `POST /api/version/repo` | 保存用于检测更新的 GitHub `owner/repo` 至 `~/.spring-mcp/settings.json` |
 | `GET /api/system-logs` | 查询软件运行日志（支持 `source` / `level` / `keyword` / `limit`），返回 ERROR 计数与磁盘统计（`bytes` / `files`） |
@@ -166,6 +168,8 @@ node dist/cli.js ui
 
 也可直接在浏览器访问 `http://127.0.0.1:47891/`。
 
+Linux 下 `spring-mcp ui` 优先使用 Chrome / Chromium / Edge / Brave 的 `--app` 独立窗口模式（同时在 PATH 与 `/usr/bin`、`/opt/google/chrome`、`/snap/bin` 中查找），否则回退 `xdg-open`；在无图形界面的服务器 / SSH / 容器中（未设置 `DISPLAY` / `WAYLAND_DISPLAY`）不会崩溃，而是直接打印控制台 URL，可通过浏览器或 SSH 端口转发访问。
+
 ### 3. 在 Cursor 中配置 MCP
 
 在桌面端导入项目后，Cursor 的 `.cursor/mcp.json` 无需硬编码 `--project`（会自动读取桌面端已导入的所有项目）：
@@ -192,13 +196,13 @@ claude mcp add spring-boot -- node /path/to/spring-boot-mcp/dist/cli.js serve
 
 ---
 
-## macOS 与 Windows 原生桌面端构建 & 自动发版
+## macOS / Windows / Linux 原生桌面端构建 & 自动发版
 
 `desktop/` 目录提供了 **Tauri v2** 原生桌面壳，复用了系统原生 WebView（macOS WKWebView / Windows WebView2），并将编译后的 `dist/` 一并作为桌面端资源打包。
 
 ### 本地构建
 
-前置要求：Node.js >= 20、Rust 工具链（`rustup`）；macOS 需安装 Xcode Command Line Tools，Windows 需安装 MSVC Build Tools 与 WebView2。
+前置要求：Node.js >= 20、Rust 工具链（`rustup`）；macOS 需安装 Xcode Command Line Tools，Windows 需安装 MSVC Build Tools 与 WebView2，Linux 需安装 WebKitGTK 等构建依赖（见下文）。
 
 ```bash
 # 1. 在根目录构建 CLI / Daemon 与桌面 UI 静态资源
@@ -208,10 +212,57 @@ npm run build
 # 2. 进入 desktop 构建当前系统对应的安装包
 #    - macOS: 生成 .dmg 与 .app
 #    - Windows: 生成 NSIS (.exe) 与 .msi
+#    - Linux: 生成 .deb、.rpm 与 .AppImage
 cd desktop
 npm install
-npm run tauri build
+npm run build   # 等价于 npx tauri build；也可在根目录执行 npm run desktop:build
 ```
+
+### Linux 本地打包与安装运行
+
+前置要求（Debian / Ubuntu）：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+  libgtk-3-dev patchelf rpm file build-essential curl
+```
+
+运行依赖：Node.js >= 20（`.deb` 中声明为 `Recommends: nodejs`；也可使用 nvm / fnm / volta 安装的 Node，或桌面端「运行环境」中托管安装的 Node）。
+
+```bash
+# 在根目录一键构建（先构建 dist/，其中包含内置的生产依赖 dist/node_modules）
+npm install
+npm run desktop:build:linux            # 生成 .deb 与 .rpm
+npm run desktop:build:linux:appimage   # 生成 .AppImage
+# 或 npm run desktop:build              # 当前平台全部目标（Linux 下为 .deb + .rpm + .AppImage）
+
+# 产物位置
+#   desktop/src-tauri/target/release/spring-boot-mcp-desktop                 独立可执行文件
+#   desktop/src-tauri/target/release/bundle/deb/Spring Boot MCP_<ver>_amd64.deb
+#   desktop/src-tauri/target/release/bundle/rpm/Spring Boot MCP-<ver>-1.x86_64.rpm
+#   desktop/src-tauri/target/release/bundle/appimage/Spring Boot MCP_<ver>_amd64.AppImage
+
+# 安装与运行
+sudo apt install "./desktop/src-tauri/target/release/bundle/deb/Spring Boot MCP_0.2.0_amd64.deb"
+spring-boot-mcp-desktop                 # 或从应用菜单启动「Spring Boot MCP」
+
+sudo rpm -i "./desktop/src-tauri/target/release/bundle/rpm/Spring Boot MCP-0.2.0-1.x86_64.rpm"
+
+chmod +x "./desktop/src-tauri/target/release/bundle/appimage/Spring Boot MCP_0.2.0_amd64.AppImage"
+"./desktop/src-tauri/target/release/bundle/appimage/Spring Boot MCP_0.2.0_amd64.AppImage"
+
+# 查看安装包内容（确认 dist/cli.js、dist/ui/public 与 dist/node_modules 已打包）
+dpkg-deb --info "./desktop/src-tauri/target/release/bundle/deb/Spring Boot MCP_0.2.0_amd64.deb"
+dpkg-deb --contents "./desktop/src-tauri/target/release/bundle/deb/Spring Boot MCP_0.2.0_amd64.deb"
+
+# 无桌面环境的 Linux 服务器：直接使用 CLI
+node dist/cli.js daemon      # 后台守护进程
+node dist/cli.js ui          # 无 DISPLAY 时打印控制台 URL
+curl http://127.0.0.1:47891/api/health
+```
+
+状态目录：Linux 下默认为 `$HOME/.spring-mcp`，可通过 `SPRING_MCP_STATE_DIR` 覆盖；可通过 `SPRING_MCP_NODE` 指定桌面壳启动 Daemon 所用的 Node 可执行文件。
 
 ### 版本同步与 GitHub Actions 自动发版
 
@@ -222,7 +273,7 @@ npm run version:bump -- 0.3.0
 # 仅校验/同步当前 package.json 版本号
 npm run version:sync
 
-# 推送标签触发 .github/workflows/release-desktop.yml 自动构建 macOS (arm64 + x64) 与 Windows (x64) 安装包
+# 推送标签触发 .github/workflows/release-desktop.yml 自动构建 macOS (arm64 + x64)、Windows (x64) 与 Linux (x64: .deb / .rpm / .AppImage) 安装包
 git tag v0.3.0
 git push origin v0.3.0
 ```

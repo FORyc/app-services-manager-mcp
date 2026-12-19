@@ -30,10 +30,59 @@ fn is_daemon_reachable(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
+/// Return the newest `<dir>/<version>/<suffix>` binary (versions compared numerically).
+fn newest_versioned_binary(dir: PathBuf, suffix: &str) -> Option<PathBuf> {
+    fn version_key(name: &str) -> Vec<u64> {
+        name.trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect()
+    }
+    let mut versions: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let key = version_key(&e.file_name().to_string_lossy());
+            (key, e.path().join(suffix))
+        })
+        .filter(|(_, p)| p.is_file())
+        .collect();
+    versions.sort_by(|a, b| a.0.cmp(&b.0));
+    versions.pop().map(|(_, p)| p)
+}
+
+/// Look up an executable on PATH (used when GUI launchers provide a usable PATH).
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let candidate = dir.join(format!("{}.exe", name));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the Node.js executable across platforms.
-/// On macOS GUI apps (launched from Finder / Applications), PATH often excludes
-/// Homebrew (/opt/homebrew/bin), /usr/local/bin, nvm, fnm, or volta.
+/// GUI apps launched from Finder / Applications / Linux desktop launchers often get a
+/// minimal PATH that excludes Homebrew (/opt/homebrew/bin), /usr/local/bin, nvm, fnm, or volta.
+/// `SPRING_MCP_NODE` can be set to force a specific Node.js binary.
 fn resolve_node_binary() -> PathBuf {
+    if let Ok(custom) = std::env::var("SPRING_MCP_NODE") {
+        let custom = PathBuf::from(custom);
+        if custom.is_file() {
+            return custom;
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let mut candidates: Vec<PathBuf> = vec![
@@ -75,7 +124,85 @@ fn resolve_node_binary() -> PathBuf {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        // 1. PATH (terminal launches, AppImage AppRun, etc.)
+        if let Some(node) = find_on_path("node") {
+            return node;
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let home_path = PathBuf::from(home);
+            // 2. Managed runtimes installed by the built-in environment manager
+            let managed = std::env::var("SPRING_MCP_STATE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_path.join(".spring-mcp"))
+                .join("runtimes/node");
+            if let Some(node) = newest_versioned_binary(managed, "bin/node") {
+                candidates.push(node);
+            }
+            // 3. Version managers: nvm / fnm / volta / asdf
+            let nvm_dir = std::env::var("NVM_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_path.join(".nvm"))
+                .join("versions/node");
+            if let Some(node) = newest_versioned_binary(nvm_dir, "bin/node") {
+                candidates.push(node);
+            }
+            for fnm_dir in [
+                home_path.join(".local/share/fnm/node-versions"),
+                home_path.join(".fnm/node-versions"),
+            ] {
+                if let Some(node) = newest_versioned_binary(fnm_dir, "installation/bin/node") {
+                    candidates.push(node);
+                }
+            }
+            candidates.push(home_path.join(".volta/bin/node"));
+            candidates.push(home_path.join(".asdf/shims/node"));
+            candidates.push(home_path.join(".local/bin/node"));
+        }
+        // 4. System packages / snap
+        candidates.push(PathBuf::from("/usr/local/bin/node"));
+        candidates.push(PathBuf::from("/usr/bin/node"));
+        candidates.push(PathBuf::from("/snap/bin/node"));
+        for c in candidates {
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+
     PathBuf::from("node")
+}
+
+/// Scan `<lib_dir>/<product>/dist/cli.js` (and `_up_/_up_/dist/cli.js`) for the bundled CLI.
+fn find_cli_under_usr_lib(lib_dir: &PathBuf) -> Option<PathBuf> {
+    let entries = match std::fs::read_dir(lib_dir) {
+        Ok(entries) => entries,
+        Err(_) => return None,
+    };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    dirs.sort();
+    for d in dirs {
+        let name = d
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !name.contains("spring") {
+            continue;
+        }
+        for rel in ["dist/cli.js", "_up_/_up_/dist/cli.js"] {
+            let candidate = d.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn locate_cli_script(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
@@ -87,7 +214,32 @@ fn locate_cli_script(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
             }
         }
     }
+    // AppImage: $APPDIR points at the mounted squashfs root.
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        if !appdir.trim().is_empty() {
+            let appdir = PathBuf::from(appdir);
+            if let Some(found) = find_cli_under_usr_lib(&appdir.join("usr/lib")) {
+                return Some(found);
+            }
+        }
+    }
+    // Linux packages (.deb / .rpm) install resources under /usr/lib/<product>/,
+    // standalone release binaries may sit next to a dist/ directory.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(found) = find_cli_under_usr_lib(&PathBuf::from("/usr/lib")) {
+            return Some(found);
+        }
+        for base in ["/usr/lib/spring-boot-mcp-desktop", "/usr/lib/Spring Boot MCP", "/opt/spring-boot-mcp"] {
+            let candidate = PathBuf::from(base).join("dist/cli.js");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
+        // Resolve symlinks so launchers that symlink the binary still find dist/cli.js.
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         for ancestor in exe.ancestors().take(6) {
             let candidate = ancestor.join("dist").join("cli.js");
             if candidate.exists() {
@@ -263,6 +415,15 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) {
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    // Linux/macOS: run the Daemon in its own process group so terminal signals
+    // (Ctrl+C / SIGHUP delivered to the desktop shell's foreground group) do not
+    // take the persistent Daemon down with the window.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 
     match cmd.spawn() {

@@ -76,6 +76,24 @@ function parseArgs(argv: string[]): ParsedCliArgs {
   return { command, projects, port };
 }
 
+function findOnPath(names: string[]): string | null {
+  const dirs = (process.env["PATH"] || "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ""] : [""];
+  for (const name of names) {
+    for (const dir of dirs) {
+      for (const ext of exts) {
+        const candidate = path.join(dir, name + ext);
+        try {
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+        } catch {
+          // ignore unreadable PATH entries
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function findChromiumAppBinary(): string | null {
   const candidates: string[] = [];
   if (process.platform === "win32") {
@@ -97,45 +115,87 @@ function findChromiumAppBinary(): string | null {
   } else {
     candidates.push(
       "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/opt/google/chrome/chrome",
       "/usr/bin/chromium",
       "/usr/bin/chromium-browser",
-      "/usr/bin/microsoft-edge"
+      "/snap/bin/chromium",
+      "/usr/bin/microsoft-edge",
+      "/usr/bin/microsoft-edge-stable",
+      "/usr/bin/brave-browser"
     );
   }
 
   for (const bin of candidates) {
     if (bin && fs.existsSync(bin)) return bin;
   }
+  if (process.platform === "linux") {
+    return findOnPath([
+      "google-chrome",
+      "google-chrome-stable",
+      "chromium",
+      "chromium-browser",
+      "microsoft-edge",
+      "microsoft-edge-stable",
+      "brave-browser",
+    ]);
+  }
   return null;
 }
 
-function launchDesktopWindow(url: string): void {
-  const appBin = findChromiumAppBinary();
-  if (appBin) {
-    const child = spawn(appBin, [`--app=${url}`, "--window-size=1320,840"], {
+function hasGraphicalDisplay(): boolean {
+  if (process.platform !== "linux") return true;
+  return Boolean(process.env["DISPLAY"] || process.env["WAYLAND_DISPLAY"]);
+}
+
+function printHeadlessHint(url: string, reason: string): void {
+  console.log(`[spring-mcp] ${reason}`);
+  console.log(`[spring-mcp] Desktop UI is available at: ${url}`);
+  console.log(
+    "[spring-mcp] Open this URL in a browser, or forward the port over SSH (ssh -L 47891:127.0.0.1:47891 <host>)."
+  );
+}
+
+function spawnDetached(bin: string, args: string[], onError: () => void): void {
+  try {
+    const child = spawn(bin, args, {
       detached: true,
       stdio: "ignore",
       windowsHide: false,
     });
+    child.once("error", onError);
     child.unref();
+  } catch {
+    onError();
+  }
+}
+
+function launchDesktopWindow(url: string): void {
+  if (!hasGraphicalDisplay()) {
+    printHeadlessHint(url, "No graphical display detected (DISPLAY / WAYLAND_DISPLAY are not set); skipping window launch.");
     return;
   }
 
-  // Fallback to OS default browser
-  if (process.platform === "win32") {
-    const child = spawn("cmd.exe", ["/c", "start", "", url], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    child.unref();
-  } else if (process.platform === "darwin") {
-    const child = spawn("open", [url], { detached: true, stdio: "ignore" });
-    child.unref();
-  } else {
-    const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
-    child.unref();
+  const openInDefaultBrowser = (): void => {
+    const fallbackFailed = (): void =>
+      printHeadlessHint(url, "Could not launch a browser automatically.");
+    if (process.platform === "win32") {
+      spawnDetached("cmd.exe", ["/c", "start", "", url], fallbackFailed);
+    } else if (process.platform === "darwin") {
+      spawnDetached("open", [url], fallbackFailed);
+    } else if (findOnPath(["xdg-open"])) {
+      spawnDetached("xdg-open", [url], fallbackFailed);
+    } else {
+      fallbackFailed();
+    }
+  };
+
+  const appBin = findChromiumAppBinary();
+  if (appBin) {
+    spawnDetached(appBin, [`--app=${url}`, "--window-size=1320,840"], openInDefaultBrowser);
+    return;
   }
+  openInDefaultBrowser();
 }
 
 function printHelp(): void {

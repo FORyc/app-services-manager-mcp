@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- **Linux 打包与运行支持**：
+  - `desktop/src-tauri/tauri.conf.json`：`bundle.targets` 扩展为 `dmg` / `app` / `nsis` / `msi` / `deb` / `appimage` / `rpm`，新增 `category: DeveloperTool`、简介/详细描述与 `bundle.linux`（`deb.section: devel`、`recommends: nodejs`，`appimage.bundleMediaFramework: false`）。
+  - Tauri 壳（`desktop/src-tauri/src/main.rs`）：Linux 下 Node 解析依次检查 `SPRING_MCP_NODE`、`PATH`、`~/.spring-mcp/runtimes/node`、nvm（含 `NVM_DIR`）、fnm、volta、asdf、`~/.local/bin`、`/usr/local/bin`、`/usr/bin`、`/snap/bin`；`dist/cli.js` 定位支持 `.deb`/`.rpm` 的 `/usr/lib/<product>/_up_/_up_/dist`、AppImage 的 `$APPDIR` 与独立二进制旁的资源目录；Unix 下 Daemon 以独立进程组启动，关闭窗口不影响常驻 Daemon。
+  - 新增 `scripts/bundle-runtime-deps.mjs`：构建时将生产依赖打包进 `dist/node_modules`，使安装包内的 `dist/cli.js` 在未执行 `npm install` 的机器上也能启动 Daemon（修复打包后缺少 `yaml` 等依赖导致 Daemon 无法启动的问题）。
+  - `spring-mcp ui`：Linux 下在 PATH 及常见安装位置查找 Chrome / Chromium / Edge / Brave `--app` 模式，回退 `xdg-open`；无 `DISPLAY` / `WAYLAND_DISPLAY` 时打印控制台 URL 而不是崩溃；浏览器启动失败不再导致进程异常退出。
+  - 新增 `GET /api/health`（`/ping` 的别名）。
+  - 新增 npm 脚本：根目录 `desktop:build`、`desktop:build:linux`、`desktop:build:linux:appimage`，`desktop/` 下 `build:linux`、`build:linux:appimage`。
+  - GitHub Actions 发版矩阵新增 `ubuntu-22.04`（Linux x64），安装 WebKitGTK 等依赖并产出 `.deb` / `.rpm` / `.AppImage` 上传到 GitHub Releases。
 - **软件自身运行日志与审计记录**：
   - 新增 `src/runtime/systemLogger.ts`：结构化、滚动 JSONL 日志（`<stateDir>/system-logs/system.jsonl` 与 `agent-calls.jsonl`，单文件默认 5 MB、最多 3 份轮转）+ 内存环形缓冲（默认 1000 条），启动时从磁盘恢复。
   - Daemon 记录启动/端口绑定/停止、项目导入/注册/移除/扫描、服务启停/重启/失败、HTTP 5xx，以及 `uncaughtException` / `unhandledRejection`；MCP 进程同样捕获未捕获异常并上报 Daemon，不可达时直接落盘。

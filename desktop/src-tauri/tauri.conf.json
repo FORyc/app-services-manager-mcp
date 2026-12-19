@@ -26,11 +26,17 @@
   "bundle": {
     "active": true,
     "targets": [
+      "dmg",
+      "app",
       "nsis",
       "msi",
-      "dmg",
-      "app"
+      "deb",
+      "appimage",
+      "rpm"
     ],
+    "category": "DeveloperTool",
+    "shortDescription": "Spring Boot + 前端全栈本地服务管理桌面控制台",
+    "longDescription": "面向 AI Coding Agent 的本地多微服务 Spring Boot 与前端全栈服务管理、运行环境依赖管理与调试桌面控制台（常驻 Daemon + MCP Server + 低内存 Tauri v2 原生壳）。需要系统已安装 Node.js >= 20。",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -47,6 +53,21 @@
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
+      }
+    },
+    "linux": {
+      "deb": {
+        "section": "devel",
+        "priority": "optional",
+        "recommends": [
+          "nodejs"
+        ]
+      },
+      "rpm": {
+        "release": "1"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
       }
     }
   }

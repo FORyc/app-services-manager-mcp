@@ -355,7 +355,7 @@ export class DaemonServer {
         if (served) return;
       }
 
-      if (method === "GET" && pathname === "/ping") {
+      if (method === "GET" && (pathname === "/ping" || pathname === "/api/health")) {
         sendJson(res, 200, {
           ok: true,
           pid: process.pid,

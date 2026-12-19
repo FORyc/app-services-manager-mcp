@@ -9,13 +9,16 @@
     "spring-mcp": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc && node scripts/copy-ui.mjs",
+    "build": "tsc && node scripts/copy-ui.mjs && node scripts/bundle-runtime-deps.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "dev": "tsx src/cli.ts",
     "version:sync": "node scripts/sync-version.mjs",
-    "version:bump": "node scripts/sync-version.mjs"
+    "version:bump": "node scripts/sync-version.mjs",
+    "desktop:build": "npm run build && npm --prefix desktop install && cd desktop && npm run build",
+    "desktop:build:linux": "npm run build && npm --prefix desktop install && cd desktop && npm run build:linux",
+    "desktop:build:linux:appimage": "npm run build && npm --prefix desktop install && cd desktop && npm run build:linux:appimage"
   },
   "engines": {
     "node": ">=20.0.0"
