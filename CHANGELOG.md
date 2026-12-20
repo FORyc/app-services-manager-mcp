@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-20
+
 ### Added
 - **无 `spring-boot-maven-plugin` 时的 `java -cp` / Manifest 启动**：
   - 解析 IDEA `.run/*.run.xml` 中的 `ALTERNATIVE_JRE_PATH` 与 `SHORTEN_COMMAND_LINE`。
@@ -13,6 +15,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Fixed
 - **Windows 停止后端口未释放导致 restart / CI 失败**：`taskkill` 后等待监听端口真正空闲，避免新进程 `EADDRINUSE` 却把旧进程的 health 当成就绪（`tests/daemon.test.ts` 在 Windows Release 上 `pid === undefined` / `external_running` 误判为 `running`）。
+- **v0.3.2 Release 未产出安装包**：Windows job 在 `npm test` 失败，macOS/Linux 包未发布。本版本一并修复后重新打 tag。
 
 ## [0.3.1] - 2026-12-20
 

@@ -34,7 +34,7 @@ import {
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.3.2";
+export const DAEMON_VERSION = "0.3.3";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
