@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 - **软件皮肤与界面样式配置化管理（TODO #10）**：
   - 新增 `ThemeManager`（`src/runtime/themeManager.ts`）与皮肤类型定义（`src/types.ts`），内置 4 套皮肤预设（`dark-default` 深邃暗黑、`light-clean` 清爽亮白、`nord-slate` 北欧灰蓝、`midnight-emerald` 极夜翠绿），持久化至 `<stateDir>/theme.json`，并内置严格的 CSS 颜色安全校验、字体净化与字号/圆角范围限幅。
   - Daemon 新增 `GET /api/theme`、`POST /api/theme`、`POST /api/theme/import` 与 `POST /api/theme/reset` 接口。
