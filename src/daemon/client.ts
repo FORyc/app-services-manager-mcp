@@ -291,6 +291,31 @@ export class DaemonClient {
     return this.requestJson<HotReloadServiceResult>("POST", `/api/services/${id}/hot-reload`, options);
   }
 
+  public async listPluginMcpTools(): Promise<
+    Array<{ name: string; description: string; inputSchema?: Record<string, unknown> }>
+  > {
+    const res = await this.requestJson<{
+      tools?: Array<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
+    }>("GET", "/api/plugins/tools");
+    return Array.isArray(res?.tools) ? res.tools : [];
+  }
+
+  public async callPluginMcpTool(
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<unknown> {
+    const id = encodeURIComponent(toolName);
+    const res = await this.requestJson<{ ok: boolean; result?: unknown; error?: string }>(
+      "POST",
+      `/api/plugins/tools/${id}/call`,
+      { arguments: args }
+    );
+    if (!res.ok) {
+      throw new Error(res.error || `Plugin MCP tool ${toolName} failed`);
+    }
+    return res.result;
+  }
+
   public async shutdownDaemon(): Promise<void> {
     if (!(await this.ping())) return;
     await fetch(`${this.baseUrl}/shutdown`, { method: "POST" }).catch(() => undefined);

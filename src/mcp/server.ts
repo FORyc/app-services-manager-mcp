@@ -1,6 +1,7 @@
 import { getAppEnv } from "../runtime/appPaths.js";
 import path from "node:path";
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { PluginManager } from "../plugins/pluginManager.js";
 import type { PluginMcpTool } from "../plugins/types.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -731,41 +732,42 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   );
 
 
-  // Dynamic plugin MCP tools (synced automatically when plugins are enabled/disabled)
+  const buildZodShape = (schema?: Record<string, unknown>): Record<string, z.ZodTypeAny> => {
+    if (!schema || typeof schema !== "object") return {};
+    const props = (schema.properties && typeof schema.properties === "object"
+      ? schema.properties
+      : schema) as Record<string, unknown>;
+    const required = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
+    const shape: Record<string, z.ZodTypeAny> = {};
+    for (const [key, def] of Object.entries(props)) {
+      if (key === "type" || key === "properties" || key === "required") continue;
+      const d = (def && typeof def === "object" ? def : {}) as { type?: string; description?: string };
+      let field: z.ZodTypeAny =
+        d.type === "number" || d.type === "integer"
+          ? z.number()
+          : d.type === "boolean"
+            ? z.boolean()
+            : d.type === "array"
+              ? z.array(z.any())
+              : d.type === "object"
+                ? z.record(z.any())
+                : z.string();
+      if (d.description) field = field.describe(d.description);
+      if (!required.has(key)) field = field.optional();
+      shape[key] = field;
+    }
+    return shape;
+  };
+
+  // Dynamic plugin MCP tools:
+  // 1) In-process PluginManager mode (tests or embedded usage)
+  // 2) Remote Daemon mode (default `cli.js serve` stdio server): syncs tools from Daemon HTTP API
   if (options.pluginManager) {
     const pm = options.pluginManager;
     const registeredPluginTools = new Map<string, { tool: PluginMcpTool; handle: RegisteredTool }>();
 
-    const buildZodShape = (schema?: Record<string, unknown>): Record<string, z.ZodTypeAny> => {
-      if (!schema || typeof schema !== "object") return {};
-      const props = (schema.properties && typeof schema.properties === "object"
-        ? schema.properties
-        : schema) as Record<string, unknown>;
-      const required = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
-      const shape: Record<string, z.ZodTypeAny> = {};
-      for (const [key, def] of Object.entries(props)) {
-        if (key === "type" || key === "properties" || key === "required") continue;
-        const d = (def && typeof def === "object" ? def : {}) as { type?: string; description?: string };
-        let field: z.ZodTypeAny =
-          d.type === "number" || d.type === "integer"
-            ? z.number()
-            : d.type === "boolean"
-              ? z.boolean()
-              : d.type === "array"
-                ? z.array(z.any())
-                : d.type === "object"
-                  ? z.record(z.any())
-                  : z.string();
-        if (d.description) field = field.describe(d.description);
-        if (!required.has(key)) field = field.optional();
-        shape[key] = field;
-      }
-      return shape;
-    };
-
     const syncPluginTools = () => {
       const current = new Map(pm.getMcpTools().map((t) => [t.name, t]));
-      // Remove tools no longer active
       for (const [name, entry] of Array.from(registeredPluginTools.entries())) {
         if (!current.has(name) || current.get(name) !== entry.tool) {
           try {
@@ -776,7 +778,6 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           registeredPluginTools.delete(name);
         }
       }
-      // Add new tools
       for (const [name, tool] of current.entries()) {
         if (registeredPluginTools.has(name)) continue;
         const shape = buildZodShape(tool.inputSchema);
@@ -799,6 +800,80 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
     syncPluginTools();
     pm.onToolsChanged(syncPluginTools);
+  } else {
+    const registeredRemoteTools = new Map<string, { signature: string; handle: RegisteredTool }>();
+
+    const syncRemotePluginTools = async (): Promise<void> => {
+      try {
+        const remoteTools = await client.listPluginMcpTools();
+        const current = new Map(
+          remoteTools.map((t) => [
+            t.name,
+            {
+              tool: t,
+              signature: JSON.stringify({ d: t.description, s: t.inputSchema ?? {} }),
+            },
+          ])
+        );
+        for (const [name, entry] of Array.from(registeredRemoteTools.entries())) {
+          const next = current.get(name);
+          if (!next || next.signature !== entry.signature) {
+            try {
+              entry.handle.remove();
+            } catch {
+              // ignore
+            }
+            registeredRemoteTools.delete(name);
+          }
+        }
+        for (const [name, { tool, signature }] of current.entries()) {
+          if (registeredRemoteTools.has(name)) continue;
+          const shape = buildZodShape(tool.inputSchema);
+          const handle = server.tool(
+            tool.name,
+            tool.description,
+            shape,
+            async (args: Record<string, unknown>) => {
+              try {
+                const out = await client.callPluginMcpTool(tool.name, args ?? {});
+                return formatJsonResult(out);
+              } catch (err) {
+                return formatErrorResult(err);
+              }
+            }
+          );
+          registeredRemoteTools.set(name, { signature, handle });
+        }
+      } catch {
+        // Daemon may not be reachable yet; keep built-in tools working
+      }
+    };
+
+    // Intercept tools/list and tools/call so newly enabled/reloaded Daemon plugin tools
+    // are always visible immediately without restarting the MCP stdio client.
+    const lowLevel = server.server as unknown as {
+      _requestHandlers?: Map<string, (req: unknown, extra: unknown) => Promise<unknown>>;
+    };
+    const origListHandler = lowLevel._requestHandlers?.get("tools/list");
+    if (origListHandler) {
+      server.server.setRequestHandler(ListToolsRequestSchema, async (req, extra) => {
+        await syncRemotePluginTools();
+        return (await origListHandler(req, extra)) as Record<string, unknown>;
+      });
+    }
+    const origCallHandler = lowLevel._requestHandlers?.get("tools/call");
+    if (origCallHandler) {
+      server.server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
+        const requestedName = (req as { params?: { name?: string } })?.params?.name;
+        if (requestedName && !registeredRemoteTools.has(requestedName)) {
+          await syncRemotePluginTools();
+        }
+        return (await origCallHandler(req, extra)) as Record<string, unknown>;
+      });
+    }
+
+    (server as unknown as { syncRemotePluginTools?: () => Promise<void> }).syncRemotePluginTools =
+      syncRemotePluginTools;
   }
 
   return server;
@@ -813,6 +888,11 @@ export async function runStdioMcpServer(options: SpringMcpServerOptions): Promis
     meta: { pid: process.pid, nodeVersion: process.version },
   });
   const server = createSpringMcpServer(options);
+  const syncFn = (server as unknown as { syncRemotePluginTools?: () => Promise<void> })
+    .syncRemotePluginTools;
+  if (syncFn) {
+    await syncFn().catch(() => undefined);
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

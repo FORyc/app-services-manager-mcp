@@ -376,6 +376,19 @@ export class DaemonServer {
     }
   }
 
+  private async refreshAllProjectsAfterPluginChange(): Promise<void> {
+    try {
+      const projects = await this.manager.getProjectsWithServices();
+      for (const proj of projects) {
+        await this.manager.rescanProject(proj.projectRoot).catch(() => undefined);
+      }
+      const projectsWithServices = await this.manager.getProjectsWithServices();
+      await this.envManager.getInventory(projectsWithServices, true).catch(() => undefined);
+    } catch {
+      // ignore non-fatal refresh errors
+    }
+  }
+
   private async handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse
@@ -637,8 +650,40 @@ export class DaemonServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/plugins/tools") {
+        const tools = this.pluginManager.getMcpTools().map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema ?? {},
+        }));
+        sendJson(res, 200, { tools });
+        return;
+      }
+
+      const pluginToolCallMatch = pathname.match(/^\/api\/plugins\/tools\/([^/]+)\/call$/);
+      if (method === "POST" && pluginToolCallMatch) {
+        const toolName = decodeURIComponent(pluginToolCallMatch[1]);
+        const tool = this.pluginManager.getMcpTools().find((t) => t.name === toolName);
+        if (!tool) {
+          sendJson(res, 404, { error: `Plugin MCP tool not found or disabled: ${toolName}` });
+          return;
+        }
+        const body = await readJsonBody<{ arguments?: Record<string, unknown> }>(req);
+        try {
+          const result = await tool.handler(body?.arguments ?? {});
+          sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          sendJson(res, 500, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/plugins/reload") {
         await this.pluginManager.loadExternalPlugins();
+        await this.refreshAllProjectsAfterPluginChange();
         sendJson(res, 200, {
           pluginsDir: this.pluginManager.pluginsDir,
           plugins: this.pluginManager.list(),
@@ -655,6 +700,7 @@ export class DaemonServer {
           return;
         }
         const plugin = await this.pluginManager.toggle(pluginId, body.enabled);
+        await this.refreshAllProjectsAfterPluginChange();
         sendJson(res, 200, {
           plugin,
           plugins: this.pluginManager.list(),

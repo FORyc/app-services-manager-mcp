@@ -525,7 +525,7 @@ html, body {
   padding: 6px 10px;
   font-size: 12px;
   outline: none;
-  color-scheme: dark;
+  color-scheme: inherit;
 }
 select option, .select option {
   background-color: var(--bg-elev);
@@ -1048,12 +1048,22 @@ img.brand-logo {
   display: flex;
   gap: 6px;
   align-items: center;
+  min-width: 0;
+}
+.env-cfg-input-wrap .input {
+  flex: 1 1 0%;
+  min-width: 0;
+  width: auto;
+}
+.env-cfg-input-wrap .btn {
+  flex-shrink: 0;
 }
 .env-exists-badge {
   font-size: 11px;
   padding: 2px 6px;
   border-radius: 999px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .env-exists-badge.ok { background: var(--green-bg); color: var(--green); }
 .env-exists-badge.missing { background: var(--red-bg); color: var(--red); }
@@ -1231,8 +1241,22 @@ select, .select {
   background-color: var(--panel);
   color: var(--text);
   border-color: var(--border);
+  color-scheme: inherit;
 }
 select option, .select option {
+  background-color: var(--panel);
+  color: var(--text);
+}
+:root[data-color-scheme="light"] .input,
+:root[data-color-scheme="light"] .select,
+:root[data-color-scheme="light"] select {
+  color-scheme: light;
+  background-color: var(--panel);
+  color: var(--text);
+  border-color: var(--border);
+}
+:root[data-color-scheme="light"] select option,
+:root[data-color-scheme="light"] .select option {
   background-color: var(--panel);
   color: var(--text);
 }

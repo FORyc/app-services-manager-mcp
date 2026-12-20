@@ -8,6 +8,8 @@ import { createDefaultPluginManager } from "../src/plugins/builtins/index.js";
 import { PluginManager } from "../src/plugins/pluginManager.js";
 import type { AppPlugin } from "../src/plugins/types.js";
 import { DaemonServer } from "../src/daemon/server.js";
+import { DaemonClient } from "../src/daemon/client.js";
+import { createSpringMcpServer } from "../src/mcp/server.js";
 
 const tmpDirs: string[] = [];
 
@@ -338,6 +340,137 @@ describe("Plugin Architecture (PluginManager & Built-in Plugins)", () => {
       expect(reloadRes.status).toBe(200);
       const reloadJson = (await reloadRes.json()) as { plugins: Array<{ id: string; status: string }> };
       expect(reloadJson.plugins.find((p) => p.id === "ext-reload-demo")?.status).toBe("enabled");
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("exposes external plugin MCP tools over Daemon HTTP and remote MCP server (tools/list & tools/call)", async () => {
+    const stateDir = await makeTempDir("asm-daemon-mcp-tools-");
+    const pluginsDir = path.join(stateDir, "plugins");
+    await fsp.mkdir(pluginsDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(pluginsDir, "echo-tool.mjs"),
+      `export default {
+  id: "ext-echo-mcp",
+  name: "Echo MCP",
+  version: "0.1.0",
+  description: "Registers qa_echo tool",
+  category: "mcp",
+  setup(ctx) {
+    ctx.registerMcpTool({
+      name: "qa_echo",
+      description: "Echo input text",
+      inputSchema: {
+        type: "object",
+        properties: { text: { type: "string", description: "Text to echo" } },
+        required: ["text"],
+      },
+      handler: async (args) => ({ echoed: args.text }),
+    });
+  },
+};
+`,
+      "utf8"
+    );
+
+    const daemon = new DaemonServer({
+      host: "127.0.0.1",
+      port: 0,
+      stateDir,
+      writeStateFile: false,
+      persistProjects: false,
+      persistLogs: false,
+      persistSystemLogs: false,
+    });
+    await daemon.start();
+
+    try {
+      const parsedUrl = new URL(daemon.url);
+      const client = new DaemonClient({
+        host: parsedUrl.hostname,
+        port: Number(parsedUrl.port),
+        stateDir,
+        autoStart: false,
+      });
+
+      const tools = await client.listPluginMcpTools();
+      expect(tools.map((t) => t.name)).toContain("qa_echo");
+
+      const direct = await client.callPluginMcpTool("qa_echo", { text: "hi-daemon" });
+      expect(direct).toEqual({ echoed: "hi-daemon" });
+
+      // Remote MCP server (no in-process pluginManager, matching `cli.js serve`)
+      const mcp = createSpringMcpServer({ client });
+      const lowLevel = mcp.server as unknown as {
+        _requestHandlers: Map<string, (req: unknown, extra: unknown) => Promise<unknown>>;
+      };
+      const listRes = (await lowLevel._requestHandlers.get("tools/list")!(
+        { method: "tools/list", params: {} },
+        {}
+      )) as { tools: Array<{ name: string }> };
+      expect(listRes.tools.map((t) => t.name)).toContain("qa_echo");
+
+      const callRes = (await lowLevel._requestHandlers.get("tools/call")!(
+        { method: "tools/call", params: { name: "qa_echo", arguments: { text: "via-mcp" } } },
+        {}
+      )) as { isError?: boolean; content: Array<{ text: string }> };
+      expect(callRes.isError).toBeFalsy();
+      expect(JSON.parse(callRes.content[0].text)).toEqual({ echoed: "via-mcp" });
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("refreshes registered projects and /api/env/check cache when toggling builtin-frontend", async () => {
+    const stateDir = await makeTempDir("asm-daemon-env-refresh-");
+    const webDir = await makeTempDir("asm-web-proj-");
+    await fsp.writeFile(
+      path.join(webDir, "package.json"),
+      JSON.stringify({ name: "demo-web", scripts: { dev: "vite" }, devDependencies: { vite: "^5.0.0" } }),
+      "utf8"
+    );
+
+    const daemon = new DaemonServer({
+      host: "127.0.0.1",
+      port: 0,
+      stateDir,
+      writeStateFile: false,
+      persistProjects: true,
+      persistLogs: false,
+      persistSystemLogs: false,
+    });
+    await daemon.start();
+
+    try {
+      const regRes = await fetch(`${daemon.url}/projects`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectRoot: webDir }),
+      });
+      expect(regRes.status).toBe(200);
+
+      // Disable builtin-frontend
+      await fetch(`${daemon.url}/api/plugins/builtin-frontend/toggle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      const envOff = (await (await fetch(`${daemon.url}/api/env/check`)).json()) as {
+        projects: Array<{ projectRoot: string; hasFrontendServices: boolean }>;
+      };
+      expect(envOff.projects.find((p) => p.projectRoot === webDir)?.hasFrontendServices).toBe(false);
+
+      // Re-enable builtin-frontend -> env check should immediately reflect hasFrontendServices: true
+      await fetch(`${daemon.url}/api/plugins/builtin-frontend/toggle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      });
+      const envOn = (await (await fetch(`${daemon.url}/api/env/check`)).json()) as {
+        projects: Array<{ projectRoot: string; hasFrontendServices: boolean }>;
+      };
+      expect(envOn.projects.find((p) => p.projectRoot === webDir)?.hasFrontendServices).toBe(true);
     } finally {
       await daemon.stop();
     }
