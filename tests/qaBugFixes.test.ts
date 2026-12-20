@@ -266,7 +266,7 @@ describe("QA Bug Fixes Regression Suite", () => {
     expect(homes.size).toBe(nodes.length);
   });
 
-  it("8. [P2] README.md documents all 10 exact registered MCP tools", async () => {
+  it("8. [P2] README.md documents all 12 exact registered MCP tools", async () => {
     const readme = await fs.readFile(path.join(repoRoot, "README.md"), "utf8");
     const expectedTools = [
       "list_services",
@@ -279,6 +279,8 @@ describe("QA Bug Fixes Regression Suite", () => {
       "debug_java_service",
       "compile_service",
       "hot_reload_service",
+      "list_task_queue",
+      "cancel_queued_task",
     ];
     for (const tool of expectedTools) {
       expect(readme).toContain(`\`${tool}\``);

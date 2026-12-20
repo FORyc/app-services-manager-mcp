@@ -10,15 +10,30 @@ import type {
   DaemonStateFile,
   DaemonStats,
   LogLevel,
+  QueueTaskKind,
+  QueueTaskSource,
   StartServiceOptions,
   ArthasDebugAction,
   ArthasDebugRequest,
+  TaskQueuePublicSnapshot,
 } from "../types.js";
 import { ServiceManager } from "../runtime/serviceManager.js";
 import { ProjectRegistry } from "../runtime/projectRegistry.js";
 import { ServiceLogStore } from "../runtime/logStore.js";
 import { VersionManager } from "../runtime/versionManager.js";
-import { readSettingsFile, toPublicSettings, updateSettingsFile } from "../runtime/settingsStore.js";
+import {
+  readSettingsFile,
+  toPublicSettings,
+  updateSettingsFile,
+  type SettingsPatch,
+} from "../runtime/settingsStore.js";
+import {
+  detectCpuCount,
+  recommendQueueConcurrency,
+  TaskQueue,
+  TaskQueueCancelledError,
+  TaskQueueFullError,
+} from "../runtime/taskQueue.js";
 import { EnvManager } from "../runtime/envManager.js";
 import { ThemeManager } from "../runtime/themeManager.js";
 import { createDefaultLanguageRegistry, LanguageAdapterRegistry } from "../languages/registry.js";
@@ -120,6 +135,7 @@ export class DaemonServer {
   public readonly envManager: EnvManager;
   public readonly themeManager: ThemeManager;
   public readonly systemLogger: SystemLogger;
+  public readonly taskQueue: TaskQueue;
   private readonly host: string;
   private readonly systemLogStreams = new Set<http.ServerResponse>();
   private removeProcessHooks?: () => void;
@@ -183,6 +199,16 @@ export class DaemonServer {
           this.systemLogStreams.delete(client);
         }
       }
+    });
+
+    this.taskQueue = new TaskQueue({
+      onChange: (snapshot) => {
+        this.broadcastEvent({
+          type: "queue_update",
+          timestamp: new Date().toISOString(),
+          queue: this.toPublicQueueSnapshot(snapshot),
+        });
+      },
     });
 
     this.envManager = new EnvManager({
@@ -291,6 +317,59 @@ export class DaemonServer {
       projectCount: this.manager.getRegisteredProjects().length,
       serviceCounts: this.manager.getQuickServiceCounts(),
     };
+  }
+
+  public getPublicQueueSnapshot(): TaskQueuePublicSnapshot {
+    return this.toPublicQueueSnapshot(this.taskQueue.snapshot());
+  }
+
+  private toPublicQueueSnapshot(snapshot: ReturnType<TaskQueue["snapshot"]>): TaskQueuePublicSnapshot {
+    const cpuCount = detectCpuCount();
+    return {
+      ...snapshot,
+      cpuCount,
+      recommendedConcurrency: recommendQueueConcurrency(cpuCount),
+    };
+  }
+
+  private detectRequestSource(req: http.IncomingMessage): QueueTaskSource {
+    const raw = req.headers["x-asm-client"];
+    const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
+    if (val === "mcp" || val === "ui") return val;
+    return "api";
+  }
+
+  private async runQueued<T>(
+    req: http.IncomingMessage,
+    kind: QueueTaskKind,
+    projectRoot: string,
+    serviceName: string,
+    run: () => Promise<T>
+  ): Promise<T> {
+    let resolvedRoot = projectRoot;
+    let resolvedName = serviceName;
+    let projectName: string | undefined;
+    let serviceId: string | undefined;
+    try {
+      const ref = await this.manager.resolveServiceRef({ projectRoot, serviceName });
+      resolvedRoot = ref.projectRoot;
+      resolvedName = ref.serviceName;
+      projectName = ref.projectName;
+      serviceId = ref.serviceId;
+    } catch {
+      // keep caller names; the underlying operation will surface a precise error
+    }
+    return this.taskQueue.enqueue(
+      {
+        kind,
+        projectRoot: resolvedRoot,
+        serviceName: resolvedName,
+        projectName,
+        serviceId,
+        source: this.detectRequestSource(req),
+      },
+      run
+    );
   }
 
   private broadcastLogLine(projectRoot: string, serviceName: string, entry: unknown): void {
@@ -440,6 +519,12 @@ export class DaemonServer {
           stats: this.getStats(),
         };
         res.write(`event: daemon_stats\ndata: ${JSON.stringify(initEvent)}\n\n`);
+        const queueEvent: DaemonEvent = {
+          type: "queue_update",
+          timestamp: new Date().toISOString(),
+          queue: this.getPublicQueueSnapshot(),
+        };
+        res.write(`event: queue_update\ndata: ${JSON.stringify(queueEvent)}\n\n`);
         req.once("close", () => {
           this.sseClients.delete(res);
         });
@@ -459,7 +544,12 @@ export class DaemonServer {
       }
 
       if (method === "POST" && pathname === "/api/settings") {
-        const body = await readJsonBody<{ stopDaemonOnUiClose?: unknown; updateRepo?: unknown }>(req);
+        const body = await readJsonBody<{
+          stopDaemonOnUiClose?: unknown;
+          updateRepo?: unknown;
+          queueConcurrency?: unknown;
+          queueMaxSize?: unknown;
+        }>(req);
         if (body.stopDaemonOnUiClose !== undefined && typeof body.stopDaemonOnUiClose !== "boolean") {
           sendJson(res, 400, { error: "stopDaemonOnUiClose must be a boolean" });
           return;
@@ -472,18 +562,91 @@ export class DaemonServer {
           sendJson(res, 400, { error: "updateRepo must be a string or null" });
           return;
         }
-        const patch: { stopDaemonOnUiClose?: boolean; updateRepo?: string | null } = {};
+        if (
+          body.queueConcurrency !== undefined &&
+          (typeof body.queueConcurrency !== "number" || !Number.isFinite(body.queueConcurrency))
+        ) {
+          sendJson(res, 400, { error: "queueConcurrency must be a number" });
+          return;
+        }
+        if (
+          body.queueMaxSize !== undefined &&
+          (typeof body.queueMaxSize !== "number" || !Number.isFinite(body.queueMaxSize))
+        ) {
+          sendJson(res, 400, { error: "queueMaxSize must be a number" });
+          return;
+        }
+        const patch: SettingsPatch = {};
         if (typeof body.stopDaemonOnUiClose === "boolean") patch.stopDaemonOnUiClose = body.stopDaemonOnUiClose;
         if (body.updateRepo !== undefined) patch.updateRepo = body.updateRepo as string | null;
+        if (typeof body.queueConcurrency === "number") patch.queueConcurrency = body.queueConcurrency;
+        if (typeof body.queueMaxSize === "number") patch.queueMaxSize = body.queueMaxSize;
         const updated = toPublicSettings(await updateSettingsFile(this.stateDir, patch));
         if (patch.updateRepo !== undefined) {
           await this.versionManager.setUpdateRepo(patch.updateRepo ?? null);
         }
+        if (patch.queueConcurrency !== undefined || patch.queueMaxSize !== undefined) {
+          this.taskQueue.configure({
+            concurrency: updated.queueConcurrency,
+            queueMaxSize: updated.queueMaxSize,
+          });
+        }
         this.systemLogger.info("daemon", "settings.update", "Application settings updated", {
           changed: Object.keys(patch),
           stopDaemonOnUiClose: updated.stopDaemonOnUiClose,
+          queueConcurrency: updated.queueConcurrency,
+          queueMaxSize: updated.queueMaxSize,
         });
         sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/queue") {
+        sendJson(res, 200, this.getPublicQueueSnapshot());
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/queue/pause") {
+        const body = await readJsonBody<{ paused?: unknown }>(req);
+        if (typeof body.paused !== "boolean") {
+          sendJson(res, 400, { error: "paused must be a boolean" });
+          return;
+        }
+        this.taskQueue.setPaused(body.paused);
+        this.systemLogger.info(
+          "daemon",
+          body.paused ? "queue.pause" : "queue.resume",
+          body.paused ? "Task queue paused" : "Task queue resumed"
+        );
+        sendJson(res, 200, this.getPublicQueueSnapshot());
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/queue/clear") {
+        this.taskQueue.clearRecent();
+        sendJson(res, 200, this.getPublicQueueSnapshot());
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/queue/cancel-all") {
+        const cancelled = this.taskQueue.cancelAllQueued();
+        this.systemLogger.info("daemon", "queue.cancel_all", `Cancelled ${cancelled.length} queued task(s)`, {
+          count: cancelled.length,
+        });
+        sendJson(res, 200, { cancelled: cancelled.length, queue: this.getPublicQueueSnapshot() });
+        return;
+      }
+
+      const queueCancelMatch = /^\/api\/queue\/([^/]+)\/cancel$/.exec(pathname);
+      if (method === "POST" && queueCancelMatch) {
+        const taskId = decodeURIComponent(queueCancelMatch[1]);
+        const cancelled = this.taskQueue.cancel(taskId);
+        if (!cancelled) {
+          sendJson(res, 404, { error: `Queued task "${taskId}" not found or already running` });
+          return;
+        }
+        this.systemLogger.info("daemon", "queue.cancel", `Cancelled queued task ${taskId}`, { taskId });
+        sendJson(res, 200, { task: cancelled, queue: this.getPublicQueueSnapshot() });
         return;
       }
 
@@ -919,7 +1082,9 @@ export class DaemonServer {
           sendJson(res, 400, { error: "projectRoot and serviceName are required" });
           return;
         }
-        const result = await this.manager.startService(body);
+        const result = await this.runQueued(req, "start", body.projectRoot, body.serviceName, () =>
+          this.manager.startService(body)
+        );
         this.logServiceAction("start", body.projectRoot, body.serviceName, result.ready, result.message);
         sendJson(res, 200, result);
         return;
@@ -943,7 +1108,9 @@ export class DaemonServer {
           sendJson(res, 400, { error: "projectRoot and serviceName are required" });
           return;
         }
-        const result = await this.manager.restartService(body);
+        const result = await this.runQueued(req, "restart", body.projectRoot, body.serviceName, () =>
+          this.manager.restartService(body)
+        );
         this.logServiceAction("restart", body.projectRoot, body.serviceName, result.ready, result.message);
         sendJson(res, 200, result);
         return;
@@ -1059,12 +1226,14 @@ export class DaemonServer {
             files?: string[];
           }>(req);
           const target = await resolveTarget(body);
-          const result = await this.manager.compileService({
-            projectRoot: target.projectRoot,
-            serviceName: target.serviceName,
-            mode: body.mode,
-            files: body.files,
-          });
+          const result = await this.runQueued(req, "compile", target.projectRoot, target.serviceName, () =>
+            this.manager.compileService({
+              projectRoot: target.projectRoot,
+              serviceName: target.serviceName,
+              mode: body.mode,
+              files: body.files,
+            })
+          );
           this.systemLogger.log({
             level: result.ok ? "INFO" : "WARN",
             source: "runtime",
@@ -1093,14 +1262,16 @@ export class DaemonServer {
             classes?: string[];
           }>(req);
           const target = await resolveTarget(body);
-          const result = await this.manager.hotReloadService({
-            projectRoot: target.projectRoot,
-            serviceName: target.serviceName,
-            compile: body.compile,
-            mode: body.mode,
-            files: body.files,
-            classes: body.classes,
-          });
+          const result = await this.runQueued(req, "hot_reload", target.projectRoot, target.serviceName, () =>
+            this.manager.hotReloadService({
+              projectRoot: target.projectRoot,
+              serviceName: target.serviceName,
+              compile: body.compile,
+              mode: body.mode,
+              files: body.files,
+              classes: body.classes,
+            })
+          );
           this.systemLogger.log({
             level: result.ok ? "INFO" : "WARN",
             source: "runtime",
@@ -1147,6 +1318,20 @@ export class DaemonServer {
 
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err: unknown) {
+      if (err instanceof TaskQueueFullError) {
+        this.systemLogger.warn("daemon", "queue.full", err.message, {
+          method,
+          path: pathname,
+          queued: err.snapshot.counts.queued,
+          queueMaxSize: err.snapshot.config.queueMaxSize,
+        });
+        sendJson(res, 429, { error: err.message, code: err.code, queue: this.toPublicQueueSnapshot(err.snapshot) });
+        return;
+      }
+      if (err instanceof TaskQueueCancelledError) {
+        sendJson(res, 409, { error: err.message, code: err.code, taskId: err.taskId });
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       this.systemLogger.error("daemon", "http.error", `${method} ${pathname} failed: ${message}`, err, {
         method,
@@ -1318,6 +1503,18 @@ export class DaemonServer {
     await this.manager.loadPersistedProjects();
     this.systemLogger.info("daemon", "projects.loaded", `Loaded ${this.manager.getRegisteredProjects().length} registered project(s)`);
 
+    const settings = toPublicSettings(await readSettingsFile(this.stateDir));
+    this.taskQueue.configure({
+      concurrency: settings.queueConcurrency,
+      queueMaxSize: settings.queueMaxSize,
+    });
+    this.systemLogger.info(
+      "daemon",
+      "queue.ready",
+      `Task queue ready (concurrency=${settings.queueConcurrency}, queueMaxSize=${settings.queueMaxSize})`,
+      { concurrency: settings.queueConcurrency, queueMaxSize: settings.queueMaxSize, cpuCount: detectCpuCount() }
+    );
+
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -1416,6 +1613,7 @@ export class DaemonServer {
     }
     this.logStreams.clear();
 
+    this.taskQueue.dispose();
     await this.manager.shutdownAll();
 
     if (this.server) {

@@ -35,7 +35,7 @@
 - **Java 异常堆栈聚合**：自动把多行 `Exception`、`\tat ...` 和 `Caused by:` 聚合成去重后的异常卡片，统计出现次数并高亮提取底层 `Root Cause`。
 
 ### 4. AI 专属 MCP 能力
-- **10 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health`、`check_environment`、`debug_java_service`、`compile_service` 和 `hot_reload_service`。
+- **12 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health`、`check_environment`、`debug_java_service`、`compile_service`、`hot_reload_service`、`list_task_queue` 和 `cancel_queued_task`。
 - **低 Token 排查**：返回结构化 `errorSummary` 与同名服务消歧提示，便于 AI 自主启停服务与定位根因。
 - **常驻轻量化 Daemon**：MCP 客户端退出或重启时，后台受管微服务保持运行。
 
@@ -51,7 +51,7 @@
 
 ### 7. 软件自身运行日志与审计记录
 - **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.app-services-manager-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从磁盘恢复，重启后日志不丢失。
-- **Agent 调用审计日志**：每次 MCP 工具调用（全部 10 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。
+- **Agent 调用审计日志**：每次 MCP 工具调用（全部 12 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。
 - **桌面 UI 与 Tauri 异常上报**：前端捕获 `window.error`、`unhandledrejection` 以及接口请求失败（非 2xx / 网络错误，带递归保护），Tauri 壳层把启动、Node 解析、Daemon 拉起失败等写入同一系统日志，统一通过 `POST /api/system-logs/report` 汇总。
 - **系统日志查看入口**：桌面端顶栏「系统日志」按钮（有 ERROR 时显示红色计数角标）打开「系统日志与 Agent 调用记录」面板，含「软件运行日志」（来源/级别/关键词筛选、展开堆栈与 Meta、实时更新）与「Agent 调用记录」（工具/状态筛选、耗时与统计）两个标签，支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
 
@@ -68,7 +68,7 @@
 - **侧边栏开关「关闭界面时停止服务」**：位于侧边栏底部版本号上方，用于控制关闭桌面 UI 后 MCP / Daemon 后台服务是否跟随一起关闭；设置持久化到 `<stateDir>/settings.json` 的 `stopDaemonOnUiClose` 字段（默认 `false`，即关闭界面后 Daemon / MCP 服务继续在后台常驻，AI 会话可继续使用）。
 - **Tauri 原生窗口关闭**：开启后，Tauri 桌面壳在窗口/应用退出时读取该设置，向 `POST /api/shutdown` 发送优雅关闭请求（停止所有受管服务并退出 Daemon），失败时仅终止由本窗口拉起的 Daemon 进程，并将处理结果写入系统日志。
 - **浏览器 / `asm-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭；Tauri 内嵌页面不注册该行为，刷新页面不会误停 Daemon。
-- **设置 API**：`GET /api/settings` / `POST /api/settings` 读写设置，合并写入时保留 `settings.json` 中的其他字段（如 `updateRepo`）。
+- **设置 API**：`GET /api/settings` / `POST /api/settings` 读写设置，合并写入时保留 `settings.json` 中的其他字段（如 `updateRepo`、`queueConcurrency`、`queueMaxSize`）。
 
 ### 11. Agent 友好的 Java Debug、混合快速增量编译与标准 HotSwap 热发布
 - **JDWP 回环安全加固**：远程调试默认绑定 `127.0.0.1:<port>`（不再暴露 `*:<port>`），防止无鉴权 JDWP 端口被局域网访问。
@@ -98,6 +98,14 @@
 - **严格样式校验与防注入**：所有颜色值严格校验安全 CSS 颜色格式（`#RGB` / `#RRGGBB` / `#RRGGBBAA` / `rgb()` / `rgba()` / `hsl()` / `hsla()`），字体名自动剥离危险字符，字号（`12~18px`）与圆角（`0~20px`）自动边界限幅，彻底杜绝 CSS 注入。
 - **桌面端实时换肤、微调与导入导出**：顶栏新增「外观」管理弹窗，支持 4 套预设一键切换、主色/背景/面板/文字拾色器、圆角与字号滑块、布局密度切换实时预览，以及 JSON 皮肤文件导出/导入与恢复默认；搭配首屏 `localStorage` 缓存，消除启动黑白闪烁，并完整适配暗/亮色下的日志面板与 Linux WebKitGTK 下拉框可读性。
 - **主题管理 REST API**：提供 `GET /api/theme`、`POST /api/theme`、`POST /api/theme/import` 与 `POST /api/theme/reset`。
+
+### 16. 任务队列与编译/启动负载控制
+- **全局调用队列**：桌面端与 MCP 的 `start` / `restart` / `compile` / `hot_reload` 重负载操作进入同一队列，避免同时编译或启动多个项目时把本机或构建服务器打满；`stop`、健康检查、日志查询不排队，可立即执行以释放负载。
+- **可配置并发与队列容量**：桌面端「任务队列」面板可设置**同时执行数**（默认 2，范围 1~16）与**队列大小**（等待槽，默认 32，范围 1~200），持久化到 `<stateDir>/settings.json` 的 `queueConcurrency` / `queueMaxSize`；面板会显示本机 CPU 核数与建议并发（Maven/Gradle 自身已多核并行，建议保持较低并发）。
+- **同服务串行**：同一服务的重任务即使还有空闲并发槽也会排队执行（避免一边编译一边启动同一模块）。
+- **队列可视化与控制**：顶栏角标与侧边栏摘要展示运行/等待数量；面板支持暂停调度、取消排队任务、清空最近记录；服务卡片显示「排队中 / 执行中」徽标；项目分组提供「全部启动」（走队列）与「全部停止」（立即执行）。
+- **队列满与取消语义**：等待槽满时新提交返回 HTTP `429` / `QUEUE_FULL`；取消排队中的任务会使对应 HTTP/MCP 调用返回 `409` / `QUEUE_CANCELLED`。运行中的任务不能通过取消队列中止（请用停止服务）。
+- **Agent 可观测**：MCP 新增 `list_task_queue` 与 `cancel_queued_task`，AI 在批量启停前可查看队列并取消等待项。
 ---
 
 ## 核心特性
@@ -147,20 +155,22 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 
 ---
 
-## 暴露的 10 个 MCP 工具
+## 暴露的 12 个 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
 | `list_services` | 列出已导入/指定项目下的 Spring Boot 服务、IDEA 配置来源、端口、profiles、状态、PID、调试端口与运行时长 |
-| `start_service` | 启动指定服务（自动应用 IDEA 的 Profile/VM/程序参数/环境变量，支持 `debug`、`buildUpstream`、`timeoutMs`），默认等待就绪 |
+| `start_service` | 启动指定服务（自动应用 IDEA 的 Profile/VM/程序参数/环境变量，支持 `debug`、`buildUpstream`、`timeoutMs`），默认等待就绪；受任务队列并发限制 |
 | `stop_service` | 按进程树安全停止受管服务（拒绝停止外部进程） |
 | `restart_service` | 安全重启受管服务 |
 | `get_logs` | 按条件检索日志（`lines`、`level`、`keyword`、`startupOnly`、`errorsOnly`），同时返回结构化 `errorSummary` 异常摘要 |
 | `check_health` | 检查进程存活、TCP 端口监听与 Actuator `/health`（或前端服务 HTTP 根路径）状态 |
 | `check_environment` | 探测本机 JDK / Maven / Gradle / Node / 包管理器、镜像源配置与各项目依赖缺失/版本不匹配诊断 |
 | `debug_java_service` | 按需附着 Arthas MCP 执行安全限流 Java 诊断（`status`/`attach`/`detach`/`watch`/`trace`/`stack`/`thread`/`ognl`/`jad`/`sc`/`sm`/`list_tools`），空闲自动断开 |
-| `compile_service` | Java 混合快速增量编译（`javac-fast` → `mvnd`/`mvn` 或 Gradle 增量编译），返回结构化编译错误与新生成的 `.class` 列表 |
-| `hot_reload_service` | 增量编译并热发布 Java 类（JDWP `RedefineClasses` 优先，无 JDWP 时回退 Arthas `retransform`；结构性变更返回 `requiresRestart: true`） |
+| `compile_service` | Java 混合快速增量编译（`javac-fast` → `mvnd`/`mvn` 或 Gradle 增量编译），返回结构化编译错误与新生成的 `.class` 列表；受任务队列并发限制 |
+| `hot_reload_service` | 增量编译并热发布 Java 类（JDWP `RedefineClasses` 优先，无 JDWP 时回退 Arthas `retransform`；结构性变更返回 `requiresRestart: true`）；受任务队列并发限制 |
+| `list_task_queue` | 查看编译/启动任务队列（并发、容量、暂停状态、运行中/排队中/最近完成） |
+| `cancel_queued_task` | 取消排队中的任务（可省略 `taskId` 以取消全部等待项；运行中的任务请用 `stop_service`） |
 
 ---
 
@@ -176,8 +186,13 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `GET /api/health`（别名 `GET /ping`） | Daemon 存活检查：返回 `ok`、PID、监听地址与端口、版本与运行时长 |
 | `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果 |
 | `POST /api/version/repo` | 保存用于检测更新的 GitHub `owner/repo` 至 `~/.app-services-manager-mcp/settings.json` |
-| `GET /api/settings` | 读取应用设置 `{ stopDaemonOnUiClose: boolean, updateRepo?: string }`（`stopDaemonOnUiClose` 默认 `false`） |
-| `POST /api/settings` | 合并保存应用设置（`{ stopDaemonOnUiClose?: boolean, updateRepo?: string }`）至 `<stateDir>/settings.json`，不影响其他字段 |
+| `GET /api/settings` | 读取应用设置 `{ stopDaemonOnUiClose, updateRepo?, queueConcurrency, queueMaxSize }`（`stopDaemonOnUiClose` 默认 `false`，队列默认并发 2 / 容量 32） |
+| `POST /api/settings` | 合并保存应用设置（含 `queueConcurrency` 1~16、`queueMaxSize` 1~200）至 `<stateDir>/settings.json`，不影响其他字段 |
+| `GET /api/queue` | 任务队列快照（配置、CPU 核数、建议并发、运行中/排队中/最近完成） |
+| `POST /api/queue/pause` | `{ paused: boolean }` 暂停或恢复调度（不持久化；运行中任务不受影响） |
+| `POST /api/queue/:id/cancel` | 取消一个排队中的任务 |
+| `POST /api/queue/cancel-all` | 取消全部排队中的任务 |
+| `POST /api/queue/clear` | 清空最近完成记录 |
 | `POST /api/shutdown`（兼容 `POST /shutdown`） | 停止所有受管服务并退出 Daemon；同时接受 `application/json` 与 `text/plain` 请求体（支持 `navigator.sendBeacon`） |
 | `GET /api/system-logs` | 查询软件运行日志（支持 `source` / `level` / `keyword` / `limit`），返回 ERROR 计数与磁盘统计（`bytes` / `files`） |
 | `GET /api/system-logs/agent-calls` | 查询 Agent/MCP 工具调用审计记录（支持 `tool` / `status=ok\|error` / `keyword` / `limit`），返回 `total` / `errors` / `avgDurationMs` 统计 |

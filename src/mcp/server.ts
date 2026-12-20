@@ -242,7 +242,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 2. start_service
   server.tool(
     "start_service",
-    "Start a local application service (Spring Boot, frontend dev server, etc.) managed by the persistent daemon. Waits for startup readiness by default, detects port conflicts with external processes, and optionally enables JDWP debug or upstream Maven build.",
+    "Start a local application service (Spring Boot, frontend dev server, etc.) managed by the persistent daemon. Waits in the Daemon task queue (desktop-configured concurrency / queue size; see list_task_queue). Waits for startup readiness by default, detects port conflicts with external processes, and optionally enables JDWP debug or upstream Maven build.",
     {
       serviceName: z
         .string()
@@ -724,6 +724,53 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           files: args.files,
           classes: args.classes,
         });
+        return formatJsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 11. list_task_queue — inspect the heavy-task call queue (start/restart/compile/hot_reload)
+  server.tool(
+    "list_task_queue",
+    "List the Daemon call queue used to limit concurrent compile/start load. Returns concurrency, queue capacity, paused flag, running/queued tasks and recent history. start_service, restart_service, compile_service and hot_reload_service all wait in this queue.",
+    {
+      includeRecent: z
+        .boolean()
+        .optional()
+        .describe("Include recently finished tasks (default true). Set false for a compact snapshot."),
+    },
+    async (args) => {
+      try {
+        const queue = await client.getTaskQueue();
+        if (args.includeRecent === false) {
+          return formatJsonResult({ ...queue, recent: [] });
+        }
+        return formatJsonResult(queue);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 12. cancel_queued_task — cancel a waiting (not yet running) queue item
+  server.tool(
+    "cancel_queued_task",
+    "Cancel a waiting task in the compile/start call queue. Running tasks cannot be cancelled this way (use stop_service). Omit taskId to cancel every waiting task.",
+    {
+      taskId: z
+        .string()
+        .optional()
+        .describe("Queue task id from list_task_queue. Omit to cancel all waiting tasks."),
+    },
+    async (args) => {
+      try {
+        if (!args.taskId) {
+          const result = await client.cancelAllQueuedTasks();
+          return formatJsonResult(result);
+        }
+        const result = await client.cancelQueuedTask(args.taskId);
         return formatJsonResult(result);
       } catch (err) {
         return formatErrorResult(err);

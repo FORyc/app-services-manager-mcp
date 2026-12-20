@@ -15,6 +15,7 @@ export * from "./runtime/fsBrowser.js";
 export * from "./runtime/processTree.js";
 export * from "./runtime/processScanner.js";
 export * from "./runtime/serviceManager.js";
+export * from "./runtime/taskQueue.js";
 export * from "./daemon/server.js";
 export * from "./daemon/client.js";
 export * from "./mcp/server.js";

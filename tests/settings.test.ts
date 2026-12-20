@@ -46,8 +46,14 @@ describe("UI close / stop Daemon setting", () => {
     const base = await startDaemon(stateDir);
     const res = await fetch(base + "/api/settings");
     expect(res.status).toBe(200);
-    const json = (await res.json()) as { stopDaemonOnUiClose: boolean };
+    const json = (await res.json()) as {
+      stopDaemonOnUiClose: boolean;
+      queueConcurrency: number;
+      queueMaxSize: number;
+    };
     expect(json.stopDaemonOnUiClose).toBe(false);
+    expect(json.queueConcurrency).toBe(2);
+    expect(json.queueMaxSize).toBe(32);
   });
 
   it("POST /api/settings persists stopDaemonOnUiClose without clobbering updateRepo", async () => {
@@ -59,7 +65,12 @@ describe("UI close / stop Daemon setting", () => {
     const base = await startDaemon(stateDir);
 
     const before = (await (await fetch(base + "/api/settings")).json()) as Record<string, unknown>;
-    expect(before).toEqual({ stopDaemonOnUiClose: false, updateRepo: "owner/repo" });
+    expect(before).toEqual({
+      stopDaemonOnUiClose: false,
+      updateRepo: "owner/repo",
+      queueConcurrency: 2,
+      queueMaxSize: 32,
+    });
 
     const res = await fetch(base + "/api/settings", {
       method: "POST",
@@ -67,7 +78,12 @@ describe("UI close / stop Daemon setting", () => {
       body: JSON.stringify({ stopDaemonOnUiClose: true }),
     });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ stopDaemonOnUiClose: true, updateRepo: "owner/repo" });
+    expect(await res.json()).toEqual({
+      stopDaemonOnUiClose: true,
+      updateRepo: "owner/repo",
+      queueConcurrency: 2,
+      queueMaxSize: 32,
+    });
 
     const onDisk = await readSettings(stateDir);
     expect(onDisk.stopDaemonOnUiClose).toBe(true);

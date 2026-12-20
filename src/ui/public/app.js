@@ -13,6 +13,7 @@ const state = {
   browseCurrent: null,
   busyKeys: new Set(),
   collapsedProjects: new Set(),
+  queue: null,
 };
 
 const STATUS_LABELS = {
@@ -50,10 +51,53 @@ function formatUptime(sec) {
 }
 
 async function api(url, options) {
-  const res = await fetch(url, options);
+  const headers = new Headers(options && options.headers);
+  if (!headers.has("x-asm-client")) headers.set("x-asm-client", "ui");
+  const res = await fetch(url, { ...(options || {}), headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
   return data;
+}
+
+const QUEUE_KIND_LABELS = {
+  start: "启动",
+  restart: "重启",
+  compile: "编译",
+  hot_reload: "热发布",
+};
+
+function findQueueTaskForService(projectRoot, serviceName) {
+  const q = state.queue;
+  if (!q) return null;
+  const match = (t) => t.projectRoot === projectRoot && t.serviceName === serviceName;
+  return (q.running || []).find(match) || (q.queued || []).find(match) || null;
+}
+
+function renderQueueChrome() {
+  const q = state.queue;
+  const running = q ? q.counts.running : 0;
+  const queued = q ? q.counts.queued : 0;
+  const active = running + queued;
+  const badge = document.getElementById("queueBadge");
+  if (badge) {
+    badge.textContent = String(active);
+    badge.classList.toggle("hidden", active <= 0);
+  }
+  const countEl = document.getElementById("queueSidebarCount");
+  if (countEl) {
+    const cap = q ? q.config.queueMaxSize : 32;
+    countEl.textContent = queued + "/" + cap;
+  }
+  const hint = document.getElementById("queueSidebarHint");
+  if (hint) {
+    const conc = q ? q.config.concurrency : 2;
+    const paused = q && q.config.paused;
+    hint.textContent = paused
+      ? conc + " 并发 · 已暂停 · 等待 " + queued + " · 运行 " + running
+      : conc + " 并发 · 等待 " + queued + " · 运行 " + running;
+  }
+  const card = document.getElementById("btnOpenQueueSidebar");
+  if (card) card.classList.toggle("is-paused", Boolean(q && q.config.paused));
 }
 
 async function refreshAll() {
@@ -234,6 +278,14 @@ function renderServiceCard(svc) {
               ${ideaBadge}
               ${envReqBadge}
               ${warnBadges}
+              ${
+                (() => {
+                  const qt = findQueueTaskForService(svc.projectRoot, svc.name);
+                  if (!qt) return "";
+                  const label = qt.status === "running" ? "执行中" : "排队中";
+                  return `<span class="badge badge-queue">${label} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`;
+                })()
+              }
               <span class="badge mono">${escapeHtml(svc.modulePath)}</span>
             </div>
             <span class="status-pill status-${svc.status}">
@@ -315,6 +367,8 @@ function renderProjectGroup(project, services) {
           <span class="pill-count ${running > 0 ? "pill-running" : ""}">${running} / ${total} 运行中</span>
         </div>
         <div class="project-group-actions">
+          <button class="btn btn-xs btn-success" data-action="start-all" data-root="${escapeHtml(project.path)}" title="将已停止服务按队列并发逐个启动">全部启动</button>
+          <button class="btn btn-xs btn-ghost" data-action="stop-all" data-root="${escapeHtml(project.path)}" title="立即停止本项目受管运行中的服务（不排队）">全部停止</button>
           <button class="btn btn-xs btn-ghost" data-rescan="${escapeHtml(project.path)}">重新扫描</button>
           <button class="btn btn-xs btn-ghost danger-text" data-remove="${escapeHtml(project.path)}">移除项目</button>
         </div>
@@ -370,7 +424,67 @@ function renderServices() {
   container.innerHTML = visible.map((g) => renderProjectGroup(g.project, g.svcs)).join("");
 }
 
+async function handleProjectBatchAction(action, projectRoot) {
+  const svcs = state.services.filter((s) => s.projectRoot === projectRoot);
+  if (action === "start-all") {
+    const targets = svcs.filter((s) => s.status === "stopped" || s.status === "failed");
+    if (targets.length === 0) {
+      showToast("没有可启动的已停止服务");
+      return;
+    }
+    for (const s of targets) state.busyKeys.add(s.projectRoot + "::" + s.name);
+    renderServices();
+    const conc = state.queue && state.queue.config ? state.queue.config.concurrency : 2;
+    showToast(`已将 ${targets.length} 个服务提交到任务队列（并发 ${conc}）`);
+    const results = await Promise.allSettled(
+      targets.map((s) => {
+        const key = s.projectRoot + "::" + s.name;
+        const profEl = document.querySelector(`[data-profile-for="${CSS.escape(key)}"]`);
+        const profile = profEl && profEl.value ? profEl.value : undefined;
+        return api("/services/start", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectRoot: s.projectRoot, serviceName: s.name, profile }),
+        });
+      })
+    );
+    for (const s of targets) state.busyKeys.delete(s.projectRoot + "::" + s.name);
+    const failed = results.filter((r) => r.status === "rejected").length;
+    const unready = results.filter(
+      (r) => r.status === "fulfilled" && r.value && r.value.ready === false
+    ).length;
+    if (failed) showToast(`队列提交完成：${failed} 个被拒绝或失败`, 4500);
+    else if (unready) showToast(`启动完成：${unready} 个未就绪，请查看日志`, 4500);
+    else showToast(`已完成 ${targets.length} 个启动任务`, 3500);
+    await refreshAll();
+    return;
+  }
+  if (action === "stop-all") {
+    const targets = svcs.filter((s) => s.status === "running" || s.status === "starting");
+    if (targets.length === 0) {
+      showToast("没有可停止的受管服务");
+      return;
+    }
+    const results = await Promise.allSettled(
+      targets.map((s) =>
+        api("/services/stop", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectRoot: s.projectRoot, serviceName: s.name }),
+        })
+      )
+    );
+    const failed = results.filter((r) => r.status === "rejected").length;
+    showToast(failed ? `已停止部分服务（${failed} 个失败）` : `已停止 ${targets.length} 个服务`);
+    await refreshAll();
+  }
+}
+
 async function handleServiceAction(action, projectRoot, serviceName) {
+  if (action === "start-all" || action === "stop-all") {
+    await handleProjectBatchAction(action, projectRoot);
+    return;
+  }
   const key = projectRoot + "::" + serviceName;
   const profEl = document.querySelector(`[data-profile-for="${CSS.escape(key)}"]`);
   const profile = profEl && profEl.value ? profEl.value : undefined;
@@ -805,6 +919,17 @@ function connectSse() {
   es.onerror = () => {
     dot.className = "dot dot-offline";
   };
+  es.addEventListener("queue_update", (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (data.queue) {
+        state.queue = data.queue;
+        renderQueueChrome();
+        if (typeof window.__renderQueueModal === "function") window.__renderQueueModal();
+        renderServices();
+      }
+    } catch {}
+  });
   es.addEventListener("env_install_job", (ev) => {
     try {
       const data = JSON.parse(ev.data);
@@ -2220,6 +2345,7 @@ async function saveStopDaemonOnUiClose(checked) {
     input.addEventListener("change", () => void saveStopDaemonOnUiClose(input.checked));
   }
   void loadAppSettings();
+  void loadQueueSnapshot();
 
   // Browser / "spring-mcp ui" mode only: inside Tauri the native shell (main.rs)
   // handles window close, so reloading the webview never stops the Daemon.
@@ -2241,6 +2367,244 @@ async function saveStopDaemonOnUiClose(checked) {
       // ignore
     }
   });
+})();
+
+async function loadQueueSnapshot() {
+  try {
+    state.queue = await api("/api/queue");
+    renderQueueChrome();
+    if (typeof window.__renderQueueModal === "function") window.__renderQueueModal();
+  } catch (e) {
+    console.warn("[queue] failed to load", e);
+  }
+}
+
+// ===== Task Queue / Load Control Modal =====
+(function initQueueModal() {
+  const modal = document.getElementById("queueModal");
+  const btnOpen = document.getElementById("btnOpenQueue");
+  const btnOpenSidebar = document.getElementById("btnOpenQueueSidebar");
+  const btnClose = document.getElementById("btnCloseQueue");
+  const btnSave = document.getElementById("btnSaveQueueConfig");
+  const btnRecommend = document.getElementById("btnApplyRecommendedQueue");
+  const btnPause = document.getElementById("btnToggleQueuePause");
+  const btnCancelAll = document.getElementById("btnCancelAllQueued");
+  const btnClearRecent = document.getElementById("btnClearQueueRecent");
+  const concRange = document.getElementById("queueConcurrencyRange");
+  const sizeRange = document.getElementById("queueMaxSizeRange");
+  const concVal = document.getElementById("queueConcurrencyVal");
+  const sizeVal = document.getElementById("queueMaxSizeVal");
+  const cpuHint = document.getElementById("queueCpuHint");
+  const metaHint = document.getElementById("queueMetaHint");
+  const activeList = document.getElementById("queueActiveList");
+  const recentList = document.getElementById("queueRecentList");
+  if (!modal || !btnOpen) return;
+
+  const KIND = QUEUE_KIND_LABELS;
+  const STATUS = {
+    queued: "排队中",
+    running: "执行中",
+    succeeded: "成功",
+    failed: "失败",
+    cancelled: "已取消",
+    rejected: "已拒绝",
+  };
+  const SOURCE = { ui: "桌面端", mcp: "MCP / Agent", api: "API" };
+
+  function syncSlidersFromQueue() {
+    const q = state.queue;
+    if (!q) return;
+    if (concRange) concRange.value = String(q.config.concurrency);
+    if (sizeRange) sizeRange.value = String(q.config.queueMaxSize);
+    if (concVal) concVal.textContent = String(q.config.concurrency);
+    if (sizeVal) sizeVal.textContent = String(q.config.queueMaxSize);
+    if (cpuHint) {
+      cpuHint.textContent =
+        "本机 CPU " +
+        q.cpuCount +
+        " 核，建议并发 " +
+        q.recommendedConcurrency +
+        "。Maven / Gradle 自身已多核并行，并发过大容易把本机或构建服务器打满。";
+    }
+    if (metaHint) {
+      metaHint.textContent = q.config.paused
+        ? "已暂停调度 · 等待中的任务不会开始执行"
+        : "并发限制编译 / 启动 / 重启 / 热发布";
+    }
+    if (btnPause) btnPause.textContent = q.config.paused ? "恢复调度" : "暂停调度";
+  }
+
+  function renderTask(task, canCancel) {
+    const sid = task.serviceId || task.serviceName;
+    const kind = KIND[task.kind] || task.kind;
+    const pos = task.position ? " · 第 " + task.position + " 位" : "";
+    const dur = task.durationMs != null ? " · " + task.durationMs + "ms" : "";
+    const msg = task.error || task.message || "";
+    return (
+      '<div class="queue-item status-' +
+      escapeHtml(task.status) +
+      '">' +
+      '<div class="queue-item-main">' +
+      '<div class="queue-item-title">' +
+      escapeHtml(kind) +
+      " · " +
+      escapeHtml(sid) +
+      "</div>" +
+      '<div class="queue-item-meta mono">' +
+      escapeHtml(SOURCE[task.source] || task.source) +
+      pos +
+      dur +
+      "</div>" +
+      (msg ? '<div class="queue-item-msg">' + escapeHtml(msg) + "</div>" : "") +
+      "</div>" +
+      '<div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">' +
+      '<span class="queue-status-pill">' +
+      escapeHtml(STATUS[task.status] || task.status) +
+      "</span>" +
+      (canCancel
+        ? '<button class="btn btn-xs btn-ghost danger-text" data-cancel-task="' +
+          escapeHtml(task.id) +
+          '">取消</button>'
+        : "") +
+      "</div></div>"
+    );
+  }
+
+  function renderModal() {
+    const q = state.queue;
+    renderQueueChrome();
+    syncSlidersFromQueue();
+    if (!q) {
+      if (activeList) activeList.innerHTML = '<div class="queue-empty">正在加载队列…</div>';
+      return;
+    }
+    const active = [...(q.running || []), ...(q.queued || [])];
+    if (activeList) {
+      activeList.innerHTML = active.length
+        ? active.map((t) => renderTask(t, t.status === "queued")).join("")
+        : '<div class="queue-empty">当前没有运行或排队中的任务</div>';
+    }
+    if (recentList) {
+      const recent = q.recent || [];
+      recentList.innerHTML = recent.length
+        ? recent.map((t) => renderTask(t, false)).join("")
+        : '<div class="queue-empty">暂无最近完成记录</div>';
+    }
+  }
+
+  window.__renderQueueModal = renderModal;
+
+  function openModal() {
+    modal.classList.remove("hidden");
+    void loadQueueSnapshot();
+  }
+  function closeModal() {
+    modal.classList.add("hidden");
+  }
+
+  btnOpen.addEventListener("click", openModal);
+  if (btnOpenSidebar) btnOpenSidebar.addEventListener("click", openModal);
+  if (btnClose) btnClose.addEventListener("click", closeModal);
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) closeModal();
+  });
+
+  if (concRange) {
+    concRange.addEventListener("input", () => {
+      if (concVal) concVal.textContent = concRange.value;
+    });
+  }
+  if (sizeRange) {
+    sizeRange.addEventListener("input", () => {
+      if (sizeVal) sizeVal.textContent = sizeRange.value;
+    });
+  }
+
+  if (btnRecommend) {
+    btnRecommend.addEventListener("click", () => {
+      const rec = state.queue ? state.queue.recommendedConcurrency : 2;
+      if (concRange) concRange.value = String(rec);
+      if (concVal) concVal.textContent = String(rec);
+    });
+  }
+
+  if (btnSave) {
+    btnSave.addEventListener("click", async () => {
+      try {
+        const data = await api("/api/settings", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            queueConcurrency: Number(concRange && concRange.value),
+            queueMaxSize: Number(sizeRange && sizeRange.value),
+          }),
+        });
+        showToast(
+          "已保存：同时执行 " + data.queueConcurrency + " · 队列容量 " + data.queueMaxSize
+        );
+        await loadQueueSnapshot();
+      } catch (e) {
+        showToast("保存队列配置失败: " + e.message);
+      }
+    });
+  }
+
+  if (btnPause) {
+    btnPause.addEventListener("click", async () => {
+      const paused = !(state.queue && state.queue.config && state.queue.config.paused);
+      try {
+        state.queue = await api("/api/queue/pause", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ paused }),
+        });
+        renderModal();
+        showToast(paused ? "已暂停队列调度" : "已恢复队列调度");
+      } catch (e) {
+        showToast("切换暂停失败: " + e.message);
+      }
+    });
+  }
+
+  if (btnCancelAll) {
+    btnCancelAll.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/queue/cancel-all", { method: "POST" });
+        showToast("已取消 " + (res.cancelled || 0) + " 个排队任务");
+        if (res.queue) state.queue = res.queue;
+        renderModal();
+      } catch (e) {
+        showToast("取消失败: " + e.message);
+      }
+    });
+  }
+
+  if (btnClearRecent) {
+    btnClearRecent.addEventListener("click", async () => {
+      try {
+        state.queue = await api("/api/queue/clear", { method: "POST" });
+        renderModal();
+      } catch (e) {
+        showToast("清空失败: " + e.message);
+      }
+    });
+  }
+
+  if (activeList) {
+    activeList.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-cancel-task]");
+      if (!btn) return;
+      const id = btn.getAttribute("data-cancel-task");
+      try {
+        const res = await api("/api/queue/" + encodeURIComponent(id) + "/cancel", { method: "POST" });
+        if (res.queue) state.queue = res.queue;
+        renderModal();
+        showToast("已取消排队任务");
+      } catch (err) {
+        showToast("取消失败: " + err.message);
+      }
+    });
+  }
 })();
 
 // ===== Plugin Manager Modal =====

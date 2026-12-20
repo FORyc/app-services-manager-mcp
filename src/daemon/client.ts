@@ -22,6 +22,8 @@ import type {
   CompileServiceResult,
   HotReloadServiceOptions,
   HotReloadServiceResult,
+  TaskQueuePublicSnapshot,
+  QueueTask,
 } from "../types.js";
 import {
   DEFAULT_DAEMON_HOST,
@@ -174,7 +176,10 @@ export class DaemonClient {
     await this.ensureDaemonRunning();
     const res = await fetch(`${this.baseUrl}${endpoint}`, {
       method,
-      headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+      headers: {
+        "x-asm-client": "mcp",
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const data = (await res.json()) as T & { error?: string };
@@ -289,6 +294,25 @@ export class DaemonClient {
   ): Promise<HotReloadServiceResult> {
     const id = encodeURIComponent(serviceIdOrName);
     return this.requestJson<HotReloadServiceResult>("POST", `/api/services/${id}/hot-reload`, options);
+  }
+
+  public async getTaskQueue(): Promise<TaskQueuePublicSnapshot> {
+    return this.requestJson<TaskQueuePublicSnapshot>("GET", "/api/queue");
+  }
+
+  public async cancelQueuedTask(taskId: string): Promise<{ task: QueueTask; queue: TaskQueuePublicSnapshot }> {
+    const id = encodeURIComponent(taskId);
+    return this.requestJson<{ task: QueueTask; queue: TaskQueuePublicSnapshot }>(
+      "POST",
+      `/api/queue/${id}/cancel`
+    );
+  }
+
+  public async cancelAllQueuedTasks(): Promise<{ cancelled: number; queue: TaskQueuePublicSnapshot }> {
+    return this.requestJson<{ cancelled: number; queue: TaskQueuePublicSnapshot }>(
+      "POST",
+      "/api/queue/cancel-all"
+    );
   }
 
   public async listPluginMcpTools(): Promise<
