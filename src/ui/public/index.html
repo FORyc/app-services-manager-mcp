@@ -6,6 +6,33 @@
   <title>App Services Manager MCP — 多语言本地服务控制台</title>
   <link rel="icon" type="image/png" href="/favicon.png" />
   <link rel="stylesheet" href="/styles.css" />
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem("asm_active_theme_v1");
+        if (!raw) return;
+        var t = JSON.parse(raw);
+        if (!t || !t.colors) return;
+        var r = document.documentElement;
+        if (t.colorScheme === "light" || t.colorScheme === "dark") {
+          r.dataset.colorScheme = t.colorScheme;
+          r.style.colorScheme = t.colorScheme;
+        }
+        var c = t.colors;
+        if (c.bg) r.style.setProperty("--bg", c.bg);
+        if (c.bgElevated) r.style.setProperty("--bg-elevated", c.bgElevated);
+        if (c.panel) r.style.setProperty("--panel", c.panel);
+        if (c.border) r.style.setProperty("--border", c.border);
+        if (c.text) r.style.setProperty("--text", c.text);
+        if (c.textMuted) r.style.setProperty("--text-muted", c.textMuted);
+        if (c.accent) r.style.setProperty("--accent", c.accent);
+        if (c.accentHover) r.style.setProperty("--accent-hover", c.accentHover);
+        if (c.success) r.style.setProperty("--success", c.success);
+        if (c.warning) r.style.setProperty("--warning", c.warning);
+        if (c.danger) r.style.setProperty("--danger", c.danger);
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <div class="app-shell">
@@ -59,6 +86,7 @@
           <span class="view-subtitle mono" id="viewSubtitle"></span>
         </div>
         <div class="topbar-actions">
+          <button class="btn btn-ghost" id="btnOpenTheme" title="切换内置皮肤、微调样式或导入/导出主题配置">外观</button>
           <button class="btn btn-ghost" id="btnOpenPlugins" title="查看与管理内置及第三方扩展插件">插件</button>
           <button class="btn btn-ghost syslogs-btn" id="btnOpenEnv" title="查看本机 JDK / Maven / Node 运行环境与依赖诊断">
             运行环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
@@ -365,6 +393,98 @@
     </div>
   </div>
 
+
+
+  <!-- Theme / Skin Manager Modal -->
+  <div class="modal-backdrop hidden" id="themeModal">
+    <div class="modal theme-modal">
+      <div class="modal-header">
+        <div class="syslogs-title">
+          <h2>外观与皮肤</h2>
+          <span class="log-meta mono" id="themePathHint">~/.app-services-manager-mcp/theme.json</span>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btnCloseTheme">✕</button>
+      </div>
+      <div class="modal-body theme-body">
+        <div>
+          <div class="theme-section-title">内置预设皮肤（点击实时切换）</div>
+          <div class="theme-presets-grid" id="themePresetsGrid"></div>
+        </div>
+
+        <div>
+          <div class="theme-section-title">样式微调（实时预览，点击下方「保存皮肤」持久化）</div>
+          <div class="theme-controls-grid">
+            <div class="theme-control-item">
+              <label for="themeColorAccent">主色调 (accent)</label>
+              <div class="theme-color-row">
+                <input type="color" id="themeColorAccent" />
+                <span class="mono" id="themeColorAccentVal" style="font-size:11px;"></span>
+              </div>
+            </div>
+            <div class="theme-control-item">
+              <label for="themeColorBg">页面背景 (bg)</label>
+              <div class="theme-color-row">
+                <input type="color" id="themeColorBg" />
+                <span class="mono" id="themeColorBgVal" style="font-size:11px;"></span>
+              </div>
+            </div>
+            <div class="theme-control-item">
+              <label for="themeColorPanel">面板表面 (panel)</label>
+              <div class="theme-color-row">
+                <input type="color" id="themeColorPanel" />
+                <span class="mono" id="themeColorPanelVal" style="font-size:11px;"></span>
+              </div>
+            </div>
+            <div class="theme-control-item">
+              <label for="themeColorText">主文字色 (text)</label>
+              <div class="theme-color-row">
+                <input type="color" id="themeColorText" />
+                <span class="mono" id="themeColorTextVal" style="font-size:11px;"></span>
+              </div>
+            </div>
+            <div class="theme-control-item">
+              <label for="themeRadiusRange">圆角大小 (<span id="themeRadiusVal">10</span>px)</label>
+              <input type="range" id="themeRadiusRange" min="0" max="20" step="1" value="10" />
+            </div>
+            <div class="theme-control-item">
+              <label for="themeFontSizeRange">基础字号 (<span id="themeFontSizeVal">13</span>px)</label>
+              <input type="range" id="themeFontSizeRange" min="12" max="18" step="1" value="13" />
+            </div>
+            <div class="theme-control-item" style="grid-column: span 2;">
+              <label>布局密度</label>
+              <div class="theme-density-group" id="themeDensityGroup">
+                <button type="button" class="theme-density-btn" data-density="compact">紧凑</button>
+                <button type="button" class="theme-density-btn" data-density="comfortable">标准</button>
+                <button type="button" class="theme-density-btn" data-density="spacious">宽松</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="theme-import-box hidden" id="themeImportBox">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="theme-section-title" style="margin:0;">粘贴皮肤 JSON 或选择 .json 文件</span>
+            <button class="btn btn-xs btn-ghost" id="btnChooseThemeFile">选择本地 .json 文件</button>
+            <input type="file" id="themeFileInput" accept=".json,application/json" class="hidden" />
+          </div>
+          <textarea class="mono" id="themeImportTextarea" placeholder='{"schemaVersion": 1, "theme": { ... }}'></textarea>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button class="btn btn-xs btn-ghost" id="btnCancelImportTheme">取消</button>
+            <button class="btn btn-xs btn-primary" id="btnConfirmImportTheme">确认导入</button>
+          </div>
+        </div>
+
+        <div class="theme-actions-bar">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-xs btn-secondary" id="btnExportTheme">导出 JSON</button>
+            <button class="btn btn-xs btn-secondary" id="btnToggleImportTheme">导入 JSON</button>
+            <button class="btn btn-xs btn-ghost" id="btnResetTheme">恢复默认</button>
+          </div>
+          <button class="btn btn-sm btn-primary" id="btnSaveTheme">保存皮肤</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Plugin Manager Modal -->
   <div class="modal-backdrop hidden" id="pluginsModal">

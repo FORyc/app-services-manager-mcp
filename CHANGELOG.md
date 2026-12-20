@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+- **软件皮肤与界面样式配置化管理（TODO #10）**：
+  - 新增 `ThemeManager`（`src/runtime/themeManager.ts`）与皮肤类型定义（`src/types.ts`），内置 4 套皮肤预设（`dark-default` 深邃暗黑、`light-clean` 清爽亮白、`nord-slate` 北欧灰蓝、`midnight-emerald` 极夜翠绿），持久化至 `<stateDir>/theme.json`，并内置严格的 CSS 颜色安全校验、字体净化与字号/圆角范围限幅。
+  - Daemon 新增 `GET /api/theme`、`POST /api/theme`、`POST /api/theme/import` 与 `POST /api/theme/reset` 接口。
+  - 桌面端升级全量 CSS 变量与 `data-color-scheme="dark" | "light"` 双色模式适配（含日志面板与 Linux WebKitGTK `<select>` 清晰可读），顶栏新增「外观」按钮与「外观与皮肤」弹窗，支持预设切换、实时样式微调、JSON 导入导出、恢复默认以及 `localStorage` 首屏无闪烁预渲染；新增跨平台测试 `tests/themeManager.test.ts`。
+
 - **功能插件化架构（TODO #9）**：
   - 新增轻量级零依赖插件核心 `src/plugins/types.ts` 与 `src/plugins/pluginManager.ts`，支持 `AppPlugin` / `PluginContext` 自动 disposer 清理、生命周期钩子（`beforeServiceStart` / `afterServiceStart` / `serviceReady` / `serviceStop` / `logError`）、动态 MCP 工具同步、状态与配置持久化（`<stateDir>/plugins.json`）以及基于 `pathToFileURL` 的外部 `.mjs/.js` 插件跨平台错误隔离加载。
   - 将核心内置能力封装为 3 个内置插件（`builtin-java`、`builtin-frontend`、`builtin-java-devtools`），并提供 `createDefaultPluginManager` 工厂方法，保持 100% 向后兼容。

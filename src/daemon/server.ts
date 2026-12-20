@@ -20,6 +20,7 @@ import { ServiceLogStore } from "../runtime/logStore.js";
 import { VersionManager } from "../runtime/versionManager.js";
 import { readSettingsFile, toPublicSettings, updateSettingsFile } from "../runtime/settingsStore.js";
 import { EnvManager } from "../runtime/envManager.js";
+import { ThemeManager } from "../runtime/themeManager.js";
 import { createDefaultLanguageRegistry, LanguageAdapterRegistry } from "../languages/registry.js";
 import { PluginManager } from "../plugins/pluginManager.js";
 import { javaBuiltinPlugin, frontendBuiltinPlugin, javaDevtoolsBuiltinPlugin } from "../plugins/builtins/index.js";
@@ -117,6 +118,7 @@ export class DaemonServer {
   public readonly logStore: ServiceLogStore;
   public readonly versionManager: VersionManager;
   public readonly envManager: EnvManager;
+  public readonly themeManager: ThemeManager;
   public readonly systemLogger: SystemLogger;
   private readonly host: string;
   private readonly systemLogStreams = new Set<http.ServerResponse>();
@@ -160,6 +162,11 @@ export class DaemonServer {
     this.versionManager = new VersionManager({
       stateDir: this.stateDir,
       persistSettings: persistProjects,
+    });
+
+    this.themeManager = new ThemeManager({
+      stateDir: this.stateDir,
+      persist: persistProjects,
     });
 
     const persistSystemLogs =
@@ -560,6 +567,63 @@ export class DaemonServer {
       if (method === "GET" && pathname === "/api/languages") {
         sendJson(res, 200, {
           languages: this.manager.getLanguageRegistry().listMetadata(),
+        });
+        return;
+      }
+
+
+      // Config-Based Theme / Skin API
+      if (method === "GET" && pathname === "/api/theme") {
+        const activeTheme = await this.themeManager.getActiveTheme();
+        sendJson(res, 200, {
+          themePath: this.themeManager.getThemePath(),
+          activeTheme,
+          presets: this.themeManager.getPresets(),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/theme") {
+        const body = await readJsonBody<Record<string, unknown>>(req);
+        const activeTheme = await this.themeManager.updateTheme(body);
+        sendJson(res, 200, {
+          themePath: this.themeManager.getThemePath(),
+          activeTheme,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/theme/import") {
+        try {
+          let body: Record<string, unknown>;
+          try {
+            body = await readJsonBody<Record<string, unknown>>(req);
+          } catch {
+            throw new Error("皮肤导入失败：JSON 格式无效，请检查语法。");
+          }
+          const payload =
+            typeof body.raw === "string"
+              ? body.raw
+              : (body as Record<string, unknown>);
+          const activeTheme = await this.themeManager.importTheme(payload);
+          sendJson(res, 200, {
+            themePath: this.themeManager.getThemePath(),
+            activeTheme,
+          });
+        } catch (err) {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/theme/reset") {
+        const body = await readJsonBody<{ presetId?: string }>(req);
+        const activeTheme = await this.themeManager.resetTheme(body.presetId);
+        sendJson(res, 200, {
+          themePath: this.themeManager.getThemePath(),
+          activeTheme,
         });
         return;
       }

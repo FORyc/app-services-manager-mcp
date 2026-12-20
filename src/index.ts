@@ -30,3 +30,4 @@ export * from "./languages/adapters/frontendAdapter.js";
 export * from "./plugins/types.js";
 export * from "./plugins/pluginManager.js";
 export * from "./plugins/builtins/index.js";
+export * from "./runtime/themeManager.js";

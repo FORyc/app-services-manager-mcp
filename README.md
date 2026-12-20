@@ -92,6 +92,12 @@
 - **内置模块化插件**：将现有核心能力封装为 `builtin-java`（Java/Spring Boot 语言适配器）、`builtin-frontend`（Frontend/Node.js 语言适配器）与 `builtin-java-devtools`（Arthas Debug / 快速编译 / HotSwap 调试能力及可配置项），支持独立启停且 100% 向后兼容。
 - **外部插件目录与错误隔离**：自动扫描 `~/.app-services-manager-mcp/plugins/` 下的 `.mjs` / `.js` 文件与插件子目录，跨平台采用 `pathToFileURL` 动态导入并进行完整错误隔离（坏插件仅标记为加载失败，绝不拖垮 Daemon），启停状态与配置持久化至 `<stateDir>/plugins.json`。
 - **桌面端「插件管理」面板与 API**：提供 `GET /api/plugins`、`POST /api/plugins/:id/toggle`、`POST /api/plugins/:id/config` 与 `POST /api/plugins/reload`，桌面端顶栏新增「插件」管理弹窗支持启停开关、配置表单保存与一键重新扫描，配套中文开发指南（`docs/PLUGIN_GUIDE.md`）。
+
+### 15. 配置化软件皮肤与界面样式管理
+- **基于 `theme.json` 的零框架皮肤系统**（`src/runtime/themeManager.ts`）：通过 `~/.app-services-manager-mcp/theme.json` 统一定义配色方案、字体族、字号、圆角与布局密度（紧凑 / 标准 / 宽松），内置 **4 套精选预设皮肤**：`dark-default`（深邃暗黑）、`light-clean`（清爽亮白）、`nord-slate`（北欧灰蓝）与 `midnight-emerald`（极夜翠绿）。
+- **严格样式校验与防注入**：所有颜色值严格校验安全 CSS 颜色格式（`#RGB` / `#RRGGBB` / `#RRGGBBAA` / `rgb()` / `rgba()` / `hsl()` / `hsla()`），字体名自动剥离危险字符，字号（`12~18px`）与圆角（`0~20px`）自动边界限幅，彻底杜绝 CSS 注入。
+- **桌面端实时换肤、微调与导入导出**：顶栏新增「外观」管理弹窗，支持 4 套预设一键切换、主色/背景/面板/文字拾色器、圆角与字号滑块、布局密度切换实时预览，以及 JSON 皮肤文件导出/导入与恢复默认；搭配首屏 `localStorage` 缓存，消除启动黑白闪烁，并完整适配暗/亮色下的日志面板与 Linux WebKitGTK 下拉框可读性。
+- **主题管理 REST API**：提供 `GET /api/theme`、`POST /api/theme`、`POST /api/theme/import` 与 `POST /api/theme/reset`。
 ---
 
 ## 核心特性

@@ -682,3 +682,66 @@ export interface HotReloadServiceResult {
   durationMs: number;
   message: string;
 }
+
+// ===== Config-Based Theme / Skin System (TODO #10) =====
+
+export type ThemeColorScheme = "dark" | "light";
+export type ThemeDensity = "compact" | "comfortable" | "spacious";
+
+export interface ThemeColors {
+  bg: string;
+  bgElevated: string;
+  panel: string;
+  border: string;
+  text: string;
+  textMuted: string;
+  accent: string;
+  accentHover: string;
+  success: string;
+  warning: string;
+  danger: string;
+}
+
+export interface ThemeTypography {
+  fontSans: string;
+  fontMono: string;
+  fontSizeBase: number;
+}
+
+export interface ThemeShape {
+  radiusSm: number;
+  radiusMd: number;
+  radiusLg: number;
+}
+
+export interface ThemeConfig {
+  presetId: string;
+  name: string;
+  colorScheme: ThemeColorScheme;
+  colors: ThemeColors;
+  typography: ThemeTypography;
+  shape: ThemeShape;
+  density: ThemeDensity;
+}
+
+export interface ThemePreset extends ThemeConfig {
+  id: string;
+  description: string;
+  builtin: true;
+}
+
+export interface ThemeExportEnvelope {
+  schemaVersion: 1;
+  exportedAt: string;
+  theme: ThemeConfig;
+}
+
+export interface ThemePatch {
+  presetId?: string;
+  name?: string;
+  colorScheme?: ThemeColorScheme;
+  colors?: Partial<ThemeColors>;
+  typography?: Partial<ThemeTypography>;
+  shape?: Partial<ThemeShape>;
+  density?: ThemeDensity;
+}

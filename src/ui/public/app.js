@@ -2487,3 +2487,421 @@ async function saveStopDaemonOnUiClose(checked) {
     });
   }
 })();
+
+// ===== Config-Based Theme / Skin Manager =====
+(function initThemeManager() {
+  const STORAGE_KEY = "asm_active_theme_v1";
+  const modal = document.getElementById("themeModal");
+  const btnOpen = document.getElementById("btnOpenTheme");
+  const btnClose = document.getElementById("btnCloseTheme");
+  const pathHint = document.getElementById("themePathHint");
+  const presetsGrid = document.getElementById("themePresetsGrid");
+
+  const inpAccent = document.getElementById("themeColorAccent");
+  const inpBg = document.getElementById("themeColorBg");
+  const inpPanel = document.getElementById("themeColorPanel");
+  const inpText = document.getElementById("themeColorText");
+  const valAccent = document.getElementById("themeColorAccentVal");
+  const valBg = document.getElementById("themeColorBgVal");
+  const valPanel = document.getElementById("themeColorPanelVal");
+  const valText = document.getElementById("themeColorTextVal");
+  const inpRadius = document.getElementById("themeRadiusRange");
+  const valRadius = document.getElementById("themeRadiusVal");
+  const inpFontSize = document.getElementById("themeFontSizeRange");
+  const valFontSize = document.getElementById("themeFontSizeVal");
+  const densityGroup = document.getElementById("themeDensityGroup");
+
+  const btnSave = document.getElementById("btnSaveTheme");
+  const btnExport = document.getElementById("btnExportTheme");
+  const btnToggleImport = document.getElementById("btnToggleImportTheme");
+  const btnReset = document.getElementById("btnResetTheme");
+  const importBox = document.getElementById("themeImportBox");
+  const importTextarea = document.getElementById("themeImportTextarea");
+  const btnChooseFile = document.getElementById("btnChooseThemeFile");
+  const fileInput = document.getElementById("themeFileInput");
+  const btnCancelImport = document.getElementById("btnCancelImportTheme");
+  const btnConfirmImport = document.getElementById("btnConfirmImportTheme");
+
+  let presets = [];
+  let activeTheme = null;
+  let draftTheme = null;
+
+  const densityMap = {
+    compact: { pad: "10px", gap: "8px" },
+    comfortable: { pad: "14px", gap: "12px" },
+    spacious: { pad: "18px", gap: "16px" },
+  };
+
+  function toHex6(color, fallback) {
+    if (typeof color !== "string") return fallback;
+    const m6 = color.trim().match(/^#([0-9a-fA-F]{6})/);
+    if (m6) return "#" + m6[1];
+    const m3 = color.trim().match(/^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/);
+    if (m3) return "#" + m3[1] + m3[1] + m3[2] + m3[2] + m3[3] + m3[3];
+    return fallback;
+  }
+
+  function applyThemeToDocument(theme) {
+    if (!theme || !theme.colors) return;
+    const r = document.documentElement;
+    const scheme = theme.colorScheme === "light" ? "light" : "dark";
+    r.dataset.colorScheme = scheme;
+    r.style.colorScheme = scheme;
+
+    const c = theme.colors;
+    r.style.setProperty("--bg", c.bg);
+    r.style.setProperty("--bg-elevated", c.bgElevated);
+    r.style.setProperty("--panel", c.panel);
+    r.style.setProperty("--border", c.border);
+    r.style.setProperty("--text", c.text);
+    r.style.setProperty("--text-muted", c.textMuted);
+    r.style.setProperty("--accent", c.accent);
+    r.style.setProperty("--accent-hover", c.accentHover);
+    r.style.setProperty("--success", c.success);
+    r.style.setProperty("--warning", c.warning);
+    r.style.setProperty("--danger", c.danger);
+
+    if (theme.typography) {
+      if (theme.typography.fontSans) r.style.setProperty("--font-sans", theme.typography.fontSans);
+      if (theme.typography.fontMono) r.style.setProperty("--font-mono", theme.typography.fontMono);
+      if (theme.typography.fontSizeBase) {
+        r.style.setProperty("--font-size-base", theme.typography.fontSizeBase + "px");
+      }
+    }
+    if (theme.shape) {
+      r.style.setProperty("--radius-sm", (theme.shape.radiusSm ?? 6) + "px");
+      r.style.setProperty("--radius-md", (theme.shape.radiusMd ?? 10) + "px");
+      r.style.setProperty("--radius-lg", (theme.shape.radiusLg ?? 14) + "px");
+    }
+    const dm = densityMap[theme.density] || densityMap.comfortable;
+    r.style.setProperty("--density-pad", dm.pad);
+    r.style.setProperty("--density-gap", dm.gap);
+
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(theme));
+    } catch {
+      // ignore quota errors
+    }
+  }
+
+  function syncControlsFromDraft() {
+    if (!draftTheme) return;
+    const c = draftTheme.colors;
+    if (inpAccent) {
+      inpAccent.value = toHex6(c.accent, "#5b8cff");
+      if (valAccent) valAccent.textContent = c.accent;
+    }
+    if (inpBg) {
+      inpBg.value = toHex6(c.bg, "#0c0e14");
+      if (valBg) valBg.textContent = c.bg;
+    }
+    if (inpPanel) {
+      inpPanel.value = toHex6(c.panel, "#171b27");
+      if (valPanel) valPanel.textContent = c.panel;
+    }
+    if (inpText) {
+      inpText.value = toHex6(c.text, "#e6eaf2");
+      if (valText) valText.textContent = c.text;
+    }
+    const rMd = draftTheme.shape?.radiusMd ?? 10;
+    if (inpRadius) inpRadius.value = String(rMd);
+    if (valRadius) valRadius.textContent = String(rMd);
+
+    const fs = draftTheme.typography?.fontSizeBase ?? 13;
+    if (inpFontSize) inpFontSize.value = String(fs);
+    if (valFontSize) valFontSize.textContent = String(fs);
+
+    if (densityGroup) {
+      densityGroup.querySelectorAll("[data-density]").forEach((btn) => {
+        btn.classList.toggle("active", btn.getAttribute("data-density") === draftTheme.density);
+      });
+    }
+    if (presetsGrid) {
+      presetsGrid.querySelectorAll("[data-preset-id]").forEach((card) => {
+        card.classList.toggle("active", card.getAttribute("data-preset-id") === draftTheme.presetId);
+      });
+    }
+  }
+
+  function renderPresets() {
+    if (!presetsGrid) return;
+    const esc = (s) =>
+      String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    presetsGrid.innerHTML = presets
+      .map((p) => {
+        const isActive = draftTheme && draftTheme.presetId === p.id;
+        return (
+          '<button type="button" class="theme-preset-card' +
+          (isActive ? " active" : "") +
+          '" data-preset-id="' +
+          esc(p.id) +
+          '">' +
+          '<div class="theme-swatches">' +
+          '<span class="theme-swatch-dot" style="background:' + esc(p.colors.bg) + '"></span>' +
+          '<span class="theme-swatch-dot" style="background:' + esc(p.colors.panel) + '"></span>' +
+          '<span class="theme-swatch-dot" style="background:' + esc(p.colors.accent) + '"></span>' +
+          '<span class="theme-swatch-dot" style="background:' + esc(p.colors.text) + '"></span>' +
+          "</div>" +
+          '<div class="theme-preset-name">' + esc(p.name) + "</div>" +
+          '<div class="theme-preset-desc">' + esc(p.description) + "</div>" +
+          "</button>"
+        );
+      })
+      .join("");
+
+    presetsGrid.querySelectorAll("[data-preset-id]").forEach((card) => {
+      card.addEventListener("click", async () => {
+        const presetId = card.getAttribute("data-preset-id");
+        const found = presets.find((p) => p.id === presetId);
+        if (!found) return;
+        draftTheme = JSON.parse(JSON.stringify(found));
+        applyThemeToDocument(draftTheme);
+        syncControlsFromDraft();
+        try {
+          const res = await fetch("/api/theme", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ presetId }),
+          });
+          const data = await res.json();
+          if (res.ok && data.activeTheme) {
+            activeTheme = data.activeTheme;
+            draftTheme = JSON.parse(JSON.stringify(activeTheme));
+            applyThemeToDocument(activeTheme);
+            syncControlsFromDraft();
+            showToast("已切换皮肤：" + activeTheme.name);
+          }
+        } catch (err) {
+          showToast("切换皮肤失败: " + (err?.message || err));
+        }
+      });
+    });
+  }
+
+  async function loadThemeFromDaemon() {
+    try {
+      const res = await fetch("/api/theme");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.themePath && pathHint) pathHint.textContent = data.themePath;
+      if (Array.isArray(data.presets)) presets = data.presets;
+      if (data.activeTheme) {
+        activeTheme = data.activeTheme;
+        draftTheme = JSON.parse(JSON.stringify(activeTheme));
+        applyThemeToDocument(activeTheme);
+        renderPresets();
+        syncControlsFromDraft();
+      }
+    } catch {
+      // ignore if daemon unavailable during startup
+    }
+  }
+
+  function bindColorInput(el, valEl, key) {
+    if (!el) return;
+    el.addEventListener("input", () => {
+      if (!draftTheme) return;
+      draftTheme.colors[key] = el.value;
+      if (key === "accent") draftTheme.colors.accentHover = el.value;
+      if (valEl) valEl.textContent = el.value;
+      applyThemeToDocument(draftTheme);
+    });
+  }
+
+  bindColorInput(inpAccent, valAccent, "accent");
+  bindColorInput(inpBg, valBg, "bg");
+  bindColorInput(inpPanel, valPanel, "panel");
+  bindColorInput(inpText, valText, "text");
+
+  if (inpRadius) {
+    inpRadius.addEventListener("input", () => {
+      if (!draftTheme) return;
+      const v = Number(inpRadius.value);
+      draftTheme.shape = {
+        radiusSm: Math.max(0, Math.round(v * 0.6)),
+        radiusMd: v,
+        radiusLg: Math.min(20, Math.round(v * 1.4)),
+      };
+      if (valRadius) valRadius.textContent = String(v);
+      applyThemeToDocument(draftTheme);
+    });
+  }
+
+  if (inpFontSize) {
+    inpFontSize.addEventListener("input", () => {
+      if (!draftTheme) return;
+      const v = Number(inpFontSize.value);
+      draftTheme.typography.fontSizeBase = v;
+      if (valFontSize) valFontSize.textContent = String(v);
+      applyThemeToDocument(draftTheme);
+    });
+  }
+
+  if (densityGroup) {
+    densityGroup.querySelectorAll("[data-density]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!draftTheme) return;
+        draftTheme.density = btn.getAttribute("data-density");
+        applyThemeToDocument(draftTheme);
+        syncControlsFromDraft();
+      });
+    });
+  }
+
+  if (btnSave) {
+    btnSave.addEventListener("click", async () => {
+      if (!draftTheme) return;
+      btnSave.disabled = true;
+      try {
+        const res = await fetch("/api/theme", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(draftTheme),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+        activeTheme = data.activeTheme;
+        draftTheme = JSON.parse(JSON.stringify(activeTheme));
+        applyThemeToDocument(activeTheme);
+        syncControlsFromDraft();
+        showToast("已保存皮肤配置至 theme.json");
+      } catch (err) {
+        showToast("保存皮肤失败: " + (err?.message || err));
+      } finally {
+        btnSave.disabled = false;
+      }
+    });
+  }
+
+  if (btnExport) {
+    btnExport.addEventListener("click", () => {
+      const themeToExport = draftTheme || activeTheme;
+      if (!themeToExport) return;
+      const payload = {
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        theme: themeToExport,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "app-services-theme.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("已导出皮肤配置文件 app-services-theme.json");
+    });
+  }
+
+  if (btnToggleImport && importBox) {
+    btnToggleImport.addEventListener("click", () => {
+      importBox.classList.toggle("hidden");
+    });
+  }
+  if (btnCancelImport && importBox) {
+    btnCancelImport.addEventListener("click", () => {
+      importBox.classList.add("hidden");
+    });
+  }
+  if (btnChooseFile && fileInput) {
+    btnChooseFile.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      if (importTextarea) importTextarea.value = text;
+      fileInput.value = "";
+    });
+  }
+  if (btnConfirmImport && importTextarea) {
+    btnConfirmImport.addEventListener("click", async () => {
+      const raw = importTextarea.value.trim();
+      if (!raw) {
+        showToast("请先粘贴皮肤 JSON 或选择文件");
+        return;
+      }
+      btnConfirmImport.disabled = true;
+      try {
+        const res = await fetch("/api/theme/import", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ raw }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+        activeTheme = data.activeTheme;
+        draftTheme = JSON.parse(JSON.stringify(activeTheme));
+        applyThemeToDocument(activeTheme);
+        renderPresets();
+        syncControlsFromDraft();
+        if (importBox) importBox.classList.add("hidden");
+        importTextarea.value = "";
+        showToast("已成功导入并应用皮肤：" + activeTheme.name);
+      } catch (err) {
+        showToast(err?.message || "导入皮肤失败");
+      } finally {
+        btnConfirmImport.disabled = false;
+      }
+    });
+  }
+
+  if (btnReset) {
+    btnReset.addEventListener("click", async () => {
+      btnReset.disabled = true;
+      try {
+        const res = await fetch("/api/theme/reset", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ presetId: "dark-default" }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+        activeTheme = data.activeTheme;
+        draftTheme = JSON.parse(JSON.stringify(activeTheme));
+        applyThemeToDocument(activeTheme);
+        renderPresets();
+        syncControlsFromDraft();
+        showToast("已恢复默认深邃暗黑皮肤");
+      } catch (err) {
+        showToast("重置皮肤失败: " + (err?.message || err));
+      } finally {
+        btnReset.disabled = false;
+      }
+    });
+  }
+
+  function closeModal() {
+    if (!modal) return;
+    modal.classList.add("hidden");
+    // Revert unsaved preview back to activeTheme
+    if (activeTheme) {
+      draftTheme = JSON.parse(JSON.stringify(activeTheme));
+      applyThemeToDocument(activeTheme);
+    }
+  }
+
+  if (btnOpen && modal) {
+    btnOpen.addEventListener("click", () => {
+      modal.classList.remove("hidden");
+      void loadThemeFromDaemon();
+    });
+  }
+  if (btnClose) btnClose.addEventListener("click", closeModal);
+  if (modal) {
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal();
+    });
+  }
+
+  // Initial load on page startup
+  void loadThemeFromDaemon();
+})();
