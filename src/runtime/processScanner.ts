@@ -40,6 +40,24 @@ export function checkPortListening(
 }
 
 /**
+ * Wait until a TCP port is no longer accepting connections.
+ * Needed on Windows after taskkill: the PID can die before the listen socket is released,
+ * so a restart would bind-fail or health-check the dying process.
+ */
+export async function waitForPortIdle(
+  port: number,
+  timeoutMs = 4000,
+  intervalMs = 50
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await checkPortListening(port))) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return !(await checkPortListening(port));
+}
+
+/**
  * Run `jps -l` if JDK is available. Non-throwing fallback returns [].
  */
 export function scanJpsProcesses(timeoutMs = 1500): Promise<JpsProcess[]> {

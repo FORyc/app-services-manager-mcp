@@ -15,6 +15,20 @@ export interface IdeaRunConfig {
   workingDirectory?: string;
   env: Record<string, string>;
   source: IdeaConfigSource;
+  /** IDEA ALTERNATIVE_JRE_PATH (macros preserved until moduleDir is known). */
+  alternativeJrePath?: string;
+  /** IDEA SHORTEN_COMMAND_LINE (e.g. MANIFEST / NONE / CLASSPATH_FILE / ARGS_FILE). */
+  shortenCommandLine?: string;
+}
+
+/**
+ * Named IDEA JDKs such as "1.8" or "jbr-17" are not filesystem paths.
+ * Real homes contain a separator, are absolute, or use IDEA macros.
+ */
+export function looksLikeJreHomePath(raw: string | undefined): boolean {
+  if (!raw || !raw.trim()) return false;
+  const trimmed = raw.trim();
+  return /\$[A-Z_]+\$/.test(trimmed) || /[\\/]/.test(trimmed) || path.isAbsolute(trimmed);
 }
 
 export function unescapeXml(str: string): string {
@@ -214,6 +228,21 @@ export function parseIdeaRunConfigsFromXml(
     const portOverride = extractPortFromArgs(vmParameters, programParameters);
     const workingDirectory = expandIdeaMacros(options["WORKING_DIRECTORY"], projectRoot);
 
+    const altEnabled = options["ALTERNATIVE_JRE_PATH_ENABLED"]?.trim().toLowerCase();
+    const rawAltJre = options["ALTERNATIVE_JRE_PATH"]?.trim();
+    const alternativeJrePath =
+      altEnabled === "false" || altEnabled === "0" || !looksLikeJreHomePath(rawAltJre)
+        ? undefined
+        : rawAltJre;
+
+    let shortenCommandLine = options["SHORTEN_COMMAND_LINE"]?.trim() || undefined;
+    if (!shortenCommandLine) {
+      const shortenMatch = /<shortenClasspath\b([^>]*?)\/>/.exec(body);
+      if (shortenMatch) {
+        shortenCommandLine = parseAttributes(shortenMatch[1]).name?.trim() || undefined;
+      }
+    }
+
     configs.push({
       name,
       type,
@@ -226,6 +255,8 @@ export function parseIdeaRunConfigsFromXml(
       workingDirectory,
       env,
       source,
+      alternativeJrePath,
+      shortenCommandLine,
     });
   }
 

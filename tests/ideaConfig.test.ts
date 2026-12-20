@@ -3,7 +3,11 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
-import { loadIdeaRunConfigs, tokenizeArgs } from "../src/discovery/ideaConfig.js";
+import {
+  loadIdeaRunConfigs,
+  parseIdeaRunConfigsFromXml,
+  tokenizeArgs,
+} from "../src/discovery/ideaConfig.js";
 import { discoverServices } from "../src/discovery/scanner.js";
 import { ServiceManager } from "../src/runtime/serviceManager.js";
 
@@ -251,5 +255,108 @@ server:
     } finally {
       await manager.shutdownAll();
     }
+  });
+
+  it("parses .run/*.run.xml ALTERNATIVE_JRE_PATH and SHORTEN_COMMAND_LINE=MANIFEST", async () => {
+    const rootDir = await makeTempDir("spring-mcp-idea-run-xml-");
+
+    await writeFixture(
+      rootDir,
+      "pom.xml",
+      `<project><artifactId>mall-parent</artifactId><modules><module>order-service</module></modules></project>`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/pom.xml",
+      `<project><artifactId>order-service</artifactId></project>`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/java/com/example/order/OrderApplication.java",
+      `package com.example.order;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+@SpringBootApplication
+public class OrderApplication {}`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/resources/application.yml",
+      `spring:
+  application:
+    name: order-service
+server:
+  port: 8081
+`
+    );
+    await writeFixture(
+      rootDir,
+      ".run/OrderApplication.run.xml",
+      `<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="OrderApplication" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+    <module name="order-service" />
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.example.order.OrderApplication" />
+    <option name="ACTIVE_PROFILES" value="dev" />
+    <option name="VM_PARAMETERS" value="-Xmx512m -Dserver.port=9091" />
+    <option name="PROGRAM_PARAMETERS" value="--custom.flag=true" />
+    <option name="ALTERNATIVE_JRE_PATH_ENABLED" value="true" />
+    <option name="ALTERNATIVE_JRE_PATH" value="$PROJECT_DIR$/fake-jre" />
+    <option name="SHORTEN_COMMAND_LINE" value="MANIFEST" />
+  </configuration>
+</component>`
+    );
+
+    const ideaConfigs = await loadIdeaRunConfigs(rootDir);
+    expect(ideaConfigs).toHaveLength(1);
+    expect(ideaConfigs[0].source).toBe("idea-shared");
+    expect(ideaConfigs[0].type).toBe("SpringBootApplicationConfigurationType");
+    expect(ideaConfigs[0].mainClass).toBe("com.example.order.OrderApplication");
+    expect(ideaConfigs[0].shortenCommandLine).toBe("MANIFEST");
+    expect(ideaConfigs[0].alternativeJrePath).toBe("$PROJECT_DIR$/fake-jre");
+    expect(ideaConfigs[0].activeProfiles).toBe("dev");
+
+    const discovered = await discoverServices(rootDir);
+    const svc = discovered.services.find((s) => s.name === "order-service");
+    expect(svc).toBeDefined();
+    expect(svc!.configSource).toBe("idea");
+    expect(svc!.shortenCommandLine).toBe("MANIFEST");
+    expect(svc!.javaHome).toBe(path.join(rootDir, "fake-jre"));
+    expect(svc!.port).toBe(9091);
+    expect(svc!.jvmArgs).toEqual(["-Xmx512m", "-Dserver.port=9091"]);
+  });
+
+  it("ignores named JRE labels, disabled ALTERNATIVE_JRE_PATH, and reads shortenClasspath fallback", () => {
+    const named = parseIdeaRunConfigsFromXml(
+      `<configuration name="A" type="SpringBootApplicationConfigurationType">
+         <option name="SPRING_BOOT_MAIN_CLASS" value="com.demo.App" />
+         <option name="ALTERNATIVE_JRE_PATH_ENABLED" value="true" />
+         <option name="ALTERNATIVE_JRE_PATH" value="1.8" />
+         <option name="SHORTEN_COMMAND_LINE" value="NONE" />
+       </configuration>`,
+      "/proj",
+      "idea-shared"
+    );
+    expect(named[0].alternativeJrePath).toBeUndefined();
+    expect(named[0].shortenCommandLine).toBe("NONE");
+
+    const disabled = parseIdeaRunConfigsFromXml(
+      `<configuration name="B" type="SpringBootApplicationConfigurationType">
+         <option name="SPRING_BOOT_MAIN_CLASS" value="com.demo.App" />
+         <option name="ALTERNATIVE_JRE_PATH_ENABLED" value="false" />
+         <option name="ALTERNATIVE_JRE_PATH" value="$PROJECT_DIR$/jdk8" />
+       </configuration>`,
+      "/proj",
+      "idea-shared"
+    );
+    expect(disabled[0].alternativeJrePath).toBeUndefined();
+
+    const fallback = parseIdeaRunConfigsFromXml(
+      `<configuration name="C" type="Application">
+         <option name="MAIN_CLASS_NAME" value="com.demo.App" />
+         <shortenClasspath name="MANIFEST" />
+       </configuration>`,
+      "/proj",
+      "idea-workspace"
+    );
+    expect(fallback[0].shortenCommandLine).toBe("MANIFEST");
   });
 });

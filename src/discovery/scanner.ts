@@ -428,6 +428,19 @@ export async function discoverJavaServices(projectRootInput: string): Promise<Di
           target.moduleDir
         );
       }
+      if (cfg.alternativeJrePath) {
+        const resolvedJre = expandIdeaMacros(
+          cfg.alternativeJrePath,
+          projectRoot,
+          target.moduleDir
+        );
+        if (resolvedJre && !resolvedJre.includes("$MODULE_DIR$")) {
+          target.javaHome = resolvedJre;
+        }
+      }
+      if (cfg.shortenCommandLine) {
+        target.shortenCommandLine = cfg.shortenCommandLine;
+      }
     };
 
     for (const cfg of ideaConfigs) {
@@ -456,6 +469,8 @@ export async function discoverJavaServices(projectRootInput: string): Promise<Di
           programArgs: undefined,
           env: undefined,
           workingDirectory: undefined,
+          javaHome: undefined,
+          shortenCommandLine: undefined,
         };
         applyIdeaToService(clone, cfg);
         discoveredByKey.set(clone.name, clone);

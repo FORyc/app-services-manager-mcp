@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { DaemonServer } from "../src/daemon/server.js";
 import { DaemonClient } from "../src/daemon/client.js";
-import { checkPortListening } from "../src/runtime/processScanner.js";
+import { checkPortListening, waitForPortIdle } from "../src/runtime/processScanner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mockScriptPath = path.resolve(__dirname, "fixtures", "mock-spring-app.mjs");
@@ -69,7 +69,7 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
 
   afterAll(async () => {
     await daemon.stop();
-    await fs.rm(projectDir, { recursive: true, force: true });
+    await fs.rm(projectDir, { recursive: true, force: true }).catch(() => undefined);
   });
 
   it("manages full start -> health -> logs -> restart -> stop lifecycle", async () => {
@@ -134,6 +134,7 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
     // Stop service cleanly
     const stopped = await client.stopService(projectDir, "demo-service");
     expect(stopped.stopped).toBe(true);
+    expect(await waitForPortIdle(demoPort)).toBe(true);
     expect(await checkPortListening(demoPort)).toBe(false);
   });
 
@@ -151,6 +152,7 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
   });
 
   it("detects external_running process and refuses to start or kill it", async () => {
+    await waitForPortIdle(demoPort);
     const externalProc = spawn(process.execPath, [mockScriptPath], {
       env: {
         ...process.env,

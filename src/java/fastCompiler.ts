@@ -296,6 +296,34 @@ export class FastCompiler {
     }
   }
 
+  /**
+   * Fold custom mavenSettingsPath (including its content hash) and mavenLocalRepo into the
+   * cache fingerprint so switching or editing settings.xml / local repo invalidates it.
+   */
+  private async fingerprintPomForClasspath(
+    pomPath: string,
+    mavenSettingsPath?: string,
+    mavenLocalRepo?: string
+  ): Promise<{ mtimeMs: number; hash: string } | null> {
+    const rawPomFingerprint = await this.readPomFingerprint(pomPath);
+    if (!rawPomFingerprint) return null;
+    if (!mavenSettingsPath && !mavenLocalRepo) return rawPomFingerprint;
+    const h = crypto.createHash("sha256");
+    h.update(rawPomFingerprint.hash);
+    if (mavenSettingsPath) {
+      h.update("\0settings:" + mavenSettingsPath);
+      try {
+        h.update(await fsp.readFile(mavenSettingsPath));
+      } catch {
+        h.update("\0missing");
+      }
+    }
+    if (mavenLocalRepo) {
+      h.update("\0repo:" + mavenLocalRepo);
+    }
+    return { mtimeMs: rawPomFingerprint.mtimeMs, hash: h.digest("hex") };
+  }
+
   private async loadValidClasspathCache(
     moduleDir: string,
     pomFingerprint: { mtimeMs: number; hash: string }
@@ -520,26 +548,11 @@ export class FastCompiler {
     const pomPath = path.join(moduleDir, "pom.xml");
     const classesDir = path.join(moduleDir, "target", "classes");
     const srcMainJava = path.join(moduleDir, "src", "main", "java");
-    const rawPomFingerprint = await this.readPomFingerprint(pomPath);
-    // Fold custom mavenSettingsPath (including its content hash) and mavenLocalRepo into the cache fingerprint
-    // so switching or editing settings.xml / local repo automatically invalidates the classpath cache.
-    let pomFingerprint = rawPomFingerprint;
-    if (rawPomFingerprint && (mavenSettingsPath || mavenLocalRepo)) {
-      const h = crypto.createHash("sha256");
-      h.update(rawPomFingerprint.hash);
-      if (mavenSettingsPath) {
-        h.update("\0settings:" + mavenSettingsPath);
-        try {
-          h.update(await fsp.readFile(mavenSettingsPath));
-        } catch {
-          h.update("\0missing");
-        }
-      }
-      if (mavenLocalRepo) {
-        h.update("\0repo:" + mavenLocalRepo);
-      }
-      pomFingerprint = { mtimeMs: rawPomFingerprint.mtimeMs, hash: h.digest("hex") };
-    }
+    const pomFingerprint = await this.fingerprintPomForClasspath(
+      pomPath,
+      mavenSettingsPath,
+      mavenLocalRepo
+    );
     const hasClassesDir = await pathExists(classesDir);
 
     let fallbackReason: string | undefined;
@@ -674,6 +687,63 @@ export class FastCompiler {
         ? `${strategy} compile succeeded for ${serviceId} (${compiledClasses.length} class file(s)) in ${durationMs}ms.`
         : `${strategy} compile failed for ${serviceId} with ${errors.filter((e) => e.severity === "error").length} error(s).`,
     };
+  }
+
+  /**
+   * Resolve runtime classpath: module `target/classes` + `mvn dependency:build-classpath`
+   * (cached, invalidated with pom.xml / settings.xml / local repo).
+   */
+  public async resolveMavenRuntimeClasspath(
+    service: DiscoveredService,
+    options?: {
+      env?: NodeJS.ProcessEnv;
+      mavenBin?: string;
+      mavenSettingsPath?: string;
+      mavenLocalRepo?: string;
+    }
+  ): Promise<string> {
+    const moduleDir =
+      service.modulePath === "."
+        ? service.projectRoot
+        : path.resolve(service.projectRoot, service.modulePath);
+    const classesDir = path.join(moduleDir, "target", "classes");
+    const pomPath = path.join(moduleDir, "pom.xml");
+    const env = options?.env ?? process.env;
+    const fingerprint = await this.fingerprintPomForClasspath(
+      pomPath,
+      options?.mavenSettingsPath,
+      options?.mavenLocalRepo
+    );
+    if (!fingerprint) {
+      throw new Error(
+        `Unable to resolve Maven classpath for "${service.name}": ${pomPath} is missing or unreadable.`
+      );
+    }
+
+    let cache = await this.loadValidClasspathCache(moduleDir, fingerprint);
+    if (!cache) {
+      const buildBin = this.resolveMavenBinary(service.projectRoot, options?.mavenBin);
+      await this.refreshMavenClasspathCache(
+        service,
+        moduleDir,
+        pomPath,
+        fingerprint,
+        buildBin,
+        false,
+        env,
+        options?.mavenSettingsPath,
+        options?.mavenLocalRepo
+      );
+      cache = await this.loadValidClasspathCache(moduleDir, fingerprint);
+    }
+    if (!cache) {
+      throw new Error(
+        `Unable to resolve Maven classpath for "${service.name}": mvn dependency:build-classpath did not produce a cache. Check -s settings.xml / -Dmaven.repo.local and that the module builds.`
+      );
+    }
+    return cache.classpath
+      ? `${classesDir}${path.delimiter}${cache.classpath}`
+      : classesDir;
   }
 
   private async refreshMavenClasspathCache(

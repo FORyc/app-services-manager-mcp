@@ -109,6 +109,8 @@ export interface DiscoveredService {
   requiredNodeVersion?: string;
   javaHome?: string;
   nodeHome?: string;
+  /** IDEA SHORTEN_COMMAND_LINE (MANIFEST / NONE / CLASSPATH_FILE / ARGS_FILE). */
+  shortenCommandLine?: string;
 }
 
 export interface ExternalProcessInfo {

@@ -18,7 +18,7 @@
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
-- **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`，复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量和工作目录（优先级：`.app-services-mcp.yaml` > IDEA 配置 > 配置文件）。
+- **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.run/*.run.xml` / `.run/*.xml`（项目共享运行配置，最高优先级）、`.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`，复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量、工作目录、`ALTERNATIVE_JRE_PATH` 与 `SHORTEN_COMMAND_LINE`（优先级：`.app-services-mcp.yaml` > IDEA 配置 > 配置文件）。
 - **多项目严格隔离**：支持同时导入多个项目并自定义项目别名，不同项目中的同名服务以 `项目名/服务名` 严格区分，互不串扰。
 - **配置共享持久化**：桌面端导入或移除的项目保存在 `~/.app-services-manager-mcp/projects.json`，MCP Server 实时同步。
 
@@ -28,6 +28,7 @@
 - **跨平台进程树清理**：停止服务时在 macOS/Linux 清理整棵进程组、在 Windows 使用 `taskkill /T /F`，避免残留僵尸 Java 进程。
 - **一键 Debug 模式**：支持携带 JDWP 远程调试端口启动服务。
 - **编译与健康检查**：支持启动前自动编译 Maven 上游依赖模块、监听启动就绪信号，并支持调用 Spring Boot Actuator `/health` 做健康检查。
+- **无 spring-boot-maven-plugin 时的 java 启动**：当模块及其父 POM 未声明 `spring-boot-maven-plugin`、但已解析到 `mainClass`（含 IDEA `SpringBootApplicationConfigurationType`）时，不再调用 `mvn spring-boot:run`，改为 `java <jvmArgs> -Dspring.profiles.active=<profile> -cp … <mainClass> <programArgs>`；复用 FastCompiler 的 Maven classpath 缓存（`dependency:build-classpath` + `target/classes`），并尊重项目级 `-s settings.xml` / `-Dmaven.repo.local`。Windows 或 IDEA `SHORTEN_COMMAND_LINE=MANIFEST` 时自动生成临时 Manifest classpath JAR，避免 Windows 8191 字符上限；若配置了 `ALTERNATIVE_JRE_PATH` 则优先使用该 JRE 的 `java`。
 
 ### 3. 日志管理与异常排查
 - **滚动持久化落盘**：每个服务日志按 `~/.app-services-manager-mcp/logs/<项目名>/<服务名>/current.log` 自动落盘（单文件默认 5 MB、保留 3 份轮转），支持一键导出 `.log`、复制和清空。
@@ -102,10 +103,11 @@
 
 ## 核心特性
 
-1. **优先适配 IntelliJ IDEA 服务配置（`.idea`）**
-   - 导入项目时，自动优先解析 `.idea/runConfigurations/*.xml`（共享运行配置，最高优先级）与 `.idea/workspace.xml`（`RunManager`）。
-   - 自动提取并真实应用 IDEA 配置中的 **Active Profiles**、**VM Parameters**（含 `-Dserver.port=...` 等）、**Program Parameters**（含 `--server.port=...` 等）、**Environment Variables** 与 **Working Directory**（支持 `$PROJECT_DIR$` / `$MODULE_DIR$` 宏展开）。
+1. **优先适配 IntelliJ IDEA 服务配置（`.idea` / `.run`）**
+   - 导入项目时，自动优先解析 `.run/*.run.xml` / `.run/*.xml`（IntelliJ 2020+ 项目共享运行配置）、`.idea/runConfigurations/*.xml` 与 `.idea/workspace.xml`（`RunManager`）。
+   - 自动提取并真实应用 IDEA 配置中的 **Active Profiles**、**VM Parameters**（含 `-Dserver.port=...` 等）、**Program Parameters**（含 `--server.port=...` 等）、**Environment Variables**、**Working Directory**（支持 `$PROJECT_DIR$` / `$MODULE_DIR$` 宏展开）、**ALTERNATIVE_JRE_PATH** 与 **SHORTEN_COMMAND_LINE**。
    - 同一模块下存在多个 IDEA 运行配置（如 `dev` 与 `local`）时全部保留，桌面端清晰展示 `IDEA` 徽章及生效的启动参数。
+   - 无 `spring-boot-maven-plugin` 的多模块 Maven（如 EDAS / Pandora Boot）在已知 mainClass 时改为 `java -cp` / Manifest 缩短命令行启动，避免 `No plugin found for prefix 'spring-boot'`。
 2. **应用日志管理与 Java/Spring 异常排查**
    - **磁盘滚动持久化日志**：每个受管服务的日志自动持久化至 `~/.app-services-manager-mcp/logs/<项目名>/<服务名>/current.log`，默认单文件上限 **5 MB**、自动轮转保留 **3 份历史文件**（`.1.log` ~ `.3.log`）。
    - **Java/Spring 堆栈自动聚合与 Root Cause 提取**：自动将跨行的 `Exception` / `Error` / `ERROR` 日志、`\tat ...`、`Caused by: ...`、`... N more` 聚合为结构化异常卡片，按异常类型去重计数并高亮根因（`Root Cause`），大幅缩短排错时间。
