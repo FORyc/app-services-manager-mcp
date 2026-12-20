@@ -68,6 +68,7 @@ export function compareSemver(a: string, b: string): number {
 function readPackageMetadata(): { version: string; repo: string | null } {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
+    path.resolve(here, "..", "package.json"),
     path.resolve(here, "..", "..", "package.json"),
     path.resolve(process.cwd(), "package.json"),
   ];
@@ -90,12 +91,12 @@ function readPackageMetadata(): { version: string; repo: string | null } {
           repo = repoRaw.trim();
         }
       }
-      return { version: pkg.version || "0.2.0", repo };
+      if (pkg.version) return { version: pkg.version, repo };
     } catch {
       // try next
     }
   }
-  return { version: "0.2.0", repo: null };
+  return { version: "0.3.1", repo: null };
 }
 
 /** Default GitHub repository used for update checks when none is configured. */

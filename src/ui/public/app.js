@@ -1095,11 +1095,35 @@ function fmtTime(ts) {
   return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()) + "." + p(d.getMilliseconds(), 3);
 }
 
+let lastKnownSysErrorCount = 0;
+function getAckedSysErrorCount() {
+  try {
+    const v = Number.parseInt(localStorage.getItem("asm_acked_sys_errors") || "0", 10);
+    return Number.isFinite(v) && v >= 0 ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+function setAckedSysErrorCount(n) {
+  try {
+    localStorage.setItem("asm_acked_sys_errors", String(Math.max(0, n || 0)));
+  } catch {
+    // ignore
+  }
+}
 function updateSysErrBadge(count) {
+  const total = Math.max(0, Number(count) || 0);
+  lastKnownSysErrorCount = total;
+  let acked = getAckedSysErrorCount();
+  if (total < acked) {
+    acked = 0;
+    setAckedSysErrorCount(0);
+  }
+  const unread = Math.max(0, total - acked);
   const badge = document.getElementById("sysLogsErrBadge");
   if (!badge) return;
-  badge.textContent = String(count || 0);
-  badge.classList.toggle("hidden", !count);
+  badge.textContent = String(unread);
+  badge.classList.toggle("hidden", unread <= 0);
 }
 
 async function refreshSysErrBadge() {
@@ -1301,14 +1325,37 @@ document.getElementById("btnRefreshSysLogs").addEventListener("click", () => {
 document.getElementById("btnExportSysLogs").addEventListener("click", () => {
   window.open("/api/system-logs/download?kind=" + sysState.tab, "_blank");
 });
+document.getElementById("btnMarkSysLogsRead").addEventListener("click", () => {
+  setAckedSysErrorCount(lastKnownSysErrorCount);
+  updateSysErrBadge(lastKnownSysErrorCount);
+  showToast("已清除系统日志红点提示");
+});
+let clearSysLogsConfirmTimer = null;
 document.getElementById("btnClearSysLogs").addEventListener("click", async () => {
+  const btn = document.getElementById("btnClearSysLogs");
   const label = sysState.tab === "agent" ? "Agent 调用记录" : "软件运行日志";
-  if (!window.confirm("确定清空" + label + "吗？")) return;
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "确认清空？";
+    clearTimeout(clearSysLogsConfirmTimer);
+    clearSysLogsConfirmTimer = setTimeout(() => {
+      btn.dataset.armed = "";
+      btn.textContent = "清空日志";
+    }, 4000);
+    return;
+  }
+  clearTimeout(clearSysLogsConfirmTimer);
+  btn.dataset.armed = "";
+  btn.textContent = "清空日志";
   await api("/api/system-logs/clear", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ kind: sysState.tab }),
   });
+  if (sysState.tab === "system") {
+    setAckedSysErrorCount(0);
+    updateSysErrBadge(0);
+  }
   showToast("已清空" + label);
   void fetchSystemLogs();
   void fetchAgentCalls();
