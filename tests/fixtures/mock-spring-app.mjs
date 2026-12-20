@@ -39,6 +39,11 @@ const server = http.createServer((req, res) => {
   res.end("ok");
 });
 
+server.on("error", (err) => {
+  console.error(`mock-spring-app listen error on port ${port}: ${err && err.message ? err.message : err}`);
+  process.exit(1);
+});
+
 server.listen(port, "127.0.0.1", () => {
   console.log(`2026-12-18 19:00:00.420  INFO 12345 --- [main] o.s.b.w.embedded.tomcat.TomcatWebServer : Tomcat started on port ${port} (http)`);
   console.log(`2026-12-18 19:00:00.430  INFO 12345 --- [main] com.example.${appName} : Started ${appName} in 0.43 seconds (process running for 0.65)`);

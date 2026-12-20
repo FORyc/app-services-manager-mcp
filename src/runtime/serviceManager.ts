@@ -37,6 +37,16 @@ import { ArthasManager } from "../java/arthasManager.js";
 import { FastCompiler } from "../java/fastCompiler.js";
 import { HotSwapManager } from "../java/hotSwapManager.js";
 import { buildJdwpAgentArg } from "../java/jdwpClient.js";
+import { moduleOrParentHasSpringBootMavenPlugin } from "../discovery/mavenPlugin.js";
+import {
+  buildDirectJavaLaunchArgs,
+  javaLaunchNeedsShell,
+  resolveJavaExecutable,
+  shouldUseDirectJavaLaunch,
+  shouldUseManifestClasspath,
+  splitClasspath,
+  writeManifestClasspathJar,
+} from "../java/directJavaLaunch.js";
 import { ProjectRegistry, computeProjectNames, normalizeAlias } from "./projectRegistry.js";
 import {
   isProcessAlive,
@@ -48,6 +58,7 @@ import {
   checkPortListening,
   detectExternalProcess,
   scanJpsProcesses,
+  waitForPortIdle,
 } from "./processScanner.js";
 
 const DEFAULT_READY_REGEX = /Started\s+.+\s+in\s+[0-9.]+\s+seconds/i;
@@ -995,6 +1006,25 @@ export class ServiceManager {
       };
     }
 
+    const hasPlugin = await moduleOrParentHasSpringBootMavenPlugin(
+      service.moduleDir,
+      service.projectRoot
+    );
+    if (
+      shouldUseDirectJavaLaunch({
+        buildTool: service.buildTool,
+        hasSpringBootMavenPlugin: hasPlugin,
+        mainClass: service.mainClass,
+      })
+    ) {
+      return this.buildDirectJavaLaunchSpec(service, {
+        profile: options.profile,
+        jvmArgs,
+        mergedEnv,
+        effectiveEnv: options.effectiveEnv,
+      });
+    }
+
     const mvn = await this.resolveMavenExecutable(service.projectRoot, service.moduleDir, options.effectiveEnv?.mavenBin);
     const args: string[] = [];
     if (options.effectiveEnv?.mavenSettingsPath) {
@@ -1026,6 +1056,65 @@ export class ServiceManager {
       cwd: service.projectRoot,
       env: mergedEnv,
       shell: isWindows(),
+    };
+  }
+
+  private async buildDirectJavaLaunchSpec(
+    service: DiscoveredService,
+    options: {
+      profile?: string;
+      jvmArgs: string[];
+      mergedEnv: NodeJS.ProcessEnv;
+      effectiveEnv?: EffectiveServiceEnv;
+    }
+  ): Promise<{
+    command: string;
+    args: string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    shell: boolean;
+  }> {
+    const mainClass = service.mainClass!.trim();
+    if (options.profile) {
+      options.mergedEnv.SPRING_PROFILES_ACTIVE = options.profile;
+    }
+
+    const classpath = await this.fastCompiler.resolveMavenRuntimeClasspath(service, {
+      env: options.mergedEnv,
+      mavenBin: options.effectiveEnv?.mavenBin,
+      mavenSettingsPath: options.effectiveEnv?.mavenSettingsPath,
+      mavenLocalRepo: options.effectiveEnv?.mavenLocalRepo,
+    });
+    const entries = splitClasspath(classpath);
+    const useManifest = shouldUseManifestClasspath(service.shortenCommandLine);
+    let classpathOrJar = classpath;
+    if (useManifest) {
+      const safeName = `${this.getProjectName(service.projectRoot)}-${service.name}`.replace(
+        /[^a-zA-Z0-9._-]+/g,
+        "_"
+      );
+      const destJar = path.join(this.stateDir, "tmp", "classpath-jars", `${safeName}.jar`);
+      classpathOrJar = await writeManifestClasspathJar(entries, destJar);
+    }
+
+    const javaBin = resolveJavaExecutable({
+      javaBin: options.effectiveEnv?.javaBin,
+      javaHome: options.effectiveEnv?.javaHome ?? service.javaHome,
+    });
+    const args = buildDirectJavaLaunchArgs({
+      jvmArgs: options.jvmArgs,
+      profile: options.profile,
+      classpathOrJar,
+      mainClass,
+      programArgs: service.programArgs ?? [],
+    });
+
+    return {
+      command: javaBin,
+      args,
+      cwd: service.workingDirectory ?? service.moduleDir,
+      env: options.mergedEnv,
+      shell: javaLaunchNeedsShell(javaBin),
     };
   }
 
@@ -1351,6 +1440,9 @@ export class ServiceManager {
       inst.status = "stopped";
       inst.pid = undefined;
       inst.child = undefined;
+      if (current.status === "running" || current.status === "starting") {
+        await waitForPortIdle(service.port);
+      }
       this.emitStatus(inst);
       return {
         serviceName: service.name,
@@ -1371,6 +1463,8 @@ export class ServiceManager {
     const killed = await killProcessTree(targetPid);
     inst.pid = undefined;
     inst.child = undefined;
+    // Windows taskkill can report the PID dead while the listen socket is still bound.
+    await waitForPortIdle(service.port);
     this.emitStatus(inst);
     void this.pluginManager?.emitHook("serviceStop", {
       projectRoot: service.projectRoot,

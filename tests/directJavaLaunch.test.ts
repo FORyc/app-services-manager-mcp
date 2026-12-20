@@ -1,0 +1,516 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { describe, it, expect, afterEach } from "vitest";
+import {
+  moduleOrParentHasSpringBootMavenPlugin,
+  parseMavenParentRelativePath,
+  pomDeclaresSpringBootMavenPlugin,
+} from "../src/discovery/mavenPlugin.js";
+import {
+  buildDirectJavaLaunchArgs,
+  buildManifestMf,
+  crc32,
+  resolveJavaExecutable,
+  shouldUseDirectJavaLaunch,
+  shouldUseManifestClasspath,
+  splitClasspath,
+  wrapManifest72,
+  writeManifestClasspathJar,
+} from "../src/java/directJavaLaunch.js";
+import { FastCompiler } from "../src/java/fastCompiler.js";
+import { ServiceManager } from "../src/runtime/serviceManager.js";
+import type { DiscoveredService } from "../src/types.js";
+
+const tempDirs: string[] = [];
+const managers: ServiceManager[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function writeFixture(base: string, rel: string, content: string): Promise<void> {
+  const full = path.join(base, rel);
+  await fs.mkdir(path.dirname(full), { recursive: true });
+  await fs.writeFile(full, content, "utf8");
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+async function seedClasspathCache(
+  stateDir: string,
+  moduleDir: string,
+  pomContent: string,
+  depClasspath: string
+): Promise<void> {
+  const hash = crypto.createHash("sha256").update(path.resolve(moduleDir)).digest("hex").slice(0, 16);
+  const cacheDir = path.join(stateDir, "cache", "classpath");
+  await fs.mkdir(cacheDir, { recursive: true });
+  const pomHash = crypto.createHash("sha256").update(pomContent).digest("hex");
+  await fs.writeFile(
+    path.join(cacheDir, `${hash}.json`),
+    JSON.stringify({
+      pomPath: path.join(moduleDir, "pom.xml"),
+      pomMtimeMs: Date.now(),
+      pomHash,
+      classpath: depClasspath,
+      generatedAt: new Date().toISOString(),
+    }) + "\n",
+    "utf8"
+  );
+}
+
+async function writeFakeJre(root: string, port: number): Promise<string> {
+  const jreHome = path.join(root, "fake-jre");
+  const bin = path.join(jreHome, "bin");
+  await fs.mkdir(bin, { recursive: true });
+  const js = path.join(bin, "java.js");
+  await fs.writeFile(
+    js,
+    `const http = require("http");
+const args = process.argv.slice(2);
+console.log("JAVA_ARGS=" + JSON.stringify(args));
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ status: "UP" }));
+});
+srv.listen(${port}, "127.0.0.1", () => {
+  console.log("Started DirectJavaApp in 0.12 seconds");
+});
+process.on("SIGTERM", () => srv.close(() => process.exit(0)));
+process.on("SIGINT", () => srv.close(() => process.exit(0)));
+`,
+    "utf8"
+  );
+  const sh = `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(js)} "$@"\n`;
+  await fs.writeFile(path.join(bin, "java"), sh, { mode: 0o755 });
+  await fs.writeFile(
+    path.join(bin, "java.cmd"),
+    `@echo off\r\n"${process.execPath}" "${js}" %*\r\n`,
+    "utf8"
+  );
+  return jreHome;
+}
+
+async function writeFakeMvnw(root: string, port: number): Promise<void> {
+  const probe = path.join(root, "fake-mvn.mjs");
+  await fs.writeFile(
+    probe,
+    `import http from "node:http";
+console.log("MVN_ARGS=" + JSON.stringify(process.argv.slice(2)));
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ status: "UP" }));
+});
+srv.listen(${port}, "127.0.0.1", () => {
+  console.log("Started PluginApp in 0.12 seconds");
+});
+process.on("SIGTERM", () => srv.close(() => process.exit(0)));
+process.on("SIGINT", () => srv.close(() => process.exit(0)));
+`,
+    "utf8"
+  );
+  const sh = `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(probe)} "$@"\n`;
+  await fs.writeFile(path.join(root, "mvnw"), sh, { mode: 0o755 });
+  await fs.writeFile(
+    path.join(root, "mvnw.cmd"),
+    `@echo off\r\n"${process.execPath}" "${probe}" %*\r\n`,
+    "utf8"
+  );
+}
+
+afterEach(async () => {
+  while (managers.length > 0) {
+    await managers.pop()!.shutdownAll();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("spring-boot-maven-plugin detection", () => {
+  it("detects plugin blocks and ignores comments / dependencies", () => {
+    expect(
+      pomDeclaresSpringBootMavenPlugin(
+        `<project><build><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build></project>`
+      )
+    ).toBe(true);
+    expect(
+      pomDeclaresSpringBootMavenPlugin(
+        `<project><build><pluginManagement><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></pluginManagement></build></project>`
+      )
+    ).toBe(true);
+    expect(
+      pomDeclaresSpringBootMavenPlugin(
+        `<project><!-- <plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin> --><artifactId>app</artifactId></project>`
+      )
+    ).toBe(false);
+    expect(
+      pomDeclaresSpringBootMavenPlugin(
+        `<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>`
+      )
+    ).toBe(false);
+  });
+
+  it("parses parent relativePath default, empty, and custom", () => {
+    expect(parseMavenParentRelativePath(`<project><artifactId>x</artifactId></project>`)).toBeUndefined();
+    expect(
+      parseMavenParentRelativePath(
+        `<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent></project>`
+      )
+    ).toBe("../pom.xml");
+    expect(
+      parseMavenParentRelativePath(
+        `<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version><relativePath/></parent></project>`
+      )
+    ).toBeUndefined();
+    expect(
+      parseMavenParentRelativePath(
+        `<project><parent><relativePath>../../company-parent/pom.xml</relativePath></parent></project>`
+      )
+    ).toBe("../../company-parent/pom.xml");
+  });
+
+  it("walks module POM then parent POM for the plugin", async () => {
+    const root = await makeTempDir("asm-pom-plugin-");
+    await writeFixture(
+      root,
+      "pom.xml",
+      `<project>
+  <artifactId>parent</artifactId>
+  <modules><module>svc</module></modules>
+  <build><pluginManagement><plugins>
+    <plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin>
+  </plugins></pluginManagement></build>
+</project>`
+    );
+    await writeFixture(
+      root,
+      "svc/pom.xml",
+      `<project>
+  <parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent>
+  <artifactId>svc</artifactId>
+</project>`
+    );
+    expect(await moduleOrParentHasSpringBootMavenPlugin(path.join(root, "svc"), root)).toBe(true);
+
+    const bare = await makeTempDir("asm-pom-bare-");
+    await writeFixture(bare, "pom.xml", `<project><artifactId>parent</artifactId><modules><module>svc</module></modules></project>`);
+    await writeFixture(
+      bare,
+      "svc/pom.xml",
+      `<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>svc</artifactId></project>`
+    );
+    expect(await moduleOrParentHasSpringBootMavenPlugin(path.join(bare, "svc"), bare)).toBe(false);
+  });
+});
+
+describe("direct java launch helpers", () => {
+  it("uses java -cp only when Maven, no plugin, and mainClass is known", () => {
+    expect(
+      shouldUseDirectJavaLaunch({
+        buildTool: "maven",
+        hasSpringBootMavenPlugin: false,
+        mainClass: "com.demo.App",
+      })
+    ).toBe(true);
+    expect(
+      shouldUseDirectJavaLaunch({
+        buildTool: "maven",
+        hasSpringBootMavenPlugin: true,
+        mainClass: "com.demo.App",
+      })
+    ).toBe(false);
+    expect(
+      shouldUseDirectJavaLaunch({
+        buildTool: "maven",
+        hasSpringBootMavenPlugin: false,
+        mainClass: undefined,
+      })
+    ).toBe(false);
+    expect(
+      shouldUseDirectJavaLaunch({
+        buildTool: "gradle",
+        hasSpringBootMavenPlugin: false,
+        mainClass: "com.demo.App",
+      })
+    ).toBe(false);
+  });
+
+  it("shortens classpath on Windows always, and on other OS when MANIFEST", () => {
+    expect(shouldUseManifestClasspath("NONE", "win32")).toBe(true);
+    expect(shouldUseManifestClasspath(undefined, "win32")).toBe(true);
+    expect(shouldUseManifestClasspath("MANIFEST", "linux")).toBe(true);
+    expect(shouldUseManifestClasspath("NONE", "linux")).toBe(false);
+    expect(shouldUseManifestClasspath(undefined, "darwin")).toBe(false);
+  });
+
+  it("wraps MANIFEST.MF lines at 72 bytes and builds Class-Path with file URLs", () => {
+    const long = "A".repeat(80);
+    const wrapped = wrapManifest72(long);
+    const lines = wrapped.trimEnd().split("\r\n");
+    expect(Buffer.from(lines[0], "utf8").length).toBeLessThanOrEqual(72);
+    expect(lines[1].startsWith(" ")).toBe(true);
+
+    const mf = buildManifestMf(["/tmp/app/target/classes", "/tmp/lib/foo.jar"]);
+    expect(mf).toContain("Manifest-Version: 1.0");
+    expect(mf).toContain("Class-Path:");
+    expect(mf).toContain("foo.jar");
+    expect(mf.endsWith("\r\n\r\n") || mf.endsWith("\r\n")).toBe(true);
+  });
+
+  it("writes a Manifest-only classpath JAR that JVM classloaders can read", async () => {
+    const dir = await makeTempDir("asm-cp-jar-");
+    const classesDir = path.join(dir, "target", "classes");
+    const depJar = path.join(dir, "dep.jar");
+    await fs.mkdir(classesDir, { recursive: true });
+    await fs.writeFile(depJar, "jar");
+    const dest = path.join(dir, "classpath.jar");
+    await writeManifestClasspathJar([classesDir, depJar], dest);
+    const buf = await fs.readFile(dest);
+    expect(crc32(Buffer.from("hi"))).toBeTypeOf("number");
+    const text = buf.toString("utf8");
+    expect(text).toContain("META-INF/MANIFEST.MF");
+    expect(text).toContain("Class-Path:");
+    expect(text).toContain("dep.jar");
+  });
+
+  it("builds java argv as java <jvmArgs> -Dspring.profiles.active -cp <cp> <main> <progArgs>", () => {
+    const args = buildDirectJavaLaunchArgs({
+      jvmArgs: ["-Xmx256m", "-Didea.flag=yes"],
+      profile: "dev",
+      classpathOrJar: "/tmp/cp.jar",
+      mainClass: "com.example.App",
+      programArgs: ["--feature.x=on"],
+    });
+    expect(args).toEqual([
+      "-Xmx256m",
+      "-Didea.flag=yes",
+      "-Dspring.profiles.active=dev",
+      "-cp",
+      "/tmp/cp.jar",
+      "com.example.App",
+      "--feature.x=on",
+    ]);
+    const dup = buildDirectJavaLaunchArgs({
+      jvmArgs: ["-Dspring.profiles.active=local"],
+      profile: "dev",
+      classpathOrJar: "cp",
+      mainClass: "M",
+      programArgs: [],
+    });
+    expect(dup.filter((a) => a.startsWith("-Dspring.profiles.active="))).toEqual([
+      "-Dspring.profiles.active=local",
+    ]);
+  });
+
+  it("prefers javaHome bin when resolving the java executable", async () => {
+    const jre = await makeTempDir("asm-jre-");
+    await writeFakeJre(jre, 1);
+    const javaHome = path.join(jre, "fake-jre");
+    const resolved = resolveJavaExecutable({ javaHome });
+    expect(resolved.startsWith(path.join(javaHome, "bin"))).toBe(true);
+    expect(resolveJavaExecutable({ javaBin: "/opt/jdk/bin/java" })).toBe("/opt/jdk/bin/java");
+  });
+});
+
+describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
+  it("reuses classpath cache and prepends target/classes, honoring settings fingerprint", async () => {
+    const stateDir = await makeTempDir("asm-cp-state-");
+    const projectDir = await makeTempDir("asm-cp-proj-");
+    const pomContent = "<project><artifactId>demo</artifactId></project>";
+    await writeFixture(projectDir, "pom.xml", pomContent);
+    const depJar = path.join(projectDir, "lib", "spring.jar");
+    await writeFixture(projectDir, "lib/spring.jar", "x");
+    await seedClasspathCache(stateDir, projectDir, pomContent, depJar);
+
+    const compiler = new FastCompiler({
+      stateDir,
+      commandRunner: async () => {
+        throw new Error("Maven should not be invoked when classpath cache is valid");
+      },
+    });
+    const svc: DiscoveredService = {
+      name: "demo",
+      kind: "spring-boot",
+      projectRoot: projectDir,
+      modulePath: ".",
+      moduleDir: projectDir,
+      buildTool: "maven",
+      port: 8080,
+      actuatorBasePath: "/actuator",
+      profiles: [],
+      mainClass: "com.example.App",
+    };
+    const cp = await compiler.resolveMavenRuntimeClasspath(svc);
+    const parts = splitClasspath(cp);
+    expect(parts[0]).toBe(path.join(projectDir, "target", "classes"));
+    expect(parts).toContain(depJar);
+  });
+});
+
+describe("ServiceManager launch switching", () => {
+  it("launches with java -cp / Manifest when plugin is missing and IDEA provides mainClass", async () => {
+    const rootDir = await makeTempDir("asm-java-cp-");
+    const stateDir = await makeTempDir("asm-java-cp-state-");
+    const port = await getFreePort();
+    await writeFakeJre(rootDir, port);
+
+    const parentPom = `<project><artifactId>mall-parent</artifactId><modules><module>order-service</module></modules></project>`;
+    const modulePom = `<project>
+  <parent><groupId>g</groupId><artifactId>mall-parent</artifactId><version>1</version></parent>
+  <artifactId>order-service</artifactId>
+</project>`;
+    await writeFixture(rootDir, "pom.xml", parentPom);
+    await writeFixture(rootDir, "order-service/pom.xml", modulePom);
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/java/com/example/order/OrderApplication.java",
+      `package com.example.order;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+@SpringBootApplication
+public class OrderApplication {}`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/resources/application.yml",
+      `spring:
+  application:
+    name: order-service
+server:
+  port: ${port}
+`
+    );
+    await writeFixture(
+      rootDir,
+      ".run/OrderApplication.run.xml",
+      `<component name="ProjectRunConfigurationManager">
+  <configuration name="OrderApplication" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+    <module name="order-service" />
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.example.order.OrderApplication" />
+    <option name="ACTIVE_PROFILES" value="dev" />
+    <option name="VM_PARAMETERS" value="-Xmx256m -Didea.flag=yes" />
+    <option name="PROGRAM_PARAMETERS" value="--feature.x=on" />
+    <option name="ALTERNATIVE_JRE_PATH_ENABLED" value="true" />
+    <option name="ALTERNATIVE_JRE_PATH" value="$PROJECT_DIR$/fake-jre" />
+    <option name="SHORTEN_COMMAND_LINE" value="MANIFEST" />
+  </configuration>
+</component>`
+    );
+
+    const moduleDir = path.join(rootDir, "order-service");
+    const depJar = path.join(rootDir, "lib", "dep.jar");
+    await writeFixture(rootDir, "lib/dep.jar", "dep");
+    await fs.mkdir(path.join(moduleDir, "target", "classes"), { recursive: true });
+    await seedClasspathCache(stateDir, moduleDir, modulePom, depJar);
+
+    const manager = new ServiceManager([rootDir], { stateDir });
+    managers.push(manager);
+    const started = await manager.startService({
+      projectRoot: rootDir,
+      serviceName: "order-service",
+      timeoutMs: 8000,
+    });
+    expect(started.ready).toBe(true);
+
+    const logs = await manager.getLogs({
+      projectRoot: rootDir,
+      serviceName: "order-service",
+      lines: 80,
+    });
+    const joined = logs.entries.map((e) => e.message).join("\n");
+    expect(joined).not.toContain("spring-boot:run");
+    expect(joined).toContain("com.example.order.OrderApplication");
+    expect(joined).toContain("-Xmx256m");
+    expect(joined).toContain("-Dspring.profiles.active=dev");
+    expect(joined).toContain("--feature.x=on");
+
+    const argLine = logs.entries.map((e) => e.message).find((m) => m.startsWith("JAVA_ARGS="));
+    expect(argLine).toBeDefined();
+    const argv = JSON.parse(argLine!.slice("JAVA_ARGS=".length)) as string[];
+    const cpIdx = argv.indexOf("-cp");
+    expect(cpIdx).toBeGreaterThanOrEqual(0);
+    const cpArg = argv[cpIdx + 1];
+    expect(cpArg.endsWith(".jar")).toBe(true);
+    const jarBytes = await fs.readFile(cpArg);
+    const jarText = jarBytes.toString("utf8");
+    expect(jarText).toContain("Class-Path:");
+    expect(jarText).toContain("dep.jar");
+  });
+
+  it("keeps mvn spring-boot:run when the plugin is declared in a parent POM", async () => {
+    const rootDir = await makeTempDir("asm-boot-plugin-");
+    const port = await getFreePort();
+    await writeFakeMvnw(rootDir, port);
+
+    await writeFixture(
+      rootDir,
+      "pom.xml",
+      `<project>
+  <artifactId>mall-parent</artifactId>
+  <modules><module>order-service</module></modules>
+  <build><plugins>
+    <plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin>
+  </plugins></build>
+</project>`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/pom.xml",
+      `<project>
+  <parent><groupId>g</groupId><artifactId>mall-parent</artifactId><version>1</version></parent>
+  <artifactId>order-service</artifactId>
+</project>`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/java/com/example/order/OrderApplication.java",
+      `package com.example.order;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+@SpringBootApplication
+public class OrderApplication {}`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/resources/application.yml",
+      `spring:
+  application:
+    name: order-service
+server:
+  port: ${port}
+`
+    );
+
+    const manager = new ServiceManager([rootDir]);
+    managers.push(manager);
+    const started = await manager.startService({
+      projectRoot: rootDir,
+      serviceName: "order-service",
+      timeoutMs: 8000,
+    });
+    expect(started.ready).toBe(true);
+    const logs = await manager.getLogs({
+      projectRoot: rootDir,
+      serviceName: "order-service",
+      lines: 50,
+    });
+    const joined = logs.entries.map((e) => e.message).join("\n");
+    expect(joined).toContain("spring-boot:run");
+    expect(joined).toMatch(/MVN_ARGS=.*spring-boot:run/);
+  });
+});

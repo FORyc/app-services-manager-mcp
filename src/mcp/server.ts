@@ -120,7 +120,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.3.1",
+    version: "0.3.3",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which

@@ -59,10 +59,21 @@ try {
   // Ensure bundled dist/ always has its own package.json with "type": "module"
   // so Node.js 20 (< 22.12, before default ESM syntax detection) can run dist/cli.js
   // inside packaged desktop apps (.msi/.exe/.dmg/.deb/.rpm) without the repo root package.json.
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
   const distPkgPath = path.join(distDir, "package.json");
   fs.writeFileSync(
     distPkgPath,
-    JSON.stringify({ name: "app-services-manager-mcp-runtime", private: true, type: "module" }, null, 2) + "\n",
+    JSON.stringify(
+      {
+        name: rootPkg.name || "app-services-manager-mcp",
+        version: rootPkg.version || "0.3.1",
+        private: true,
+        type: "module",
+        ...(rootPkg.repository ? { repository: rootPkg.repository } : {}),
+      },
+      null,
+      2
+    ) + "\n",
     "utf8"
   );
   const count = fs.readdirSync(target).filter((n) => !n.startsWith(".")).length;

@@ -15,6 +15,20 @@ export interface IdeaRunConfig {
   workingDirectory?: string;
   env: Record<string, string>;
   source: IdeaConfigSource;
+  /** IDEA ALTERNATIVE_JRE_PATH (macros preserved until moduleDir is known). */
+  alternativeJrePath?: string;
+  /** IDEA SHORTEN_COMMAND_LINE (e.g. MANIFEST / NONE / CLASSPATH_FILE / ARGS_FILE). */
+  shortenCommandLine?: string;
+}
+
+/**
+ * Named IDEA JDKs such as "1.8" or "jbr-17" are not filesystem paths.
+ * Real homes contain a separator, are absolute, or use IDEA macros.
+ */
+export function looksLikeJreHomePath(raw: string | undefined): boolean {
+  if (!raw || !raw.trim()) return false;
+  const trimmed = raw.trim();
+  return /\$[A-Z_]+\$/.test(trimmed) || /[\\/]/.test(trimmed) || path.isAbsolute(trimmed);
 }
 
 export function unescapeXml(str: string): string {
@@ -214,6 +228,21 @@ export function parseIdeaRunConfigsFromXml(
     const portOverride = extractPortFromArgs(vmParameters, programParameters);
     const workingDirectory = expandIdeaMacros(options["WORKING_DIRECTORY"], projectRoot);
 
+    const altEnabled = options["ALTERNATIVE_JRE_PATH_ENABLED"]?.trim().toLowerCase();
+    const rawAltJre = options["ALTERNATIVE_JRE_PATH"]?.trim();
+    const alternativeJrePath =
+      altEnabled === "false" || altEnabled === "0" || !looksLikeJreHomePath(rawAltJre)
+        ? undefined
+        : rawAltJre;
+
+    let shortenCommandLine = options["SHORTEN_COMMAND_LINE"]?.trim() || undefined;
+    if (!shortenCommandLine) {
+      const shortenMatch = /<shortenClasspath\b([^>]*?)\/>/.exec(body);
+      if (shortenMatch) {
+        shortenCommandLine = parseAttributes(shortenMatch[1]).name?.trim() || undefined;
+      }
+    }
+
     configs.push({
       name,
       type,
@@ -226,6 +255,8 @@ export function parseIdeaRunConfigsFromXml(
       workingDirectory,
       env,
       source,
+      alternativeJrePath,
+      shortenCommandLine,
     });
   }
 
@@ -234,27 +265,35 @@ export function parseIdeaRunConfigsFromXml(
 
 /**
  * Load IntelliJ IDEA Run Configurations from:
- * 1. .idea/runConfigurations/*.xml (shared, higher priority)
- * 2. .idea/workspace.xml (<component name="RunManager">)
+ * 1. .run/*.xml / .run/*.run.xml (IntelliJ IDEA 2020+ "Store as project file", highest priority)
+ * 2. .idea/runConfigurations/*.xml (legacy shared run configurations)
+ * 3. .idea/workspace.xml (<component name="RunManager">)
  */
 export async function loadIdeaRunConfigs(projectRoot: string): Promise<IdeaRunConfig[]> {
   const resolvedRoot = path.resolve(projectRoot);
   const ideaDir = path.join(resolvedRoot, ".idea");
   const byName = new Map<string, IdeaRunConfig>();
 
-  // 1. Shared runConfigurations/*.xml (higher priority)
-  const sharedDir = path.join(ideaDir, "runConfigurations");
-  try {
-    const files = (await fs.readdir(sharedDir)).filter((f) => f.endsWith(".xml")).sort();
-    for (const file of files) {
-      const content = await fs.readFile(path.join(sharedDir, file), "utf8").catch(() => "");
-      if (!content) continue;
-      for (const cfg of parseIdeaRunConfigsFromXml(content, resolvedRoot, "idea-shared")) {
-        byName.set(cfg.name, cfg);
+  // 1. Shared .run/*.xml and .idea/runConfigurations/*.xml (higher priority than workspace.xml)
+  const sharedDirs = [
+    path.join(resolvedRoot, ".run"),
+    path.join(ideaDir, "runConfigurations"),
+  ];
+  for (const sharedDir of sharedDirs) {
+    try {
+      const files = (await fs.readdir(sharedDir)).filter((f) => f.endsWith(".xml")).sort();
+      for (const file of files) {
+        const content = await fs.readFile(path.join(sharedDir, file), "utf8").catch(() => "");
+        if (!content) continue;
+        for (const cfg of parseIdeaRunConfigsFromXml(content, resolvedRoot, "idea-shared")) {
+          if (!byName.has(cfg.name)) {
+            byName.set(cfg.name, cfg);
+          }
+        }
       }
+    } catch {
+      // directory not present
     }
-  } catch {
-    // no shared runConfigurations directory
   }
 
   // 2. .idea/workspace.xml (<component name="RunManager">)
