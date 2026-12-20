@@ -61,6 +61,13 @@
       </nav>
 
       <div class="sidebar-footer">
+        <button class="queue-sidebar-card" id="btnOpenQueueSidebar" title="打开任务队列，配置并发与队列容量">
+          <div class="queue-sidebar-head">
+            <span class="queue-sidebar-title">任务队列</span>
+            <span class="pill-count" id="queueSidebarCount">0/32</span>
+          </div>
+          <div class="queue-sidebar-sub" id="queueSidebarHint">2 并发 · 等待 0 · 运行 0</div>
+        </button>
         <label class="setting-toggle" id="stopDaemonToggleRow" title="开启时关闭窗口会同步停止 MCP 后台服务与受管进程；关闭时保持后台常驻">
           <span class="setting-toggle-text">
             <span class="setting-toggle-label">关闭界面时停止服务</span>
@@ -88,6 +95,9 @@
         <div class="topbar-actions">
           <button class="btn btn-ghost" id="btnOpenTheme" title="切换内置皮肤、微调样式或导入/导出主题配置">外观</button>
           <button class="btn btn-ghost" id="btnOpenPlugins" title="查看与管理内置及第三方扩展插件">插件</button>
+          <button class="btn btn-ghost syslogs-btn" id="btnOpenQueue" title="查看并配置编译/启动任务队列与并发">
+            任务队列<span class="syslogs-err-badge hidden" id="queueBadge">0</span>
+          </button>
           <button class="btn btn-ghost syslogs-btn" id="btnOpenEnv" title="查看本机 JDK / Maven / Node 运行环境与依赖诊断">
             运行环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
           </button>
@@ -306,6 +316,12 @@
           <option value="restart_service">restart_service</option>
           <option value="get_logs">get_logs</option>
           <option value="check_health">check_health</option>
+          <option value="check_environment">check_environment</option>
+          <option value="debug_java_service">debug_java_service</option>
+          <option value="compile_service">compile_service</option>
+          <option value="hot_reload_service">hot_reload_service</option>
+          <option value="list_task_queue">list_task_queue</option>
+          <option value="cancel_queued_task">cancel_queued_task</option>
         </select>
         <select id="agentStatusFilter" class="select select-sm">
           <option value="">全部状态</option>
@@ -483,6 +499,54 @@
           </div>
           <button class="btn btn-sm btn-primary" id="btnSaveTheme">保存皮肤</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Task Queue / Load Control Modal -->
+  <div class="modal-backdrop hidden" id="queueModal">
+    <div class="modal queue-modal">
+      <div class="modal-header">
+        <div class="syslogs-title">
+          <h2>任务队列与负载控制</h2>
+          <span class="log-meta mono" id="queueMetaHint">并发限制编译 / 启动 / 重启 / 热发布</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn btn-xs btn-secondary" id="btnToggleQueuePause">暂停调度</button>
+          <button class="btn btn-xs btn-ghost" id="btnCloseQueue">✕</button>
+        </div>
+      </div>
+      <div class="modal-body queue-body">
+        <div class="queue-config-card">
+          <div class="theme-section-title">队列容量与同时执行数（持久化到 settings.json）</div>
+          <p class="queue-config-help" id="queueCpuHint">本机 CPU -- 核，建议并发 --。Maven / Gradle 自身已多核并行，并发过大容易把本机或构建服务器打满。</p>
+          <div class="queue-config-grid">
+            <label class="queue-config-field">
+              <span>同时执行数 <span class="mono" id="queueConcurrencyVal">2</span></span>
+              <input type="range" id="queueConcurrencyRange" min="1" max="16" step="1" value="2" />
+            </label>
+            <label class="queue-config-field">
+              <span>队列大小（等待槽） <span class="mono" id="queueMaxSizeVal">32</span></span>
+              <input type="range" id="queueMaxSizeRange" min="1" max="200" step="1" value="32" />
+            </label>
+          </div>
+          <div class="queue-config-actions">
+            <button class="btn btn-xs btn-ghost" id="btnApplyRecommendedQueue">应用建议并发</button>
+            <button class="btn btn-sm btn-primary" id="btnSaveQueueConfig">保存配置</button>
+          </div>
+        </div>
+
+        <div class="queue-section-head">
+          <div class="theme-section-title" style="margin:0;">运行中 / 排队中</div>
+          <button class="btn btn-xs btn-ghost danger-text" id="btnCancelAllQueued">取消全部排队</button>
+        </div>
+        <div class="queue-list" id="queueActiveList"></div>
+
+        <div class="queue-section-head">
+          <div class="theme-section-title" style="margin:0;">最近完成</div>
+          <button class="btn btn-xs btn-ghost" id="btnClearQueueRecent">清空记录</button>
+        </div>
+        <div class="queue-list" id="queueRecentList"></div>
       </div>
     </div>
   </div>

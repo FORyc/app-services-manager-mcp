@@ -86,9 +86,19 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       ]);
       expect(htmlRes.status).toBe(200);
       expect(htmlRes.headers.get("content-type")).toContain("text/html");
-      expect(await htmlRes.text()).toContain("App Services Manager MCP");
+      const html = await htmlRes.text();
+      expect(html).toContain("App Services Manager MCP");
+      expect(html).toContain("任务队列");
+      expect(html).toContain("queueConcurrencyRange");
       expect(cssRes.status).toBe(200);
       expect(jsRes.status).toBe(200);
+      const jsText = await jsRes.text();
+      expect(jsText).toContain("/api/queue");
+      const queueRes = await fetch(`${base1}/api/queue`);
+      expect(queueRes.status).toBe(200);
+      const queueJson = (await queueRes.json()) as { config: { concurrency: number; queueMaxSize: number } };
+      expect(queueJson.config.concurrency).toBeGreaterThanOrEqual(1);
+      expect(queueJson.config.queueMaxSize).toBeGreaterThanOrEqual(1);
 
       // Directory browser detects .idea and pom.xml
       const browseRes = await fetch(

@@ -459,6 +459,71 @@ export interface EnvInventory {
   installJobs: EnvInstallJob[];
 }
 
+export type QueueTaskKind = "start" | "restart" | "compile" | "hot_reload";
+
+export type QueueTaskStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "rejected";
+
+export type QueueTaskSource = "ui" | "mcp" | "api";
+
+export interface QueueTaskSpec {
+  kind: QueueTaskKind;
+  projectRoot: string;
+  serviceName: string;
+  projectName?: string;
+  serviceId?: string;
+  source?: QueueTaskSource;
+}
+
+export interface QueueTask {
+  id: string;
+  kind: QueueTaskKind;
+  projectRoot: string;
+  serviceName: string;
+  projectName?: string;
+  serviceId?: string;
+  source: QueueTaskSource;
+  status: QueueTaskStatus;
+  enqueuedAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  message?: string;
+  error?: string;
+  /** 1-based position among currently waiting tasks. */
+  position?: number;
+}
+
+export interface TaskQueueConfig {
+  /** Max heavy tasks executing at once (start / restart / compile / hot_reload). */
+  concurrency: number;
+  /** Max waiting (not yet running) tasks. New submissions are rejected when full. */
+  queueMaxSize: number;
+  paused: boolean;
+}
+
+export interface TaskQueueSnapshot {
+  config: TaskQueueConfig;
+  running: QueueTask[];
+  queued: QueueTask[];
+  recent: QueueTask[];
+  counts: {
+    running: number;
+    queued: number;
+    recent: number;
+  };
+}
+
+export interface TaskQueuePublicSnapshot extends TaskQueueSnapshot {
+  cpuCount: number;
+  recommendedConcurrency: number;
+}
+
 export type DaemonEvent =
   | { type: "projects_changed"; timestamp: string; projects: string[] }
   | {
@@ -473,7 +538,8 @@ export type DaemonEvent =
       port?: number;
     }
   | { type: "daemon_stats"; timestamp: string; stats: DaemonStats }
-  | { type: "env_install_job"; timestamp: string; job: EnvInstallJob };
+  | { type: "env_install_job"; timestamp: string; job: EnvInstallJob }
+  | { type: "queue_update"; timestamp: string; queue: TaskQueuePublicSnapshot };
 
 export interface ProjectIdentity {
   projectRoot: string;

@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **任务队列与编译/启动负载控制**：
+  - 新增 `TaskQueue`（`src/runtime/taskQueue.ts`）：桌面端与 MCP 的 `start` / `restart` / `compile` / `hot_reload` 进入同一全局队列；可配置同时执行数（默认 2，1~16）与等待队列容量（默认 32，1~200），持久化于 `<stateDir>/settings.json`。
+  - 同一服务的重任务串行执行；支持暂停调度、取消排队、清空最近记录。队列满返回 HTTP 429，取消排队中的调用返回 409。
+  - 新增 API：`GET /api/queue`、`POST /api/queue/pause`、`POST /api/queue/:id/cancel`、`POST /api/queue/cancel-all`、`POST /api/queue/clear`；SSE 事件 `queue_update`。
+  - 桌面端顶栏/侧边栏「任务队列」面板可配置并发与容量，展示运行/排队/最近完成，并提供项目「全部启动」（走队列）与「全部停止」。
+  - MCP 新增 `list_task_queue`、`cancel_queued_task`（共 12 个标准工具）。
+  - 新增跨平台测试 `tests/taskQueue.test.ts`。
+
 ## [0.3.3] - 2026-12-20
 
 ### Added

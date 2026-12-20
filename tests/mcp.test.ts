@@ -82,10 +82,11 @@ describe("MCP Server End-to-End", () => {
     await fs.rm(projectDir, { recursive: true, force: true });
   });
 
-  it("lists all 10 concise MCP tools", async () => {
+  it("lists all 12 concise MCP tools", async () => {
     const res = await mcpClient.listTools();
     const names = res.tools.map((t) => t.name).sort();
     expect(names).toEqual([
+      "cancel_queued_task",
       "check_environment",
       "check_health",
       "compile_service",
@@ -93,6 +94,7 @@ describe("MCP Server End-to-End", () => {
       "get_logs",
       "hot_reload_service",
       "list_services",
+      "list_task_queue",
       "restart_service",
       "start_service",
       "stop_service",
