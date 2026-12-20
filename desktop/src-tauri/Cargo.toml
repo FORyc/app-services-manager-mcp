@@ -1,6 +1,6 @@
 [package]
 name = "app-services-manager-mcp-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "Low-memory native desktop console for app-services-manager-mcp (multi-language local application service manager)"
 authors = ["wangxuan"]
 edition = "2021"

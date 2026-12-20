@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+### Fixed
+- **Windows 桌面端首次启动修复**：解决安装后打开直接显示 `127.0.0.1 拒绝连接 (ERR_CONNECTION_REFUSED)` 的问题。
+  - 修复 Tauri WebView2 与后台 Daemon 的启动竞态：窗口启动时先隐藏，待 Daemon 监听就绪后再显式导航并显示窗口。
+  - 补全 Windows 下的 Node.js 自动探测路径（`PATH`、`nvm-windows` `NVM_SYMLINK`/`NVM_HOME`/`nvm4w`、`Program Files\nodejs`、Volta、fnm、Scoop 与托管目录）。
+  - 剥离 Windows `\\?\` 扩展路径前缀并采用逐段 `.join()` 查找打包内的 `dist/cli.js`。
+  - 打包 `dist/` 时自动生成 `dist/package.json`（`"type": "module"`），修复 Node.js 20（`< 22.12`）下的 ESM 启动报错。
+  - 将 Daemon 启动输出落盘到 `<stateDir>/system-logs/daemon-bootstrap.log`，延长等待至 12s 并检测进程早退，启动失败时展示中文诊断页替代裸浏览器错误页。
+
 ## [0.3.0] - 2026-12-20
 
 - **软件皮肤与界面样式配置化管理（TODO #10）**：
