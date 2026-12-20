@@ -56,6 +56,15 @@ try {
     dereference: true,
     filter: (src) => path.basename(src) !== ".bin" && path.basename(src) !== ".package-lock.json",
   });
+  // Ensure bundled dist/ always has its own package.json with "type": "module"
+  // so Node.js 20 (< 22.12, before default ESM syntax detection) can run dist/cli.js
+  // inside packaged desktop apps (.msi/.exe/.dmg/.deb/.rpm) without the repo root package.json.
+  const distPkgPath = path.join(distDir, "package.json");
+  fs.writeFileSync(
+    distPkgPath,
+    JSON.stringify({ name: "app-services-manager-mcp-runtime", private: true, type: "module" }, null, 2) + "\n",
+    "utf8"
+  );
   const count = fs.readdirSync(target).filter((n) => !n.startsWith(".")).length;
   console.log(`[bundle-runtime-deps] bundled ${count} production packages into dist/node_modules`);
 } finally {

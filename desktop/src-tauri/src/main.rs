@@ -335,16 +335,24 @@ fn find_cli_under_usr_lib(lib_dir: &PathBuf) -> Option<PathBuf> {
 }
 
 fn locate_cli_script(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
+    fn join_segments(base: &PathBuf, segments: &[&str]) -> PathBuf {
+        let mut p = base.clone();
+        for seg in segments {
+            p.push(seg);
+        }
+        p
+    }
+    const REL_CANDIDATES: &[&[&str]] = &[
+        &["dist", "cli.js"],
+        &["_up_", "_up_", "dist", "cli.js"],
+        &["resources", "dist", "cli.js"],
+        &["resources", "_up_", "_up_", "dist", "cli.js"],
+        &["cli.js"],
+    ];
     if let Some(res) = resource_dir {
         let res = normalize_path_for_node(res);
-        for rel in [
-            "dist/cli.js",
-            "_up_/_up_/dist/cli.js",
-            "resources/dist/cli.js",
-            "resources/_up_/_up_/dist/cli.js",
-            "cli.js",
-        ] {
-            let candidate = res.join(rel);
+        for segs in REL_CANDIDATES {
+            let candidate = join_segments(&res, segs);
             if candidate.is_file() {
                 return Some(normalize_path_for_node(candidate));
             }
@@ -384,13 +392,9 @@ fn locate_cli_script(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
         // Resolve symlinks so launchers that symlink the binary still find dist/cli.js.
         let exe = normalize_path_for_node(std::fs::canonicalize(&exe).unwrap_or(exe));
         for ancestor in exe.ancestors().take(6) {
-            for rel in [
-                "dist/cli.js",
-                "_up_/_up_/dist/cli.js",
-                "resources/dist/cli.js",
-                "resources/_up_/_up_/dist/cli.js",
-            ] {
-                let candidate = ancestor.join(rel);
+            let base = ancestor.to_path_buf();
+            for segs in REL_CANDIDATES.iter().take(4) {
+                let candidate = join_segments(&base, segs);
                 if candidate.is_file() {
                     return Some(normalize_path_for_node(candidate));
                 }
