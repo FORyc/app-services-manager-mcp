@@ -1,6 +1,6 @@
 {
   "name": "app-services-manager-mcp",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Agent-friendly multi-language local application service manager and MCP server (persistent daemon + thin MCP layer + low-memory desktop console). Built-in service adapters: Java/Spring Boot and Frontend (Vite/Next.js/...); more languages on the roadmap.",
   "repository": {
     "type": "git",
