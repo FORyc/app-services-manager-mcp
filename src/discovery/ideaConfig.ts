@@ -234,27 +234,35 @@ export function parseIdeaRunConfigsFromXml(
 
 /**
  * Load IntelliJ IDEA Run Configurations from:
- * 1. .idea/runConfigurations/*.xml (shared, higher priority)
- * 2. .idea/workspace.xml (<component name="RunManager">)
+ * 1. .run/*.xml / .run/*.run.xml (IntelliJ IDEA 2020+ "Store as project file", highest priority)
+ * 2. .idea/runConfigurations/*.xml (legacy shared run configurations)
+ * 3. .idea/workspace.xml (<component name="RunManager">)
  */
 export async function loadIdeaRunConfigs(projectRoot: string): Promise<IdeaRunConfig[]> {
   const resolvedRoot = path.resolve(projectRoot);
   const ideaDir = path.join(resolvedRoot, ".idea");
   const byName = new Map<string, IdeaRunConfig>();
 
-  // 1. Shared runConfigurations/*.xml (higher priority)
-  const sharedDir = path.join(ideaDir, "runConfigurations");
-  try {
-    const files = (await fs.readdir(sharedDir)).filter((f) => f.endsWith(".xml")).sort();
-    for (const file of files) {
-      const content = await fs.readFile(path.join(sharedDir, file), "utf8").catch(() => "");
-      if (!content) continue;
-      for (const cfg of parseIdeaRunConfigsFromXml(content, resolvedRoot, "idea-shared")) {
-        byName.set(cfg.name, cfg);
+  // 1. Shared .run/*.xml and .idea/runConfigurations/*.xml (higher priority than workspace.xml)
+  const sharedDirs = [
+    path.join(resolvedRoot, ".run"),
+    path.join(ideaDir, "runConfigurations"),
+  ];
+  for (const sharedDir of sharedDirs) {
+    try {
+      const files = (await fs.readdir(sharedDir)).filter((f) => f.endsWith(".xml")).sort();
+      for (const file of files) {
+        const content = await fs.readFile(path.join(sharedDir, file), "utf8").catch(() => "");
+        if (!content) continue;
+        for (const cfg of parseIdeaRunConfigsFromXml(content, resolvedRoot, "idea-shared")) {
+          if (!byName.has(cfg.name)) {
+            byName.set(cfg.name, cfg);
+          }
+        }
       }
+    } catch {
+      // directory not present
     }
-  } catch {
-    // no shared runConfigurations directory
   }
 
   // 2. .idea/workspace.xml (<component name="RunManager">)
