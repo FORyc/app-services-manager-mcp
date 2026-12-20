@@ -270,7 +270,11 @@ describe("direct java launch helpers", () => {
     const mf = buildManifestMf(["/tmp/app/target/classes", "/tmp/lib/foo.jar"]);
     expect(mf).toContain("Manifest-Version: 1.0");
     expect(mf).toContain("Class-Path:");
-    expect(mf).toContain("foo.jar");
+    // Windows file:///D:/... URLs exceed 72 bytes, so wrapManifest72 splits
+    // "foo.jar" across a continuation line ("foo.ja" + "\r\n r"). JAR spec
+    // concatenates by dropping the newline+space; assert the reconstructed value.
+    const unwrapped = mf.replace(/\r\n /g, "");
+    expect(unwrapped).toContain("foo.jar");
     expect(mf.endsWith("\r\n\r\n") || mf.endsWith("\r\n")).toBe(true);
   });
 
