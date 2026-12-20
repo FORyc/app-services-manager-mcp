@@ -96,7 +96,7 @@ function readPackageMetadata(): { version: string; repo: string | null } {
       // try next
     }
   }
-  return { version: "0.3.3", repo: null };
+  return { version: "0.3.4", repo: null };
 }
 
 /** Default GitHub repository used for update checks when none is configured. */
