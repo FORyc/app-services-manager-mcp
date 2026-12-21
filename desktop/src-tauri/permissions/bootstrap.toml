@@ -1,0 +1,14 @@
+[[permission]]
+identifier = "allow-get-bootstrap-status"
+description = "Allows the splash page to read Daemon bootstrap status"
+commands.allow = ["get_bootstrap_status"]
+
+[[permission]]
+identifier = "allow-retry-daemon-start"
+description = "Allows the splash page to retry starting the Daemon"
+commands.allow = ["retry_daemon_start"]
+
+[[permission]]
+identifier = "allow-open-log-dir"
+description = "Allows the splash page to open the system-logs directory"
+commands.allow = ["open_log_dir"]

@@ -132,6 +132,40 @@ describe("UI close / stop Daemon setting", () => {
     expect(vm.version).toMatch(/^\d+\.\d+\.\d+/);
   });
 
+  it("GET /api/health and /ping return 503 immediately after shutdown is requested", async () => {
+    const stateDir = await makeTempDir("spring-mcp-health-503-");
+    const daemon = new DaemonServer({ port: 0, stateDir, writeStateFile: false, persistProjects: false });
+    daemons.push(daemon);
+    const st = await daemon.start();
+    const base = "http://127.0.0.1:" + st.port;
+
+    const shutdownP = fetch(base + "/api/shutdown", { method: "POST" });
+    let healthStatus = 0;
+    let healthBody: { ok?: boolean; shuttingDown?: boolean; pid?: number; version?: string } = {};
+    let pingStatus = 0;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const healthRes = await fetch(base + "/api/health");
+        healthStatus = healthRes.status;
+        healthBody = (await healthRes.json()) as typeof healthBody;
+        const pingRes = await fetch(base + "/ping");
+        pingStatus = pingRes.status;
+        if (healthStatus === 503) break;
+      } catch {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(healthStatus).toBe(503);
+    expect(healthBody.ok).toBe(false);
+    expect(healthBody.shuttingDown).toBe(true);
+    expect(healthBody.pid).toBe(process.pid);
+    expect(healthBody.version).toMatch(/^\d+\.\d+\.\d+/);
+    expect(pingStatus).toBe(503);
+    const shutRes = await shutdownP;
+    expect(shutRes.status).toBe(200);
+  });
+
   it("POST /api/shutdown accepts text/plain (sendBeacon) and exits the Daemon process", async () => {
     const stateDir = await makeTempDir("spring-mcp-settings-");
     const cli = path.join(repoRoot, "dist", "cli.js");
