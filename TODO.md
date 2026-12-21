@@ -5,8 +5,16 @@
 ## 接下来的行动
 
 - [x] 创建 GitHub 仓库并推送本地 `main` 分支代码
-- [ ] 推送 `v0.2.0` 标签，验证 GitHub Actions 自动打包 macOS（arm64 / x64）、Windows（x64）与 Linux（x64：`.deb` / `.rpm` / `.AppImage`）桌面安装包及应用内更新检测
+- [x] 推送 `v0.2.0` 标签，验证 GitHub Actions 自动打包 macOS（arm64 / x64）、Windows（x64）与 Linux（x64：`.deb` / `.rpm` / `.AppImage`）桌面安装包及应用内更新检测（已完成；线上已发至 `v0.3.7`）
 - [x] **Linux 环境打包与运行支持**：Tauri v2 Linux 打包配置（`.deb` / `.rpm` / `.AppImage`）、Linux Node 多路径解析与资源定位、`asm-mcp ui` Linux/无头回退、CI 增加 `ubuntu-22.04`，并在 Linux 上实际打包与运行验证
+
+## 迭代路线图
+
+- [x] **v0.3.8**：本地内置暗色 Loading/失败诊断页 + 关闭重开竞态修复
+- [ ] **v0.4.0**：界面瘦身（顶栏收口进左侧设置、6 张 KPI 卡压成紧凑状态条、服务紧凑行 + 详情抽屉、状态筛选 + 多 Tab 可调高日志抽屉）+ 冷启动 3 步引导与 Cursor/Claude Code MCP 一键接入
+- [ ] **v0.5.0**：服务级参数可视化覆盖、自定义启动组（Launch Groups）+ `dependsOn` 有序启动、端口冲突诊断与一键释放
+- [ ] **v0.6.0**：主界面 Agent 实时活动条 + Python（`uv` / `venv` / `poetry` + FastAPI / Uvicorn / Flask）与 Go（`go.mod` / `cmd/*`）适配器
+- [ ] **v0.7.0**：本地中间件状态感知（MySQL / Redis / Nacos / Docker Compose 在线探测与启动前提醒；不含局域网暴露）
 
 ## 规划中的功能
 
@@ -61,11 +69,7 @@
 - [x] **队列可视化与 Agent 工具**：桌面端任务队列面板、暂停/取消、MCP `list_task_queue` / `cancel_queued_task`。
 - [ ] **后续可选增强**（见功能分析）：`dependsOn` 有序启动、按 CPU/内存自动节流、编译与启动分池、运行中任务取消、跨项目公平调度。
 
-### 12. 网络管理与局域网服务暴露（待评估与设计）
-- [ ] **按服务切换局域网暴露**：评估并支持按需将受管服务的监听地址在 `127.0.0.1`（仅本机）与 `0.0.0.0`（局域网可达）之间切换，并展示本机局域网 IP、访问地址与移动端扫码联调入口。
-- [ ] **安全边界与端口管理**：默认保持仅本机监听；如暴露控制台或服务到局域网，需配套访问令牌/白名单、端口冲突检测与防火墙提示，防止局域网误操作。
-
-### 13. 性能优化：Daemon 低内存占用优化
+### 12. 性能优化：Daemon 低内存占用优化
 - [x] **Java 项目扫描剪枝**：IDEA Run Config 已提供 `mainClass` 时跳过源码扫描；否则 `findSpringBootMainClass()` 优先按命名启发式（`*Application.java` / `*Bootstrap.java` / `*Main.java` / `*Starter.java`）浅层优先查找，避免遍历并整文件读取大量业务 `.java` 文件。
 - [x] **按片段解析 `.idea/workspace.xml`**：仅截取 `<component name="RunManager">...</component>` 片段交给 XML 解析器，避免将数 MB～十几 MB 的整份 `workspace.xml` 转成完整对象树。
 - [x] **限制 Daemon V8 堆上限与透明展示**：桌面端与 CLI 拉起 Daemon 的 `node` 进程增加 `--max-old-space-size=128`（压低峰值 RSS，目标空载/导入大项目后常驻 < 100 MB），并在 UI 内存卡片 hover/副标题补充显示实际 `heapUsedMB`。

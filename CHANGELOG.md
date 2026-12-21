@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-21
+
+### Added
+- **桌面端内置暗色 Loading / 失败诊断页**：Tauri 壳层改为打包 `desktop/splash`（`frontendDist: ../splash`），窗口立即 `visible: true` 显示暗色启动页，不再闪出 WebView2 `ERR_CONNECTION_REFUSED`。启动阶段展示「检测环境 / 等待旧服务释放 / 启动 Daemon / 校验就绪」；失败时提供可折叠诊断（Node / CLI / 端口 / `daemon-bootstrap.log` 尾部）以及「重试启动」「打开日志目录」。
+
+### Fixed
+- **关闭后立刻重开撞上正在退出的旧 Daemon**：`POST /api/shutdown` 立即置 `shuttingDown`；`GET /api/health` 与 `GET /ping` 在关闭过程中返回 HTTP `503`（`{ ok: false, shuttingDown: true, pid, version }`）。桌面壳用 HTTP 健康检查代替纯 TCP 探测：503、版本不一致或无法解析时等待端口释放（最长约 5 秒，仍占用则按 `daemon.json` PID 强杀）再拉起当前安装包 Daemon，并轮询直到 `/api/health` 返回 200。
+- **Tauri WebView 误停服**：`pagehide` + `sendBeacon("/api/shutdown")` 仅在普通浏览器 / `asm-mcp ui` 注册；桌面端窗口关闭停服由壳层 `handle_ui_close` 负责，并等待端口真正释放。
+
 ## [0.3.7] - 2026-12-21
 
 ### Fixed

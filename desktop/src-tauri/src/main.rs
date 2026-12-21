@@ -6,9 +6,11 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::Manager;
+use tauri::{AppHandle, Manager};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -61,6 +63,133 @@ fn daemon_port() -> u16 {
 fn is_daemon_reachable(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+fn wait_for_port_release(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !is_daemon_reachable(port) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    !is_daemon_reachable(port)
+}
+
+#[derive(Debug, Clone)]
+enum DaemonHealth {
+    Healthy { version: String },
+    ShuttingDown { version: Option<String> },
+    Unhealthy,
+    Unreachable,
+}
+
+#[derive(Clone)]
+struct BootstrapStatus {
+    phase: String,
+    stage: String,
+    target_url: String,
+    node_bin: String,
+    cli_script: String,
+    bootstrap_log: String,
+    stderr_tail: String,
+    error: Option<String>,
+}
+
+fn bootstrap_status_json(st: &BootstrapStatus) -> String {
+    let error = match &st.error {
+        Some(e) => format!("\"{}\"", json_escape(e)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"phase\":\"{}\",\"stage\":\"{}\",\"targetUrl\":\"{}\",\"nodeBin\":\"{}\",\"cliScript\":\"{}\",\"bootstrapLog\":\"{}\",\"stderrTail\":\"{}\",\"error\":{}}}",
+        json_escape(&st.phase),
+        json_escape(&st.stage),
+        json_escape(&st.target_url),
+        json_escape(&st.node_bin),
+        json_escape(&st.cli_script),
+        json_escape(&st.bootstrap_log),
+        json_escape(&st.stderr_tail),
+        error
+    )
+}
+
+impl BootstrapStatus {
+    fn loading(port: u16, stage: &str) -> Self {
+        Self {
+            phase: "loading".into(),
+            stage: stage.into(),
+            target_url: format!("http://127.0.0.1:{}", port),
+            node_bin: String::new(),
+            cli_script: String::new(),
+            bootstrap_log: String::new(),
+            stderr_tail: String::new(),
+            error: None,
+        }
+    }
+}
+
+static BOOTSTRAP: Mutex<Option<BootstrapStatus>> = Mutex::new(None);
+static RESOURCE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static BOOTSTRAP_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn current_bootstrap(port: u16) -> BootstrapStatus {
+    BOOTSTRAP
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| BootstrapStatus::loading(port, "正在启动后台服务…"))
+}
+
+fn set_bootstrap_stage(port: u16, stage: &str) {
+    if let Ok(mut slot) = BOOTSTRAP.lock() {
+        let mut st = slot.take().unwrap_or_else(|| BootstrapStatus::loading(port, stage));
+        st.phase = "loading".into();
+        st.stage = stage.into();
+        st.target_url = format!("http://127.0.0.1:{}", port);
+        st.error = None;
+        *slot = Some(st);
+    }
+}
+
+fn patch_bootstrap_paths(node: &str, cli: &str, log: &PathBuf) {
+    if let Ok(mut slot) = BOOTSTRAP.lock() {
+        if let Some(st) = slot.as_mut() {
+            st.node_bin = node.to_string();
+            st.cli_script = cli.to_string();
+            st.bootstrap_log = log.display().to_string();
+        }
+    }
+}
+
+fn set_bootstrap_ready(port: u16, res: &DaemonStartResult) {
+    if let Ok(mut slot) = BOOTSTRAP.lock() {
+        *slot = Some(BootstrapStatus {
+            phase: "ready".into(),
+            stage: "已就绪".into(),
+            target_url: format!("http://127.0.0.1:{}", port),
+            node_bin: res.node_bin.clone(),
+            cli_script: res.cli_script.clone(),
+            bootstrap_log: res.bootstrap_log.display().to_string(),
+            stderr_tail: res.stderr_tail.clone(),
+            error: None,
+        });
+    }
+}
+
+fn set_bootstrap_error(port: u16, res: &DaemonStartResult) {
+    if let Ok(mut slot) = BOOTSTRAP.lock() {
+        *slot = Some(BootstrapStatus {
+            phase: "error".into(),
+            stage: "启动失败".into(),
+            target_url: format!("http://127.0.0.1:{}", port),
+            node_bin: res.node_bin.clone(),
+            cli_script: res.cli_script.clone(),
+            bootstrap_log: res.bootstrap_log.display().to_string(),
+            stderr_tail: res.stderr_tail.clone(),
+            error: res.error.clone(),
+        });
+    }
 }
 
 /// Return the newest `<dir>/<version>/<suffix>` binary (versions compared numerically).
@@ -643,24 +772,41 @@ fn http_request_daemon(
     Some((status, body))
 }
 
-/// GET /api/health and return the Daemon `version` field when present.
-fn get_daemon_health_version(port: u16) -> Option<String> {
-    let (status, body) = http_request_daemon(
+fn probe_daemon_health(port: u16) -> DaemonHealth {
+    match http_request_daemon(
         port,
         "GET",
         "/api/health",
         "",
         Duration::from_millis(800),
-    )?;
-    if !(200..300).contains(&status) {
-        return None;
+    ) {
+        Some((status, body)) => {
+            let version = json_string_field(&body, "version")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let shutting =
+                json_bool_field(&body, "shuttingDown").unwrap_or(false) || status == 503;
+            if shutting {
+                return DaemonHealth::ShuttingDown { version };
+            }
+            if (200..300).contains(&status) {
+                match version {
+                    Some(v) => DaemonHealth::Healthy { version: v },
+                    None => DaemonHealth::Unhealthy,
+                }
+            } else {
+                DaemonHealth::Unhealthy
+            }
+        }
+        None => DaemonHealth::Unreachable,
     }
-    let version = json_string_field(&body, "version")?.trim().to_string();
-    if version.is_empty() {
-        None
-    } else {
-        Some(version)
-    }
+}
+
+fn is_daemon_http_ready(port: u16, expected_version: &str) -> bool {
+    matches!(
+        probe_daemon_health(port),
+        DaemonHealth::Healthy { version } if version == expected_version
+    )
 }
 
 /// Read Daemon PID from daemon.json (current) or state.json (legacy / task alias).
@@ -714,19 +860,12 @@ fn kill_pid(pid: u32) -> bool {
 /// POST /api/shutdown, wait up to ~5s for the port to free, then kill PID from state files.
 fn replace_outdated_daemon(port: u16) -> bool {
     let _ = post_to_daemon_checked(port, "/api/shutdown", "{}", Duration::from_secs(2));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && is_daemon_reachable(port) {
-        thread::sleep(Duration::from_millis(100));
-    }
-    if !is_daemon_reachable(port) {
+    if wait_for_port_release(port, Duration::from_secs(5)) {
         return true;
     }
     if let Some(pid) = read_daemon_pid_from_state() {
         let _ = kill_pid(pid);
-        let extra = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < extra && is_daemon_reachable(port) {
-            thread::sleep(Duration::from_millis(100));
-        }
+        let _ = wait_for_port_release(port, Duration::from_secs(2));
     }
     !is_daemon_reachable(port)
 }
@@ -816,11 +955,7 @@ fn handle_ui_close(port: u16) {
         return;
     }
     let http_ok = post_to_daemon_checked(port, "/api/shutdown", "{}", Duration::from_secs(2));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && is_daemon_reachable(port) {
-        thread::sleep(Duration::from_millis(100));
-    }
-    if !is_daemon_reachable(port) {
+    if wait_for_port_release(port, Duration::from_secs(5)) {
         tauri_log(
             "INFO",
             "tauri.ui_closed_daemon_stopped",
@@ -833,17 +968,27 @@ fn handle_ui_close(port: u16) {
         return;
     }
     let killed = terminate_spawned_daemon();
+    if let Some(pid) = read_daemon_pid_from_state() {
+        let _ = kill_pid(pid);
+    }
+    let released = wait_for_port_release(port, Duration::from_secs(2));
     tauri_log(
-        if killed { "WARN" } else { "ERROR" },
-        "tauri.ui_closed_daemon_stop_failed",
-        if killed {
+        if released { "WARN" } else { "ERROR" },
+        if released {
+            "tauri.ui_closed_daemon_force_stopped"
+        } else {
+            "tauri.ui_closed_daemon_stop_failed"
+        },
+        if released {
+            "Graceful Daemon shutdown did not complete in time; force-stopped the hosted process and waited for the port to free"
+        } else if killed {
             "Graceful Daemon shutdown did not complete; terminated the Daemon process spawned by this shell"
         } else {
             "Graceful Daemon shutdown did not complete and the Daemon was not spawned by this shell; leaving it running"
         },
         Some(&format!(
-            "{{\"httpShutdownAccepted\":{},\"port\":{}}}",
-            http_ok, port
+            "{{\"httpShutdownAccepted\":{},\"port\":{},\"killedSpawned\":{}}}",
+            http_ok, port, killed
         )),
     );
 }
@@ -867,91 +1012,67 @@ fn read_log_tail(path: &PathBuf, max_lines: usize) -> String {
     lines[start..].join("\n").trim().to_string()
 }
 
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
+fn apply_bootstrap_result(app: &AppHandle, port: u16, start_result: &DaemonStartResult) {
+    if start_result.ok {
+        set_bootstrap_ready(port, start_result);
+        if let Some(win) = app.get_webview_window("main") {
+            if let Ok(url) = tauri::Url::parse(&format!("http://127.0.0.1:{}", port)) {
+                let _ = win.navigate(url);
+            }
+            let _ = win.show();
+            let _ = win.set_focus();
         }
-    }
-    out
-}
-
-fn percent_encode_utf8(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
-fn build_error_data_url(port: u16, res: &DaemonStartResult) -> String {
-    let err_msg = res
-        .error
-        .as_deref()
-        .unwrap_or("后台 Node.js 服务未能在预期时间内响应。");
-    let tail_block = if res.stderr_tail.is_empty() {
-        "（无启动输出，可能是未找到 Node.js 或进程被拦截）".to_string()
     } else {
-        res.stderr_tail.clone()
-    };
-    let html = format!(
-        r#"<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<title>App Services Manager MCP — 启动诊断</title>
-<style>
-  body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; background:#0f172a; color:#e2e8f0; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:24px; box-sizing:border-box; }}
-  .card {{ max-width:760px; width:100%; background:#1e293b; border:1px solid #334155; border-radius:14px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,.45); }}
-  h1 {{ margin:0 0 10px; font-size:20px; color:#f8fafc; }}
-  p.lead {{ margin:0 0 18px; color:#cbd5e1; line-height:1.6; font-size:14px; }}
-  .err {{ background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.35); color:#fecaca; padding:12px 14px; border-radius:8px; font-size:13px; margin-bottom:16px; word-break:break-word; }}
-  .kv {{ display:grid; grid-template-columns:130px 1fr; gap:8px 12px; font-size:13px; margin-bottom:16px; }}
-  .k {{ color:#94a3b8; }}
-  .v {{ color:#f1f5f9; font-family:Consolas,Menlo,monospace; word-break:break-all; }}
-  pre {{ background:#020617; border:1px solid #334155; border-radius:8px; padding:12px; font-size:12px; color:#cbd5e1; overflow:auto; max-height:200px; white-space:pre-wrap; word-break:break-word; margin:0 0 18px; }}
-  .actions {{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; }}
-  button {{ background:#3b82f6; color:#fff; border:none; border-radius:8px; padding:9px 18px; font-size:13px; cursor:pointer; font-weight:600; }}
-  button:hover {{ background:#2563eb; }}
-  .hint {{ font-size:12px; color:#94a3b8; }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <h1>后台服务（Daemon）未能启动</h1>
-    <p class="lead">桌面端无法连接到本地服务 <code>127.0.0.1:{port}</code>。请检查系统是否已安装 <strong>Node.js &gt;= 20</strong>（若使用 nvm-windows，请先执行 <code>nvm use 20</code> 或更高版本），或根据下方诊断信息排查。</p>
-    <div class="err">{err}</div>
-    <div class="kv">
-      <div class="k">Node.js 路径</div><div class="v">{node}</div>
-      <div class="k">CLI 脚本路径</div><div class="v">{cli}</div>
-      <div class="k">启动日志文件</div><div class="v">{log_path}</div>
-    </div>
-    <pre>{tail}</pre>
-    <div class="actions">
-      <button onclick="window.location.href='http://127.0.0.1:{port}'">重新连接 127.0.0.1:{port}</button>
-      <span class="hint">也可在终端运行 <code>node &quot;{cli}&quot; daemon --port {port}</code> 查看完整报错</span>
-    </div>
-  </div>
-</body>
-</html>"#,
-        port = port,
-        err = html_escape(err_msg),
-        node = html_escape(&res.node_bin),
-        cli = html_escape(&res.cli_script),
-        log_path = html_escape(&res.bootstrap_log.display().to_string()),
-        tail = html_escape(&tail_block),
-    );
-    format!("data:text/html;charset=utf-8,{}", percent_encode_utf8(&html))
+        set_bootstrap_error(port, start_result);
+    }
+}
+
+fn run_daemon_bootstrap(app: &AppHandle, port: u16, resource_dir: Option<PathBuf>) {
+    let start_result = ensure_daemon_running(port, resource_dir);
+    apply_bootstrap_result(app, port, &start_result);
+}
+
+#[tauri::command]
+fn get_bootstrap_status() -> String {
+    bootstrap_status_json(&current_bootstrap(daemon_port()))
+}
+
+#[tauri::command]
+fn retry_daemon_start(app: AppHandle) -> String {
+    let port = daemon_port();
+    if BOOTSTRAP_BUSY.swap(true, Ordering::SeqCst) {
+        return bootstrap_status_json(&current_bootstrap(port));
+    }
+    set_bootstrap_stage(port, "正在重新启动后台服务…");
+    let res_dir = RESOURCE_DIR.lock().ok().and_then(|g| g.clone());
+    thread::spawn(move || {
+        run_daemon_bootstrap(&app, port, res_dir);
+        BOOTSTRAP_BUSY.store(false, Ordering::SeqCst);
+    });
+    bootstrap_status_json(&current_bootstrap(port))
+}
+
+#[tauri::command]
+fn open_log_dir() -> Result<String, String> {
+    let dir = state_dir().join("system-logs");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.display().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("explorer");
+        cmd.arg(&path);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(&dir).spawn();
+    }
+    Ok(path)
 }
 
 fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStartResult {
@@ -961,44 +1082,56 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
 
     let expected_version = env!("CARGO_PKG_VERSION");
     let mut upgraded_from: Option<String> = None;
-    if is_daemon_reachable(port) {
-        match get_daemon_health_version(port) {
-            Some(running) if running == expected_version => {
-                tauri_log(
-                    "INFO",
-                    "tauri.daemon_already_running",
-                    "Daemon already reachable",
-                    Some(&format!(
-                        "{{\"version\":\"{}\",\"port\":{}}}",
-                        json_escape(&running),
-                        port
-                    )),
-                );
-                return DaemonStartResult {
-                    ok: true,
-                    node_bin: String::new(),
-                    cli_script: String::new(),
-                    bootstrap_log,
-                    error: None,
-                    stderr_tail: String::new(),
-                };
-            }
-            running => {
-                let from_version = running.unwrap_or_else(|| "unknown".to_string());
-                tauri_log(
-                    "INFO",
-                    "tauri.daemon_version_mismatch",
-                    "Reachable Daemon version differs from this desktop shell; replacing it",
-                    Some(&format!(
-                        "{{\"fromVersion\":\"{}\",\"toVersion\":\"{}\",\"port\":{}}}",
-                        json_escape(&from_version),
-                        json_escape(expected_version),
-                        port
-                    )),
-                );
-                let _ = replace_outdated_daemon(port);
-                upgraded_from = Some(from_version);
-            }
+    set_bootstrap_stage(port, "检测环境…");
+    match probe_daemon_health(port) {
+        DaemonHealth::Healthy { version } if version == expected_version => {
+            tauri_log(
+                "INFO",
+                "tauri.daemon_already_running",
+                "Daemon already reachable",
+                Some(&format!(
+                    "{{\"version\":\"{}\",\"port\":{}}}",
+                    json_escape(&version),
+                    port
+                )),
+            );
+            return DaemonStartResult {
+                ok: true,
+                node_bin: String::new(),
+                cli_script: String::new(),
+                bootstrap_log,
+                error: None,
+                stderr_tail: String::new(),
+            };
+        }
+        DaemonHealth::Unreachable if !is_daemon_reachable(port) => {}
+        other => {
+            let from_version = match &other {
+                DaemonHealth::Healthy { version } => version.clone(),
+                DaemonHealth::ShuttingDown { version } => {
+                    version.clone().unwrap_or_else(|| "unknown".to_string())
+                }
+                _ => "unknown".to_string(),
+            };
+            let event = match &other {
+                DaemonHealth::ShuttingDown { .. } => "tauri.daemon_shutting_down",
+                DaemonHealth::Healthy { .. } => "tauri.daemon_version_mismatch",
+                _ => "tauri.daemon_unhealthy",
+            };
+            tauri_log(
+                "INFO",
+                event,
+                "Existing Daemon is shutting down, version-mismatched, or unhealthy; waiting for the port to free",
+                Some(&format!(
+                    "{{\"fromVersion\":\"{}\",\"toVersion\":\"{}\",\"port\":{}}}",
+                    json_escape(&from_version),
+                    json_escape(expected_version),
+                    port
+                )),
+            );
+            set_bootstrap_stage(port, "等待旧服务释放…");
+            let _ = replace_outdated_daemon(port);
+            upgraded_from = Some(from_version);
         }
     }
 
@@ -1009,6 +1142,8 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "asm-mcp (PATH fallback)".to_string());
+    patch_bootstrap_paths(&node_str, &cli_str, &bootstrap_log);
+    set_bootstrap_stage(port, "启动 Daemon…");
 
     if cli_script.is_none() {
         tauri_log(
@@ -1132,10 +1267,11 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
         }
     };
 
+    set_bootstrap_stage(port, "校验就绪…");
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
-        if is_daemon_reachable(port) {
-            tauri_log("INFO", "tauri.daemon_ready", "Daemon became reachable after spawn", None);
+        if is_daemon_http_ready(port, expected_version) {
+            tauri_log("INFO", "tauri.daemon_ready", "Daemon HTTP health became ready after spawn", None);
             log_upgraded();
             return DaemonStartResult {
                 ok: true,
@@ -1152,7 +1288,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
             .ok()
             .and_then(|mut slot| slot.as_mut().and_then(|c| c.try_wait().ok().flatten()));
         if let Some(status) = exited {
-            if is_daemon_reachable(port) {
+            if is_daemon_http_ready(port, expected_version) {
                 log_upgraded();
                 return DaemonStartResult {
                     ok: true,
@@ -1207,11 +1343,20 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
 
 fn main() {
     let port = daemon_port();
-    DAEMON_PORT_FOR_LOG.store(port, std::sync::atomic::Ordering::Relaxed);
+    DAEMON_PORT_FOR_LOG.store(port, Ordering::Relaxed);
+    set_bootstrap_stage(port, "检测环境…");
 
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap_status,
+            retry_daemon_start,
+            open_log_dir
+        ])
         .setup(move |app| {
             let res_dir = app.path().resource_dir().ok();
+            if let Ok(mut slot) = RESOURCE_DIR.lock() {
+                *slot = res_dir.clone();
+            }
             tauri_log(
                 "INFO",
                 "tauri.start",
@@ -1223,21 +1368,12 @@ fn main() {
                     port
                 )),
             );
-            let start_result = ensure_daemon_running(port, res_dir);
-            if let Some(win) = app.get_webview_window("main") {
-                if start_result.ok {
-                    if let Ok(url) = tauri::Url::parse(&format!("http://127.0.0.1:{}", port)) {
-                        let _ = win.navigate(url);
-                    }
-                } else {
-                    let err_url = build_error_data_url(port, &start_result);
-                    if let Ok(url) = tauri::Url::parse(&err_url) {
-                        let _ = win.navigate(url);
-                    }
-                }
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            let handle = app.handle().clone();
+            BOOTSTRAP_BUSY.store(true, Ordering::SeqCst);
+            thread::spawn(move || {
+                run_daemon_bootstrap(&handle, port, res_dir);
+                BOOTSTRAP_BUSY.store(false, Ordering::SeqCst);
+            });
             Ok(())
         })
         .build(tauri::generate_context!());

@@ -2445,26 +2445,28 @@ async function saveStopDaemonOnUiClose(checked) {
   void loadAppSettings();
   void loadQueueSnapshot();
 
-  // Browser / "spring-mcp ui" mode only: inside Tauri the native shell (main.rs)
-  // handles window close, so reloading the webview never stops the Daemon.
-  window.addEventListener("pagehide", (event) => {
-    if (event.persisted) return;
-    if (isTauriShell()) return;
-    if (!uiCloseSetting.stopDaemonOnUiClose) return;
-    try {
-      if (navigator.sendBeacon) {
-        const blob = new Blob(["{}"], { type: "text/plain" });
-        if (navigator.sendBeacon("/api/shutdown", blob)) return;
+  // Browser / "asm-mcp ui" mode only. Inside Tauri, pagehide fires on webview
+  // reload/navigate and must NOT stop the Daemon; window close is handled by
+  // the native shell (handle_ui_close).
+  if (!isTauriShell()) {
+    window.addEventListener("pagehide", (event) => {
+      if (event.persisted) return;
+      if (!uiCloseSetting.stopDaemonOnUiClose) return;
+      try {
+        if (navigator.sendBeacon) {
+          const blob = new Blob(["{}"], { type: "text/plain" });
+          if (navigator.sendBeacon("/api/shutdown", blob)) return;
+        }
+      } catch {
+        // fall through to keepalive fetch
       }
-    } catch {
-      // fall through to keepalive fetch
-    }
-    try {
-      void fetch("/api/shutdown", { method: "POST", keepalive: true }).catch(() => undefined);
-    } catch {
-      // ignore
-    }
-  });
+      try {
+        void fetch("/api/shutdown", { method: "POST", keepalive: true }).catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    });
+  }
 })();
 
 async function loadQueueSnapshot() {

@@ -49,7 +49,7 @@ import {
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.3.7";
+export const DAEMON_VERSION = "0.3.8";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -150,6 +150,7 @@ export class DaemonServer {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private uiPublicDir?: string;
   private server?: http.Server;
+  private shuttingDown = false;
 
   constructor(options: DaemonServerOptions = {}) {
     this.host = options.host ?? DEFAULT_DAEMON_HOST;
@@ -494,6 +495,15 @@ export class DaemonServer {
       }
 
       if (method === "GET" && (pathname === "/ping" || pathname === "/api/health")) {
+        if (this.shuttingDown) {
+          sendJson(res, 503, {
+            ok: false,
+            shuttingDown: true,
+            pid: process.pid,
+            version: DAEMON_VERSION,
+          });
+          return;
+        }
         sendJson(res, 200, {
           ok: true,
           pid: process.pid,
@@ -1343,6 +1353,7 @@ export class DaemonServer {
       ) {
         // Body is intentionally ignored so navigator.sendBeacon (text/plain) works too.
         req.resume();
+        this.shuttingDown = true;
         sendJson(res, 200, { ok: true, message: "Shutting down daemon" });
         setTimeout(() => {
           void this.stop();
@@ -1610,6 +1621,7 @@ export class DaemonServer {
   }
 
   public async stop(): Promise<void> {
+    this.shuttingDown = true;
     this.systemLogger.info("daemon", "daemon.stop", `Daemon stopping (PID ${process.pid})`);
     if (this.removeProcessHooks) {
       this.removeProcessHooks();

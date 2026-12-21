@@ -1,0 +1,11 @@
+{
+  "identifier": "default",
+  "description": "Main window: splash bootstrap commands and default core",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-get-bootstrap-status",
+    "allow-retry-daemon-start",
+    "allow-open-log-dir"
+  ]
+}

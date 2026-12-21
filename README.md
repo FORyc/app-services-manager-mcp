@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.3.7`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.3.8`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
@@ -45,7 +45,8 @@
 
 ### 5. 极低内存跨平台桌面端
 - **macOS / Windows / Linux 三端支持**：基于 Tauri v2 打包（macOS `.dmg` / `.app`、Windows `.exe` / `.msi`、Linux `.deb` / `.rpm` / `.AppImage`），亦可通过 `asm-mcp ui` 独立窗口启动。
-- **安装升级自动换新 Daemon**：桌面壳启动时若端口已有 Daemon，会 `GET /api/health` 比对 `version` 与当前安装包版本；不一致或无法解析则 `POST /api/shutdown`，最多约 5 秒等待端口释放，仍不退出则按 `~/.app-services-manager-mcp/daemon.json`（及 `state.json`）中的 PID 兜底终止，再拉起当前安装包自带的 `dist/cli.js`。系统日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
+- **暗色启动 Loading / 失败诊断页**：桌面壳内置 `desktop/splash`（暗色画布 `#0c0e14`），打开软件立即显示 Loading，不再闪出 WebView2 `ERR_CONNECTION_REFUSED`。就绪后切入 `http://127.0.0.1:<port>` 控制台；失败时展示中文原因、可折叠诊断，并提供「重试启动」「打开日志目录」。
+- **安装升级自动换新 Daemon**：桌面壳启动时以 HTTP `GET /api/health` 判定就绪（必须 200 且非 `shuttingDown`，不再只看 TCP 端口）。若端口可连但返回 503、版本与当前安装包不一致或无法解析，则 `POST /api/shutdown`，最多约 5 秒等待端口释放，仍不退出则按 `~/.app-services-manager-mcp/daemon.json`（及 `state.json`）中的 PID 兜底终止，再拉起当前安装包自带的 `dist/cli.js`，并轮询直到 `/api/health` 返回 200。系统日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
 - **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 47891 Daemon、按 `daemon.json` / `state.json` PID 结束进程树、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并结束占用安装目录 `dist` / `_up_\_up_\dist` 的 `node.exe`；并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。钩子不得把 NSIS `$OUTDIR` 改到 `$PLUGINSDIR`。桌面包将 Daemon 资源映射为 `dist/`（不再打进 `_up_/_up_/dist`），且不含 `cli.d.ts` 等声明文件。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
 - **内存卡片透明展示**：KPI「Daemon 内存」主值显示进程 RSS，hover 与副标题补充实际 `heapUsedMB`。
@@ -74,8 +75,8 @@
 
 ### 10. 关闭界面时停止服务开关
 - **侧边栏开关「关闭界面时停止服务」**：位于侧边栏底部版本号上方，用于控制关闭桌面 UI 后 MCP / Daemon 后台服务是否跟随一起关闭；设置持久化到 `<stateDir>/settings.json` 的 `stopDaemonOnUiClose` 字段（默认 `false`，即关闭界面后 Daemon / MCP 服务继续在后台常驻，AI 会话可继续使用）。
-- **Tauri 原生窗口关闭**：开启后，Tauri 桌面壳在窗口/应用退出时读取该设置，向 `POST /api/shutdown` 发送优雅关闭请求（停止所有受管服务并退出 Daemon），失败时仅终止由本窗口拉起的 Daemon 进程，并将处理结果写入系统日志。
-- **浏览器 / `asm-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭；Tauri 内嵌页面不注册该行为，刷新页面不会误停 Daemon。
+- **Tauri 原生窗口关闭**：开启后，Tauri 桌面壳在窗口/应用退出时读取该设置，向 `POST /api/shutdown` 发送优雅关闭请求（停止所有受管服务并退出 Daemon），并等待端口真正释放；超时则强杀托管进程。失败时仅终止由本窗口拉起的 Daemon 进程，并将处理结果写入系统日志。
+- **浏览器 / `asm-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭。**Tauri 内嵌页面不注册 `pagehide` / `sendBeacon`**（webview 刷新或切入控制台会误触发停服），窗口关闭一律由原生壳 `handle_ui_close` 处理。
 - **设置 API**：`GET /api/settings` / `POST /api/settings` 读写设置，合并写入时保留 `settings.json` 中的其他字段（如 `updateRepo`、`queueConcurrency`、`queueMaxSize`）。
 
 ### 11. Agent 友好的 Java Debug、混合快速增量编译与标准 HotSwap 热发布
@@ -131,17 +132,17 @@
 3. **软件版本管理与更新检查**
    - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。
    - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。私有仓库可通过 `POST /api/version/token` 持久化 GitHub Token（`Authorization: Bearer`），API 只返回 `hasToken`。
-   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.3.5`）及新版本提示徽标，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
+   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.3.8`）及新版本提示徽标，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
 4. **macOS / Windows / Linux 原生桌面端支持（低内存、零 Electron 负担）**
    - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务；Daemon Node 限制 `--max-old-space-size=128`，目标常驻 **RSS < 100 MB**，UI 内存卡片展示 RSS 与 `heapUsedMB`）。
    - **跨平台一键独立窗口**：`asm-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
-   - **Tauri v2 跨平台原生安装包**（`desktop/`）：
+   - **Tauri v2 跨平台原生安装包**（`desktop/`）：打开即显示内置暗色 Loading 页（`desktop/splash`），Daemon HTTP 就绪后再切入控制台；失败可重试或打开日志目录。
      - **macOS**：支持 Apple Silicon（`aarch64-apple-darwin`）与 Intel（`x86_64-apple-darwin`）`.dmg` / `.app`，内置 Finder 启动场景下的多路径 Node 解析（Homebrew / `/usr/local` / nvm / fnm / volta / `PATH`）。
      - **Windows**：支持 `.exe`（NSIS）与 `.msi` 安装包，复用系统 WebView2 且拉起后台 Daemon 时自动设置 `CREATE_NO_WINDOW`，彻底避免黑框闪烁。
      - **Linux**：支持 `.deb`、`.rpm` 与 `.AppImage`（x64），复用系统 WebKitGTK 4.1；桌面启动器 PATH 不含 Node 时依次回退到托管运行时（`~/.app-services-manager-mcp/runtimes/node`）、nvm、fnm、volta、asdf、`/usr/local/bin`、`/usr/bin`、`/snap/bin`；安装包内置 `dist/cli.js`、桌面 UI 与生产依赖（`dist/node_modules`），无需另行 `npm install`。
    - **GitHub Actions 自动跨平台发版**：推送 `v*` 标签或手动触发 `.github/workflows/release-desktop.yml` 即可自动构建 macOS（arm64 + x64）、Windows（x64）与 Linux（x64）安装包并发布到 GitHub Releases。
 5. **两层架构、多项目隔离与安全启停**
-   - **常驻 Daemon**（默认监听 `127.0.0.1:47891`，状态写入 `~/.app-services-manager-mcp/daemon.json`）：统一托管子进程、日志与项目注册表，AI 会话断开后微服务依然保活。
+   - **常驻 Daemon**（默认监听 `127.0.0.1:47891`，仅本机回环，不提供局域网暴露；状态写入 `~/.app-services-manager-mcp/daemon.json`）：统一托管子进程、日志与项目注册表，AI 会话断开后微服务依然保活。
    - 结合端口探测与 `jps -l` 区分 `stopped` / `starting` / `running` / `failed` / `external_running`，**绝不误杀外部进程**；POSIX 使用进程组停止，Windows 使用 `taskkill /PID <pid> /T /F`。
 
 ---
@@ -192,7 +193,7 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `GET /api/logs/stream?projectRoot=...&serviceName=...` | SSE 实时日志推送流（`event: log_line`） |
 | `GET /api/logs/download?projectRoot=...&serviceName=...` | 下载当前服务完整磁盘日志（`Content-Disposition: attachment`） |
 | `POST /api/logs/clear` | 清空指定服务的内存日志缓冲与磁盘持久化日志文件 |
-| `GET /api/health`（别名 `GET /ping`） | Daemon 存活检查：返回 `ok`、PID、监听地址与端口、版本与运行时长 |
+| `GET /api/health`（别名 `GET /ping`） | Daemon 存活检查：正常时返回 `ok`、PID、监听地址与端口、版本与运行时长；正在关闭时立即返回 HTTP `503` `{ ok: false, shuttingDown: true, pid, version }`，避免新开桌面实例把旧进程误判为可用 |
 | `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果 |
 | `POST /api/version/repo` | 保存用于检测更新的 GitHub `owner/repo` 至 `~/.app-services-manager-mcp/settings.json` |
 | `GET /api/settings` | 读取应用设置 `{ stopDaemonOnUiClose, updateRepo?, queueConcurrency, queueMaxSize }`（`stopDaemonOnUiClose` 默认 `false`，队列默认并发 2 / 容量 32） |
