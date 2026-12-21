@@ -4,6 +4,8 @@ const state = {
   selectedProject: null, // null = all projects
   stats: null,
   activeLogService: null, // { projectRoot, serviceName }
+  logServiceTabs: [],
+  activeLogServiceKey: null,
   activeLogTab: "live", // "live" | "errors" | "system" | "agent"
   logAutoScroll: true,
   logEventSource: null,
@@ -474,6 +476,7 @@ function paramChipsFor(svc) {
 }
 
 function renderServices() {
+  renderLogServiceTabs();
   const container = document.getElementById("servicesContainer");
   const query = (document.getElementById("serviceSearch").value || "").trim().toLowerCase();
   const filtered = state.services.filter((s) => {
@@ -722,8 +725,191 @@ function formatBytes(bytes) {
   return (bytes / (1024 * 1024)).toFixed(2) + " MB";
 }
 
+const MAX_LOG_SERVICE_TABS = 5;
+
+function makeLogServiceKey(projectRoot, serviceName) {
+  return projectRoot + "::" + serviceName;
+}
+
+function defaultLogServiceTab(projectRoot, serviceName, now) {
+  return {
+    key: makeLogServiceKey(projectRoot, serviceName),
+    projectRoot,
+    serviceName,
+    lastActiveAt: now,
+    view: "live",
+    level: "",
+    keyword: "",
+    startupOnly: false,
+    autoScroll: true,
+  };
+}
+
+function openLogServiceTabState(tabs, projectRoot, serviceName, now) {
+  const key = makeLogServiceKey(projectRoot, serviceName);
+  const existing = tabs.find((t) => t.key === key);
+  if (existing) {
+    return {
+      tabs: tabs.map((t) => (t.key === key ? { ...t, lastActiveAt: now } : t)),
+      activeKey: key,
+      evicted: null,
+    };
+  }
+  const next = tabs.slice();
+  let evicted = null;
+  if (next.length >= MAX_LOG_SERVICE_TABS) {
+    let lruIndex = 0;
+    for (let i = 1; i < next.length; i++) {
+      if (next[i].lastActiveAt < next[lruIndex].lastActiveAt) lruIndex = i;
+    }
+    evicted = next[lruIndex];
+    next.splice(lruIndex, 1);
+  }
+  next.push(defaultLogServiceTab(projectRoot, serviceName, now));
+  return { tabs: next, activeKey: key, evicted };
+}
+
+function closeLogServiceTabState(tabs, key, activeKey) {
+  const index = tabs.findIndex((t) => t.key === key);
+  if (index < 0) return { tabs, activeKey };
+  const next = tabs.filter((t) => t.key !== key);
+  if (next.length === 0) return { tabs: next, activeKey: null };
+  if (activeKey !== key) return { tabs: next, activeKey };
+  const neighbor = next[Math.min(index, next.length - 1)];
+  return { tabs: next, activeKey: neighbor.key };
+}
+
+function activateLogServiceTabState(tabs, key, now) {
+  if (!tabs.some((t) => t.key === key)) return null;
+  return {
+    tabs: tabs.map((t) => (t.key === key ? { ...t, lastActiveAt: now } : t)),
+    activeKey: key,
+  };
+}
+
+function persistActiveLogFilters() {
+  const key = state.activeLogServiceKey;
+  if (!key) return;
+  const view =
+    state.activeLogTab === "errors" ? "errors" : state.activeLogTab === "live" ? "live" : null;
+  const levelEl = document.getElementById("logLevelFilter");
+  const keywordEl = document.getElementById("logKeywordFilter");
+  const startupEl = document.getElementById("logStartupOnly");
+  state.logServiceTabs = state.logServiceTabs.map((t) => {
+    if (t.key !== key) return t;
+    return {
+      ...t,
+      ...(view ? { view } : {}),
+      level: levelEl ? levelEl.value : t.level,
+      keyword: keywordEl ? keywordEl.value : t.keyword,
+      startupOnly: startupEl ? startupEl.checked : t.startupOnly,
+      autoScroll: state.logAutoScroll,
+    };
+  });
+}
+
+function logTabStatusDot(tab) {
+  const svc = findServiceByKey(tab.key);
+  const st = svc ? svc.status : "stopped";
+  if (st === "running" || st === "external_running") return "dot-online";
+  if (st === "failed") return "dot-offline";
+  return "dot-idle";
+}
+
+function renderLogServiceTabs() {
+  const el = document.getElementById("logServiceTabs");
+  if (!el) return;
+  if (!state.logServiceTabs.length) {
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = state.logServiceTabs
+    .map((tab) => {
+      const active = tab.key === state.activeLogServiceKey ? " active" : "";
+      return (
+        '<button type="button" class="log-svc-tab' +
+        active +
+        '" data-log-svc-key="' +
+        escapeHtml(tab.key) +
+        '" title="' +
+        escapeHtml(tab.projectRoot + " / " + tab.serviceName) +
+        '">' +
+        '<span class="dot ' +
+        logTabStatusDot(tab) +
+        '"></span>' +
+        '<span class="log-svc-tab-name">' +
+        escapeHtml(tab.serviceName) +
+        "</span>" +
+        '<span class="log-svc-tab-close" data-log-svc-close="' +
+        escapeHtml(tab.key) +
+        '" title="关闭" role="button">×</span>' +
+        "</button>"
+      );
+    })
+    .join("");
+}
+
+function ensureLogPoller() {
+  clearInterval(state.logTimer);
+  state.logTimer = setInterval(() => {
+    if (state.activeLogTab === "live") void fetchLogs();
+    else if (state.activeLogTab === "errors") void fetchLogErrors();
+  }, 4000);
+}
+
+function applyActiveLogService(key) {
+  const tab = state.logServiceTabs.find((t) => t.key === key);
+  if (!tab) {
+    closeLogDrawer();
+    return;
+  }
+  state.activeLogServiceKey = key;
+  state.activeLogService = { projectRoot: tab.projectRoot, serviceName: tab.serviceName };
+  state.logAutoScroll = tab.autoScroll;
+  const scrollBtn = document.getElementById("btnToggleScroll");
+  if (scrollBtn) scrollBtn.textContent = state.logAutoScroll ? "暂停滚动" : "继续滚动";
+  const levelEl = document.getElementById("logLevelFilter");
+  const keywordEl = document.getElementById("logKeywordFilter");
+  const startupEl = document.getElementById("logStartupOnly");
+  if (levelEl) levelEl.value = tab.level;
+  if (keywordEl) keywordEl.value = tab.keyword;
+  if (startupEl) startupEl.checked = tab.startupOnly;
+  const nameEl = document.getElementById("logServiceName");
+  if (nameEl) {
+    nameEl.textContent = projectLabel(tab.projectRoot) + " / " + tab.serviceName;
+    nameEl.title = tab.projectRoot;
+  }
+  document.getElementById("logDrawer").classList.remove("hidden");
+  setLogTab(tab.view);
+  void fetchLogs();
+  void fetchLogErrors();
+  connectLogStream(tab.projectRoot, tab.serviceName);
+  ensureLogPoller();
+  renderLogServiceTabs();
+}
+
+function switchLogServiceTab(key) {
+  persistActiveLogFilters();
+  const activated = activateLogServiceTabState(state.logServiceTabs, key, Date.now());
+  if (!activated) return;
+  state.logServiceTabs = activated.tabs;
+  applyActiveLogService(activated.activeKey);
+}
+
+function closeOneLogServiceTab(key) {
+  persistActiveLogFilters();
+  const closed = closeLogServiceTabState(state.logServiceTabs, key, state.activeLogServiceKey);
+  state.logServiceTabs = closed.tabs;
+  if (!closed.activeKey) {
+    closeLogDrawer();
+    return;
+  }
+  applyActiveLogService(closed.activeKey);
+}
+
 function setLogTab(tab) {
   state.activeLogTab = tab;
+  if (tab === "live" || tab === "errors") persistActiveLogFilters();
   const live = tab === "live";
   const errors = tab === "errors";
   const system = tab === "system";
@@ -777,28 +963,23 @@ function connectLogStream(projectRoot, serviceName) {
 }
 
 function openLogDrawer(projectRoot, serviceName, initialTab = "live") {
-  state.activeLogService = { projectRoot, serviceName };
-  state.logAutoScroll = true;
-  document.getElementById("btnToggleScroll").textContent = "暂停滚动";
-  document.getElementById("logServiceName").textContent =
-    projectLabel(projectRoot) + " / " + serviceName;
-  document.getElementById("logServiceName").title = projectRoot;
-  document.getElementById("logDrawer").classList.remove("hidden");
-  setLogTab(initialTab);
-  void fetchLogs();
-  void fetchLogErrors();
-  connectLogStream(projectRoot, serviceName);
-  clearInterval(state.logTimer);
-  state.logTimer = setInterval(() => {
-    if (state.activeLogTab === "live") void fetchLogs();
-    else void fetchLogErrors();
-  }, 4000);
+  persistActiveLogFilters();
+  const opened = openLogServiceTabState(state.logServiceTabs, projectRoot, serviceName, Date.now());
+  state.logServiceTabs = opened.tabs;
+  const tab = state.logServiceTabs.find((t) => t.key === opened.activeKey);
+  if (tab && (initialTab === "live" || initialTab === "errors")) {
+    tab.view = initialTab === "errors" ? "errors" : "live";
+  }
+  applyActiveLogService(opened.activeKey);
 }
 
 function closeLogDrawer() {
   state.activeLogService = null;
+  state.activeLogServiceKey = null;
+  state.logServiceTabs = [];
   clearInterval(state.logTimer);
   closeLogStream();
+  renderLogServiceTabs();
   document.getElementById("logDrawer").classList.add("hidden");
 }
 
@@ -1275,9 +1456,32 @@ document.getElementById("browseRoots").addEventListener("click", (e) => {
 });
 
 document.getElementById("btnCloseLogs").addEventListener("click", closeLogDrawer);
-document.getElementById("logLevelFilter").addEventListener("change", fetchLogs);
-document.getElementById("logKeywordFilter").addEventListener("input", fetchLogs);
-document.getElementById("logStartupOnly").addEventListener("change", fetchLogs);
+document.getElementById("logLevelFilter").addEventListener("change", () => {
+  persistActiveLogFilters();
+  void fetchLogs();
+});
+document.getElementById("logKeywordFilter").addEventListener("input", () => {
+  persistActiveLogFilters();
+  void fetchLogs();
+});
+document.getElementById("logStartupOnly").addEventListener("change", () => {
+  persistActiveLogFilters();
+  void fetchLogs();
+});
+const logServiceTabsEl = document.getElementById("logServiceTabs");
+if (logServiceTabsEl) {
+  logServiceTabsEl.addEventListener("click", (e) => {
+    const closeBtn = e.target.closest("[data-log-svc-close]");
+    if (closeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeOneLogServiceTab(closeBtn.getAttribute("data-log-svc-close"));
+      return;
+    }
+    const tabBtn = e.target.closest("[data-log-svc-key]");
+    if (tabBtn) switchLogServiceTab(tabBtn.getAttribute("data-log-svc-key"));
+  });
+}
 document.getElementById("tabLogsLive").addEventListener("click", () => setLogTab("live"));
 document.getElementById("tabLogsErrors").addEventListener("click", () => setLogTab("errors"));
 const tabLogsSystem = document.getElementById("tabLogsSystem");
@@ -1287,6 +1491,7 @@ if (tabLogsAgent) tabLogsAgent.addEventListener("click", () => openSysLogsModal(
 document.getElementById("btnToggleScroll").addEventListener("click", () => {
   state.logAutoScroll = !state.logAutoScroll;
   document.getElementById("btnToggleScroll").textContent = state.logAutoScroll ? "暂停滚动" : "继续滚动";
+  persistActiveLogFilters();
 });
 document.getElementById("btnDownloadLogs").addEventListener("click", () => {
   if (!state.activeLogService) return;

@@ -100,6 +100,7 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(html).toContain("filter-capsule");
       expect(html).toContain("id=\"detailDrawer\"");
       expect(html).toContain("id=\"logResizeHandle\"");
+      expect(html).toContain("id=\"logServiceTabs\"");
       expect(html).toContain("data-settings-tab=\"env\"");
       expect(html).toContain("data-settings-tab=\"theme\"");
       expect(html).toContain("data-settings-tab=\"plugins\"");
@@ -119,6 +120,9 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(jsText).toContain("kpiMemHeap");
       expect(jsText).toContain("badge-must");
       expect(jsText).toContain("/api/mcp/clients");
+      expect(jsText).toContain("MAX_LOG_SERVICE_TABS");
+      expect(jsText).toContain("data-log-svc-close");
+      expect(jsText).toContain("openLogServiceTabState");
       expect(jsText).toContain('sessionStorage.setItem("asm_shell", "tauri")');
       expect(jsText).toContain("三步开始本地服务联调");
       const envStep = jsText.indexOf("<h4>检测运行环境</h4>");

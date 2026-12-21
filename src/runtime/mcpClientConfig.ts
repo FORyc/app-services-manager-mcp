@@ -60,8 +60,16 @@ function formatStamp(d: Date): string {
     "-" +
     pad(d.getHours()) +
     pad(d.getMinutes()) +
-    pad(d.getSeconds())
+    pad(d.getSeconds()) +
+    "-" +
+    String(d.getMilliseconds()).padStart(3, "0")
   );
+}
+
+function describeJsonRoot(v: unknown): string {
+  if (v === null) return "null";
+  if (Array.isArray(v)) return "数组";
+  return typeof v;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -155,9 +163,15 @@ async function readJsonObject(filePath: string): Promise<Record<string, unknown>
   }
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!isRecord(parsed)) return {};
+    if (!isRecord(parsed)) {
+      throw new McpConfigError(
+        `${filePath} 根节点不是 JSON 对象（得到 ${describeJsonRoot(parsed)}），已停止写入以免覆盖原文件。请改用手动复制 JSON。`,
+        "JSON_INVALID"
+      );
+    }
     return parsed;
-  } catch {
+  } catch (err) {
+    if (err instanceof McpConfigError) throw err;
     throw new McpConfigError(
       `${filePath} JSON 语法损坏，已停止写入以免覆盖原文件。请先修复或改用手动复制 JSON。`,
       "JSON_INVALID"
@@ -226,10 +240,24 @@ export async function probeMcpClients(options: McpClientConfigOptions = {}): Pro
   return { serveCommand, clients };
 }
 
-async function backupFile(filePath: string, stamp: string): Promise<string> {
+async function uniqueBackupPath(filePath: string, stamp: string): Promise<string> {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
-  const backupPath = path.join(dir, `${base}.bak.${stamp}`);
+  let candidate = path.join(dir, `${base}.bak.${stamp}`);
+  let n = 2;
+  while (true) {
+    try {
+      await fsp.access(candidate);
+      candidate = path.join(dir, `${base}.bak.${stamp}-${n}`);
+      n += 1;
+    } catch {
+      return candidate;
+    }
+  }
+}
+
+async function backupFile(filePath: string, stamp: string): Promise<string> {
+  const backupPath = await uniqueBackupPath(filePath, stamp);
   await fsp.copyFile(filePath, backupPath);
   return backupPath;
 }
@@ -272,10 +300,13 @@ export async function installMcpClient(
     backupPath = await backupFile(configPath, stamp);
   }
 
-  servers[MCP_SERVER_KEY] = {
+  const nextEntry: Record<string, unknown> = {
+    ...(isRecord(ours) ? ours : {}),
     command: serveCommand.command,
     args: [...serveCommand.args],
   };
+  if (serveCommand.env) nextEntry.env = serveCommand.env;
+  servers[MCP_SERVER_KEY] = nextEntry;
   root.mcpServers = servers;
 
   const tmp = configPath + ".tmp." + stamp;

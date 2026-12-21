@@ -36,6 +36,7 @@
 ### 3. 日志管理与异常排查
 - **滚动持久化落盘**：每个服务日志按 `~/.app-services-manager-mcp/logs/<项目名>/<服务名>/current.log` 自动落盘（单文件默认 5 MB、保留 3 份轮转），支持一键导出 `.log`、复制和清空。
 - **实时流式查看**：桌面端通过 SSE 实时推送日志，支持按日志级别、关键词、正则表达式筛选、仅看启动日志以及暂停/恢复自动滚动。
+- **多服务日志 Tab**：底部日志抽屉可同时打开最多 5 个服务 Tab（服务名、状态点、关闭按钮 `×`）；点击切换当前服务的实时日志流与筛选状态；超出上限时自动淘汰最久未激活的 Tab；关闭当前 Tab 切到相邻 Tab，全部关闭则收起抽屉。
 - **Java 异常堆栈聚合**：自动把多行 `Exception`、`\tat ...` 和 `Caused by:` 聚合成去重后的异常卡片，统计出现次数并高亮提取底层 `Root Cause`。
 
 ### 4. AI 专属 MCP 能力
@@ -51,7 +52,7 @@
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
 - **内存透明展示**：36px 状态条「内存」项显示 Daemon RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控。
-- **v0.4.0 界面瘦身**：侧栏 224px；设置 5 Tab（外观与皮肤 / 插件管理 / 运行环境 / 版本与更新 / 关闭行为）；顶栏 44px + MCP 接入；36px 状态条；筛选胶囊「全部 / 运行中 / 失败 / 后端 / 前端」；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高。
+- **v0.4.0 界面瘦身**：侧栏 224px；设置 5 Tab（外观与皮肤 / 插件管理 / 运行环境 / 版本与更新 / 关闭行为）；顶栏 44px + MCP 接入；36px 状态条；筛选胶囊「全部 / 运行中 / 失败 / 后端 / 前端」；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高，支持最多 5 个服务日志 Tab。
 - **冷启动 3 步引导**：未导入项目时展示「检测运行环境（JDK / Maven / Node）→ 导入首个项目 → 一键接入 Cursor / Claude Code」。
 
 ### 6. 版本与更新管理
@@ -120,7 +121,7 @@
 
 ### 17. 冷启动引导与 MCP 一键无损接入
 - **3 步空状态**：未导入任何项目时，主区按固定顺序展示：1 检测运行环境（JDK / Maven / Node）→ 2 导入首个项目 → 3 一键接入 Cursor / Claude Code。
-- **探测 / 备份 / 增量合并**：桌面端「设置 → 通用」探测 `~/.cursor/mcp.json` 与 `~/.claude.json`；写入前复制 `*.bak.<时间戳>` 备份；只合并 `mcpServers.app-services-manager`（command 为当前 Node + `dist/cli.js serve`），保留其他 MCP 服务与 Claude Code 的其余字段。
+- **探测 / 备份 / 增量合并**：桌面端「设置 → 通用」探测 `~/.cursor/mcp.json` 与 `~/.claude.json`；写入前复制 `*.bak.<时间戳毫秒>` 备份（同名冲突追加序号）；只合并 `mcpServers.app-services-manager`（command 为当前 Node + `dist/cli.js serve`），保留该条目上用户已加的额外字段（如 `env`），并保留其他 MCP 服务与 Claude Code 的其余字段。配置文件根节点若不是 JSON 对象（数组 / null / 原始值）则拒绝覆盖，前端降级复制 JSON。
 - **API**：`GET /api/mcp/clients` 返回探测结果与将要写入的 serve 命令；`POST /api/mcp/clients/install`（`{ "client": "cursor" | "claude-code" }`）执行创建 / 合并 / 已是最新三种动作。
 ---
 
@@ -134,7 +135,7 @@
 2. **应用日志管理与 Java/Spring 异常排查**
    - **磁盘滚动持久化日志**：每个受管服务的日志自动持久化至 `~/.app-services-manager-mcp/logs/<项目名>/<服务名>/current.log`，默认单文件上限 **5 MB**、自动轮转保留 **3 份历史文件**（`.1.log` ~ `.3.log`）。
    - **Java/Spring 堆栈自动聚合与 Root Cause 提取**：自动将跨行的 `Exception` / `Error` / `ERROR` 日志、`\tat ...`、`Caused by: ...`、`... N more` 聚合为结构化异常卡片，按异常类型去重计数并高亮根因（`Root Cause`），大幅缩短排错时间。
-   - **SSE 实时日志流与日志排查面板**：桌面端升级为双标签 **「日志排查面板」**（`实时日志` / `异常堆栈 (N)`），通过 `GET /api/logs/stream` 实时推送日志，支持级别筛选（`ALL/ERROR/WARN/INFO`）、关键词/正则搜索、仅看启动日志、暂停/继续滚动、磁盘体积徽章、一键导出 `.log` 与清空日志。
+   - **SSE 实时日志流与日志排查面板**：桌面端升级为 **「日志排查面板」**（`实时日志` / `异常堆栈 (N)` / `系统日志` / `Agent 调用记录`），通过 `GET /api/logs/stream` 实时推送日志，支持级别筛选（`ALL/ERROR/WARN/INFO`）、关键词/正则搜索、仅看启动日志、暂停/继续滚动、磁盘体积徽章、一键导出 `.log` 与清空日志；可同时打开最多 5 个服务 Tab，各自保留筛选状态，超出上限淘汰最久未激活的 Tab。
    - **MCP 诊断增强**：`get_logs` 工具新增 `errorsOnly` 参数，并随结果返回紧凑的 `errorSummary`（总异常数、去重异常数与 Top 异常摘要），便于 AI Agent 快速定位启动或运行期故障。
 3. **软件版本管理与更新检查**
    - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。

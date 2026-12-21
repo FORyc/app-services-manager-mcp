@@ -69,7 +69,7 @@ describe("MCP client probe / backup / incremental merge", () => {
       now: () => new Date("2026-12-21T12:00:00"),
     });
     expect(created.action).toBe("merged");
-    expect(created.backupPath).toBe(cursorPath + ".bak.20261221-120000");
+    expect(created.backupPath).toBe(cursorPath + ".bak.20261221-120000-000");
     expect(created.otherServers).toEqual(["filesystem"]);
 
     const backup = JSON.parse(await fsp.readFile(created.backupPath!, "utf8")) as {
@@ -180,6 +180,72 @@ describe("MCP client probe / backup / incremental merge", () => {
     expect(testRes.status).toBe(200);
     const testJson = (await testRes.json()) as { ok: boolean; checks: Array<{ name: string }> };
     expect(testJson.checks.length).toBeGreaterThan(0);
+  });
+
+  it("does not overwrite a non-object JSON root and reports JSON_INVALID", async () => {
+    for (const payload of ["[]", "null", "\"x\""]) {
+      const homeDir = await makeTempDir();
+      const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
+      await fsp.mkdir(path.dirname(cursorPath), { recursive: true });
+      await fsp.writeFile(cursorPath, payload, "utf8");
+      await expect(installMcpClient("cursor", { homeDir, serveCommand })).rejects.toMatchObject({
+        code: "JSON_INVALID",
+      });
+      expect(await fsp.readFile(cursorPath, "utf8")).toBe(payload);
+      const probe = await probeMcpClients({ homeDir, serveCommand });
+      expect(probe.clients[0].jsonInvalid).toBe(true);
+    }
+  });
+
+  it("preserves extra fields such as env when updating app-services-manager", async () => {
+    const homeDir = await makeTempDir();
+    const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
+    await fsp.mkdir(path.dirname(cursorPath), { recursive: true });
+    await fsp.writeFile(
+      cursorPath,
+      JSON.stringify({
+        mcpServers: {
+          "app-services-manager": {
+            command: "node",
+            args: ["/old/missing/cli.js", "serve"],
+            env: { FOO: "bar" },
+            disabled: false,
+          },
+        },
+      }),
+      "utf8"
+    );
+    const result = await installMcpClient("cursor", { homeDir, serveCommand });
+    expect(result.action).toBe("merged");
+    const after = JSON.parse(await fsp.readFile(cursorPath, "utf8")) as {
+      mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string>; disabled?: boolean }>;
+    };
+    expect(after.mcpServers[MCP_SERVER_KEY]).toEqual({
+      command: serveCommand.command,
+      args: serveCommand.args,
+      env: { FOO: "bar" },
+      disabled: false,
+    });
+  });
+
+  it("uses millisecond backup stamps and a sequence suffix on collision", async () => {
+    const homeDir = await makeTempDir();
+    const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
+    await fsp.mkdir(path.dirname(cursorPath), { recursive: true });
+    await fsp.writeFile(
+      cursorPath,
+      JSON.stringify({ mcpServers: { other: { command: "echo", args: ["ok"] } } }),
+      "utf8"
+    );
+    const now = () => new Date("2026-12-21T12:00:00.123");
+    const first = await installMcpClient("cursor", { homeDir, serveCommand, now });
+    expect(first.backupPath).toBe(cursorPath + ".bak.20261221-120000-123");
+    const collide = cursorPath + ".bak.20261221-120000-123";
+    expect(await fsp.readFile(collide, "utf8")).toContain("other");
+    const serve2 = { command: process.execPath, args: ["/opt/asm/dist/cli-b.js", "serve"] };
+    const second = await installMcpClient("cursor", { homeDir, serveCommand: serve2, now });
+    expect(second.backupPath).toBe(cursorPath + ".bak.20261221-120000-123-2");
+    expect(await fsp.readFile(cursorPath + ".bak.20261221-120000-123-2", "utf8")).toContain("app-services-manager");
   });
 
   it("refuses to overwrite a damaged JSON config", async () => {
