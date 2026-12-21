@@ -21,8 +21,12 @@ import {
   writeManifestClasspathJar,
 } from "../src/java/directJavaLaunch.js";
 import { FastCompiler } from "../src/java/fastCompiler.js";
-import { ServiceManager } from "../src/runtime/serviceManager.js";
-import type { DiscoveredService } from "../src/types.js";
+import {
+  isMainClassCompiled,
+  mainClassToClassFile,
+  ServiceManager,
+} from "../src/runtime/serviceManager.js";
+import type { CompileServiceResult, DiscoveredService } from "../src/types.js";
 
 const tempDirs: string[] = [];
 const managers: ServiceManager[] = [];
@@ -420,7 +424,9 @@ server:
     const moduleDir = path.join(rootDir, "order-service");
     const depJar = path.join(rootDir, "lib", "dep.jar");
     await writeFixture(rootDir, "lib/dep.jar", "dep");
-    await fs.mkdir(path.join(moduleDir, "target", "classes"), { recursive: true });
+    const classFile = mainClassToClassFile(moduleDir, "com.example.order.OrderApplication");
+    await fs.mkdir(path.dirname(classFile), { recursive: true });
+    await fs.writeFile(classFile, "dummy-class");
     await seedClasspathCache(stateDir, moduleDir, modulePom, depJar);
 
     const manager = new ServiceManager([rootDir], { stateDir });
@@ -516,5 +522,238 @@ server:
     const joined = logs.entries.map((e) => e.message).join("\n");
     expect(joined).toContain("spring-boot:run");
     expect(joined).toMatch(/MVN_ARGS=.*spring-boot:run/);
+  });
+
+  it("auto-compiles when target/classes or mainClass .class is missing before java -cp", async () => {
+    const rootDir = await makeTempDir("asm-java-cp-compile-");
+    const stateDir = await makeTempDir("asm-java-cp-compile-state-");
+    const port = await getFreePort();
+    await writeFakeJre(rootDir, port);
+
+    const parentPom = `<project><artifactId>mall-parent</artifactId><modules><module>order-service</module></modules></project>`;
+    const modulePom = `<project>
+  <parent><groupId>g</groupId><artifactId>mall-parent</artifactId><version>1</version></parent>
+  <artifactId>order-service</artifactId>
+</project>`;
+    await writeFixture(rootDir, "pom.xml", parentPom);
+    await writeFixture(rootDir, "order-service/pom.xml", modulePom);
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/java/com/example/order/OrderApplication.java",
+      `package com.example.order;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+@SpringBootApplication
+public class OrderApplication {}`
+    );
+    await writeFixture(
+      rootDir,
+      "order-service/src/main/resources/application.yml",
+      `spring:
+  application:
+    name: order-service
+server:
+  port: ${port}
+`
+    );
+    await writeFixture(
+      rootDir,
+      ".run/OrderApplication.run.xml",
+      `<component name="ProjectRunConfigurationManager">
+  <configuration name="OrderApplication" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+    <module name="order-service" />
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.example.order.OrderApplication" />
+    <option name="ALTERNATIVE_JRE_PATH_ENABLED" value="true" />
+    <option name="ALTERNATIVE_JRE_PATH" value="$PROJECT_DIR$/fake-jre" />
+    <option name="SHORTEN_COMMAND_LINE" value="MANIFEST" />
+  </configuration>
+</component>`
+    );
+
+    const moduleDir = path.join(rootDir, "order-service");
+    const depJar = path.join(rootDir, "lib", "dep.jar");
+    await writeFixture(rootDir, "lib/dep.jar", "dep");
+    await seedClasspathCache(stateDir, moduleDir, modulePom, depJar);
+
+    expect(await isMainClassCompiled(moduleDir, "com.example.order.OrderApplication")).toBe(false);
+
+    const manager = new ServiceManager([rootDir], { stateDir });
+    managers.push(manager);
+    let compileCalls = 0;
+    manager.fastCompiler.compileService = async () => {
+      compileCalls += 1;
+      const classFile = mainClassToClassFile(moduleDir, "com.example.order.OrderApplication");
+      await fs.mkdir(path.dirname(classFile), { recursive: true });
+      await fs.writeFile(classFile, "dummy-class");
+      const result: CompileServiceResult = {
+        ok: true,
+        serviceId: "mall-parent/order-service",
+        strategy: "mvn",
+        durationMs: 42,
+        compiledClasses: [],
+        errors: [],
+        stdout: "",
+        stderr: "",
+        message: "compiled",
+      };
+      return result;
+    };
+
+    const started = await manager.startService({
+      projectRoot: rootDir,
+      serviceName: "order-service",
+      timeoutMs: 8000,
+    });
+    expect(compileCalls).toBe(1);
+    expect(started.ready).toBe(true);
+    const logs = await manager.getLogs({
+      projectRoot: rootDir,
+      serviceName: "order-service",
+      lines: 80,
+    });
+    const joined = logs.entries.map((e) => e.message).join("\n");
+    expect(joined).toContain("尚未编译");
+    expect(joined).toContain("自动编译成功");
+  });
+
+  it("returns a clear error when first-time java -cp auto-compile fails", async () => {
+    const rootDir = await makeTempDir("asm-java-cp-compile-fail-");
+    const stateDir = await makeTempDir("asm-java-cp-compile-fail-state-");
+    const port = await getFreePort();
+
+    const modulePom = `<project><artifactId>order-service</artifactId></project>`;
+    await writeFixture(rootDir, "pom.xml", modulePom);
+    await writeFixture(
+      rootDir,
+      "src/main/java/com/example/order/OrderApplication.java",
+      `package com.example.order;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+@SpringBootApplication
+public class OrderApplication {}`
+    );
+    await writeFixture(
+      rootDir,
+      "src/main/resources/application.yml",
+      `server:\n  port: ${port}\n`
+    );
+    await writeFixture(
+      rootDir,
+      ".run/OrderApplication.run.xml",
+      `<component name="ProjectRunConfigurationManager">
+  <configuration name="OrderApplication" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.example.order.OrderApplication" />
+  </configuration>
+</component>`
+    );
+    await seedClasspathCache(stateDir, rootDir, modulePom, path.join(rootDir, "dep.jar"));
+
+    const manager = new ServiceManager([rootDir], { stateDir });
+    managers.push(manager);
+    manager.fastCompiler.compileService = async () =>
+      ({
+        ok: false,
+        serviceId: "order-service/order-service",
+        strategy: "mvn",
+        durationMs: 9,
+        compiledClasses: [],
+        errors: [],
+        stdout: "",
+        stderr: "cannot find symbol",
+        message: "mvn compile failed with 1 error(s).",
+      }) satisfies CompileServiceResult;
+
+    const started = await manager.startService({
+      projectRoot: rootDir,
+      serviceName: "order-service",
+      timeoutMs: 3000,
+    });
+    expect(started.ready).toBe(false);
+    expect(started.message).toContain("首次启动自动编译失败");
+    expect(started.message).toContain("mvn compile failed");
+  });
+});
+
+describe("import/unregister discovery and classpath cache", () => {
+  it("maps mainClass to target/classes .class path", async () => {
+    const dir = await makeTempDir("asm-classfile-");
+    const classFile = mainClassToClassFile(dir, "com.example.App");
+    expect(classFile).toBe(path.join(dir, "target", "classes", "com", "example", "App.class"));
+    expect(await isMainClassCompiled(dir, "com.example.App")).toBe(false);
+    await fs.mkdir(path.dirname(classFile), { recursive: true });
+    await fs.writeFile(classFile, "x");
+    expect(await isMainClassCompiled(dir, "com.example.App")).toBe(true);
+  });
+
+  it("importProject clears discoveryCache before listServices so a re-import sees new services", async () => {
+    const dir = await makeTempDir("asm-import-cache-");
+    const portA = await getFreePort();
+    const portB = await getFreePort();
+    await writeFixture(dir, "pom.xml", "<project><artifactId>shop</artifactId></project>");
+    await writeFixture(
+      dir,
+      ".spring-mcp.yaml",
+      [
+        "services:",
+        "  api-a:",
+        "    modulePath: .",
+        `    port: ${portA}`,
+        `    command: [${JSON.stringify(process.execPath)}, "-e", "setInterval(()=>{}, 1000)"]`,
+        "",
+      ].join("\n")
+    );
+
+    const manager = new ServiceManager([], { stateDir: dir });
+    managers.push(manager);
+    const first = await manager.importProject(dir);
+    expect(first.services.map((s) => s.name)).toEqual(["api-a"]);
+
+    await writeFixture(
+      dir,
+      ".spring-mcp.yaml",
+      [
+        "services:",
+        "  api-a:",
+        "    modulePath: .",
+        `    port: ${portA}`,
+        `    command: [${JSON.stringify(process.execPath)}, "-e", "setInterval(()=>{}, 1000)"]`,
+        "  api-b:",
+        "    modulePath: .",
+        `    port: ${portB}`,
+        `    command: [${JSON.stringify(process.execPath)}, "-e", "setInterval(()=>{}, 1000)"]`,
+        "",
+      ].join("\n")
+    );
+    const second = await manager.importProject(dir);
+    expect(second.services.map((s) => s.name).sort()).toEqual(["api-a", "api-b"]);
+  });
+
+  it("unregisterProject clears FastCompiler classpath cache files for the project", async () => {
+    const rootDir = await makeTempDir("asm-unreg-proj-");
+    const stateDir = await makeTempDir("asm-unreg-state-");
+    const pom = "<project><artifactId>demo</artifactId></project>";
+    await writeFixture(rootDir, "pom.xml", pom);
+    await writeFixture(
+      rootDir,
+      ".spring-mcp.yaml",
+      [
+        "services:",
+        "  demo:",
+        "    modulePath: .",
+        "    port: 18080",
+        `    command: [${JSON.stringify(process.execPath)}, "-e", "1"]`,
+        "",
+      ].join("\n")
+    );
+    await seedClasspathCache(stateDir, rootDir, pom, path.join(rootDir, "lib.jar"));
+    const hash = crypto.createHash("sha256").update(path.resolve(rootDir)).digest("hex").slice(0, 16);
+    const cacheFile = path.join(stateDir, "cache", "classpath", `${hash}.json`);
+    await fs.access(cacheFile);
+
+    const manager = new ServiceManager([rootDir], { stateDir });
+    managers.push(manager);
+    await manager.listServices(rootDir);
+    const result = await manager.unregisterProject(rootDir);
+    expect(result.removed).toBe(true);
+    await expect(fs.access(cacheFile)).rejects.toThrow();
+    expect(manager.getQuickServiceCounts().total).toBe(0);
   });
 });

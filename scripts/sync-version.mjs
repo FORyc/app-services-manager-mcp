@@ -12,6 +12,7 @@ const tauriConfPath = path.join(repoRoot, "desktop", "src-tauri", "tauri.conf.js
 const cargoTomlPath = path.join(repoRoot, "desktop", "src-tauri", "Cargo.toml");
 const daemonServerPath = path.join(repoRoot, "src", "daemon", "server.ts");
 const mcpServerPath = path.join(repoRoot, "src", "mcp", "server.ts");
+const appVersionPath = path.join(repoRoot, "src", "runtime", "appVersion.ts");
 
 function bumpSemver(current, kind) {
   const m = /^(\d+)\.(\d+)\.(\d+)/.exec(current.trim());
@@ -101,4 +102,14 @@ if (fs.existsSync(mcpServerPath)) {
   );
 }
 
-console.log(`Synced version ${targetVersion} across package.json, desktop/package.json, tauri.conf.json, Cargo.toml, and server constants.`);
+// 6. src/runtime/appVersion.ts fallback (built-in plugins import APP_VERSION)
+if (fs.existsSync(appVersionPath)) {
+  const a = fs.readFileSync(appVersionPath, "utf8");
+  fs.writeFileSync(
+    appVersionPath,
+    a.replace(/(export const FALLBACK_APP_VERSION = ")[^"]+(";)/, `$1${targetVersion}$2`),
+    "utf8"
+  );
+}
+
+console.log(`Synced version ${targetVersion} across package.json, desktop/package.json, tauri.conf.json, Cargo.toml, server constants, and built-in plugin version source.`);

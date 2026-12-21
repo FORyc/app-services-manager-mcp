@@ -111,6 +111,17 @@ async function fileExists(p: string): Promise<boolean> {
   }
 }
 
+export function mainClassToClassFile(moduleDir: string, mainClass: string): string {
+  const rel = mainClass.trim().split(".").join(path.sep) + ".class";
+  return path.join(moduleDir, "target", "classes", rel);
+}
+
+export async function isMainClassCompiled(moduleDir: string, mainClass: string): Promise<boolean> {
+  const classesDir = path.join(moduleDir, "target", "classes");
+  const classFile = mainClassToClassFile(moduleDir, mainClass);
+  return (await fileExists(classesDir)) && (await fileExists(classFile));
+}
+
 function makeServiceKey(projectRoot: string, serviceName: string): string {
   return `${path.resolve(projectRoot)}::${serviceName}`;
 }
@@ -252,6 +263,7 @@ export class ServiceManager {
       await this.registry.add(resolved, normalizedAlias);
     }
 
+    this.discoveryCache.delete(resolved);
     const services = await this.listServices(resolved);
     const summaries = await this.getProjectSummaries();
     const summary =
@@ -311,6 +323,7 @@ export class ServiceManager {
 
     const existed = this.registeredProjects.delete(resolved);
     this.discoveryCache.delete(resolved);
+    await this.fastCompiler.clearClasspathCacheForProject(resolved);
     if (this.registry) {
       await this.registry.remove(resolved);
     }
@@ -1059,6 +1072,64 @@ export class ServiceManager {
     };
   }
 
+  /**
+   * First-time java -cp / Manifest launch: if target/classes or the mainClass .class is missing,
+   * compile the module (reusing FastCompiler, honoring -s settings.xml / -Dmaven.repo.local).
+   */
+  private async ensureCompiledForDirectJavaLaunch(
+    service: DiscoveredService,
+    inst: ManagedInstance
+  ): Promise<void> {
+    if (service.command || service.kind === "frontend") return;
+    const hasPlugin = await moduleOrParentHasSpringBootMavenPlugin(
+      service.moduleDir,
+      service.projectRoot
+    );
+    if (
+      !shouldUseDirectJavaLaunch({
+        buildTool: service.buildTool,
+        hasSpringBootMavenPlugin: hasPlugin,
+        mainClass: service.mainClass,
+      })
+    ) {
+      return;
+    }
+    const mainClass = service.mainClass!.trim();
+    const moduleDir =
+      service.modulePath === "."
+        ? service.projectRoot
+        : path.resolve(service.projectRoot, service.modulePath);
+    if (await isMainClassCompiled(moduleDir, mainClass)) return;
+
+    const classFile = mainClassToClassFile(moduleDir, mainClass);
+    inst.logBuffer.push(
+      `[asm-mcp] ${mainClass} 尚未编译（缺少 ${classFile}），自动编译该模块后再以 java -cp / Manifest 启动`,
+      "stdout",
+      "startup"
+    );
+    const projectName = this.getProjectName(service.projectRoot);
+    const result = await this.fastCompiler.compileService(service, `${projectName}/${service.name}`, {
+      projectRoot: service.projectRoot,
+      serviceName: service.name,
+      mode: "full",
+    });
+    if (!result.ok) {
+      throw new Error(
+        `首次启动自动编译失败（无 spring-boot-maven-plugin，java -cp 需要 target/classes）：${result.message}`
+      );
+    }
+    if (!(await isMainClassCompiled(moduleDir, mainClass))) {
+      throw new Error(
+        `自动编译后仍缺少 ${classFile}，无法以 java -cp 启动 ${service.name}`
+      );
+    }
+    inst.logBuffer.push(
+      `[asm-mcp] 自动编译成功（${result.durationMs}ms），继续 java 启动`,
+      "stdout",
+      "startup"
+    );
+  }
+
   private async buildDirectJavaLaunchSpec(
     service: DiscoveredService,
     options: {
@@ -1221,6 +1292,22 @@ export class ServiceManager {
           recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(25),
         };
       }
+    }
+
+    try {
+      await this.ensureCompiledForDirectJavaLaunch(service, inst);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      inst.status = "failed";
+      inst.lastError = msg;
+      inst.logBuffer.push(`[asm-mcp] ${msg}`, "stderr", "startup");
+      this.emitStatus(inst);
+      return {
+        service: await this.buildRuntimeInfo(service),
+        ready: false,
+        message: msg,
+        recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(25),
+      };
     }
 
     const launchSpec = await this.buildLaunchSpec(service, {

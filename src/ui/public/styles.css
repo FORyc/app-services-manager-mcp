@@ -1201,13 +1201,36 @@ img.brand-logo {
   border-top: 1px dashed var(--border);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 .plugin-config-row {
   display: grid;
-  grid-template-columns: 1fr 160px;
+  grid-template-columns: 1fr minmax(0, 160px);
   gap: 10px;
   align-items: center;
+}
+.plugin-config-row > :last-child {
+  min-width: 0;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+}
+.plugin-config-form .input,
+.plugin-config-form select,
+.plugin-config-form .select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.plugin-config-form input[type="number"] {
+  width: 104px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.plugin-config-save {
+  margin-top: 4px;
 }
 .plugin-config-label {
   font-size: 12px;

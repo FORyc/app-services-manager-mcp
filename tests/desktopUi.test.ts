@@ -92,6 +92,9 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(html).toContain("queueConcurrencyRange");
       expect(html).toContain("id=\"kpiMemCard\"");
       expect(html).toContain("id=\"kpiMemHeap\"");
+      expect(html).toContain("id=\"verTokenInput\"");
+      expect(html).toContain("id=\"updateBadge\"");
+      expect(html).toContain("type=\"password\"");
       expect(cssRes.status).toBe(200);
       expect(jsRes.status).toBe(200);
       const jsText = await jsRes.text();

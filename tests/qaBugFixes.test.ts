@@ -245,13 +245,31 @@ describe("QA Bug Fixes Regression Suite", () => {
 
   it("6. [P2] VersionManager surfaces clear feedback when GitHub repository has no Releases (HTTP 404)", async () => {
     const stateDir = await makeTempDir("qa-ver-404-");
-    const vm = new VersionManager({ stateDir, currentVersion: "0.2.0" });
-    const fetch404 = (async () => new Response("Not Found", { status: 404 })) as unknown as typeof fetch;
-    const info = await vm.getVersionInfo({ forceCheck: true, fetchImpl: fetch404 });
-    expect(info.checkStatus).toBe("ok");
-    expect(info.latestVersion).toBeNull();
-    expect(info.updateAvailable).toBe(false);
-    expect(info.errorMessage).toContain("Release");
+    const prev = {
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      APP_SERVICES_MCP_GITHUB_TOKEN: process.env.APP_SERVICES_MCP_GITHUB_TOKEN,
+      SPRING_MCP_GITHUB_TOKEN: process.env.SPRING_MCP_GITHUB_TOKEN,
+    };
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.APP_SERVICES_MCP_GITHUB_TOKEN;
+    delete process.env.SPRING_MCP_GITHUB_TOKEN;
+    try {
+      const vm = new VersionManager({ stateDir, currentVersion: "0.2.0" });
+      const fetch404 = (async () => new Response("Not Found", { status: 404 })) as unknown as typeof fetch;
+      const info = await vm.getVersionInfo({ forceCheck: true, fetchImpl: fetch404 });
+      expect(info.checkStatus).toBe("ok");
+      expect(info.latestVersion).toBeNull();
+      expect(info.updateAvailable).toBe(false);
+      expect(info.hasToken).toBe(false);
+      expect(info.errorMessage).toContain("Release");
+      expect(info.errorMessage).toContain("私有仓库");
+      expect(info.errorMessage).toContain("GitHub Token");
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   it("7. [P2] EnvManager deduplicates Node.js binaries across symlinks and wrapper scripts", async () => {
@@ -309,5 +327,8 @@ describe("QA Bug Fixes Regression Suite", () => {
     const css = await fs.readFile(path.join(repoRoot, "src/ui/public/styles.css"), "utf8");
     expect(css).toContain("color-scheme: dark;");
     expect(css).toMatch(/select option/);
+    expect(css).toContain(".plugin-config-row > :last-child");
+    expect(css).toContain(".plugin-config-save");
+    expect(css).toMatch(/\.plugin-config-form input\[type="number"\]/);
   });
 });

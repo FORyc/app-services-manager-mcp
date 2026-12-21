@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.3.4`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.3.5`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
@@ -22,6 +22,7 @@
 - **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.run/*.run.xml` / `.run/*.xml`（项目共享运行配置，最高优先级）、`.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`（仅截取 `<component name="RunManager">` 片段再解析，避免把数 MB 的 workspace 建成完整对象树），复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量、工作目录、`ALTERNATIVE_JRE_PATH` 与 `SHORTEN_COMMAND_LINE`（优先级：`.app-services-mcp.yaml` > IDEA 配置 > 配置文件）。
 - **多项目严格隔离**：支持同时导入多个项目并自定义项目别名，不同项目中的同名服务以 `项目名/服务名` 严格区分，互不串扰。
 - **配置共享持久化**：桌面端导入或移除的项目保存在 `~/.app-services-manager-mcp/projects.json`，MCP Server 实时同步。
+- **导入/移除刷新发现缓存**：`importProject()` 在 `listServices` 前清除该项目的 `discoveryCache`，重新导入即可看到新增模块；`unregisterProject()` 同步清理 `discoveryCache` 与 FastCompiler 的 Maven classpath 磁盘缓存，避免残留。
 
 ### 2. 服务生命周期与调试控制
 - **启停与重启**：支持单个服务的启动、停止、重启，并可在启动时切换 Spring Profile。
@@ -30,6 +31,7 @@
 - **一键 Debug 模式**：支持携带 JDWP 远程调试端口启动服务。
 - **编译与健康检查**：支持启动前自动编译 Maven 上游依赖模块、监听启动就绪信号，并支持调用 Spring Boot Actuator `/health` 做健康检查。
 - **无 spring-boot-maven-plugin 时的 java 启动**：当模块及其父 POM 未声明 `spring-boot-maven-plugin`、但已解析到 `mainClass`（含 IDEA `SpringBootApplicationConfigurationType`）时，不再调用 `mvn spring-boot:run`，改为 `java <jvmArgs> -Dspring.profiles.active=<profile> -cp … <mainClass> <programArgs>`；复用 FastCompiler 的 Maven classpath 缓存（`dependency:build-classpath` + `target/classes`），并尊重项目级 `-s settings.xml` / `-Dmaven.repo.local`。Windows 或 IDEA `SHORTEN_COMMAND_LINE=MANIFEST` 时自动生成临时 Manifest classpath JAR，避免 Windows 8191 字符上限；若配置了 `ALTERNATIVE_JRE_PATH` 则优先使用该 JRE 的 `java`。
+- **首次未编译自动补编译**：走 `java -cp` / Manifest 启动前检查 `target/classes` 与 `mainClass` 对应 `.class`；缺失则自动编译该模块（复用现有编译链路、尊重 `-s settings.xml` / `-Dmaven.repo.local`），成功后再启动，失败返回明确错误。
 
 ### 3. 日志管理与异常排查
 - **滚动持久化落盘**：每个服务日志按 `~/.app-services-manager-mcp/logs/<项目名>/<服务名>/current.log` 自动落盘（单文件默认 5 MB、保留 3 份轮转），支持一键导出 `.log`、复制和清空。
@@ -43,13 +45,16 @@
 
 ### 5. 极低内存跨平台桌面端
 - **macOS / Windows / Linux 三端支持**：基于 Tauri v2 打包（macOS `.dmg` / `.app`、Windows `.exe` / `.msi`、Linux `.deb` / `.rpm` / `.AppImage`），亦可通过 `asm-mcp ui` 独立窗口启动。
+- **安装升级自动换新 Daemon**：桌面壳启动时若端口已有 Daemon，会 `GET /api/health` 比对 `version` 与当前安装包版本；不一致或无法解析则 `POST /api/shutdown`，最多约 5 秒等待端口释放，仍不退出则按 `~/.app-services-manager-mcp/daemon.json`（及 `state.json`）中的 PID 兜底终止，再拉起当前安装包自带的 `dist/cli.js`。系统日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
+- **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 Daemon、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
 - **内存卡片透明展示**：KPI「Daemon 内存」主值显示进程 RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控、一键复制 MCP 配置。
 
 ### 6. 版本与更新管理
-- **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP 与 Tauri 桌面端所有配置文件的版本号。
-- **应用内更新检查**：桌面端内置版本与更新管理弹窗，支持配置 GitHub 仓库、自动比对 GitHub Releases 新版本与查看更新说明。
+- **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP、Tauri 桌面端以及内置插件（跟 `package.json` 主版本，不再硬编码 `0.2.0`）的版本号。
+- **应用内更新检查**：桌面端内置版本与更新管理弹窗，支持配置 GitHub 仓库、自动比对 GitHub Releases 新版本与查看更新说明。发现新版本时左下角版本号旁显示「有新版本」徽标，点击打开更新弹窗并可跳转 Release。
+- **私有仓库 GitHub Token**：检查更新时 Token 优先级为 `settings.json` 的 `githubToken` → `APP_SERVICES_MCP_GITHUB_TOKEN` → `GITHUB_TOKEN`，请求携带 `Authorization: Bearer`。日志与 API **严禁回显明文 Token**，只返回 `hasToken`。桌面端「版本与更新管理」提供密码框保存/清除 Token；无 Token 且 GitHub 返回 404 时提示：「未获取到 Release：仓库可能尚未发布 Release，或该仓库为私有仓库（请配置 GitHub Token）」。
 - **自动发版流水线**：内置 GitHub Actions 配置，推送 `v*` 标签即可自动构建 macOS（Apple Silicon + Intel）、Windows（x64）与 Linux（x64：`.deb` / `.rpm` / `.AppImage`）安装包并发布到 Releases。
 
 ### 7. 软件自身运行日志与审计记录
@@ -92,9 +97,9 @@
 
 ### 14. 轻量级功能插件化架构与第三方插件加载
 - **零依赖插件核心与自动清理机制**（`src/plugins/`）：定义 `AppPlugin` 与 `PluginContext`，支持插件注册语言适配器、自定义日志解析器、调试能力、环境安装器、生命周期钩子（`beforeServiceStart` / `afterServiceStart` / `serviceReady` / `serviceStop` / `logError`）以及动态 MCP 工具；禁用插件时自动调用 disposer 彻底释放全部已注册资源。
-- **内置模块化插件**：将现有核心能力封装为 `builtin-java`（Java/Spring Boot 语言适配器）、`builtin-frontend`（Frontend/Node.js 语言适配器）与 `builtin-java-devtools`（Arthas Debug / 快速编译 / HotSwap 调试能力及可配置项），支持独立启停且 100% 向后兼容。
+- **内置模块化插件**：将现有核心能力封装为 `builtin-java`（Java/Spring Boot 语言适配器）、`builtin-frontend`（Frontend/Node.js 语言适配器）与 `builtin-java-devtools`（Arthas Debug / 快速编译 / HotSwap 调试能力及可配置项），支持独立启停且 100% 向后兼容；内置插件版本统一跟随 `package.json` 主版本。
 - **外部插件目录与错误隔离**：自动扫描 `~/.app-services-manager-mcp/plugins/` 下的 `.mjs` / `.js` 文件与插件子目录，跨平台采用 `pathToFileURL` 动态导入并进行完整错误隔离（坏插件仅标记为加载失败，绝不拖垮 Daemon），启停状态与配置持久化至 `<stateDir>/plugins.json`。
-- **桌面端「插件管理」面板与 API**：提供 `GET /api/plugins`、`POST /api/plugins/:id/toggle`、`POST /api/plugins/:id/config` 与 `POST /api/plugins/reload`，桌面端顶栏新增「插件」管理弹窗支持启停开关、配置表单保存与一键重新扫描，配套中文开发指南（`docs/PLUGIN_GUIDE.md`）。
+- **桌面端「插件管理」面板与 API**：提供 `GET /api/plugins`、`POST /api/plugins/:id/toggle`、`POST /api/plugins/:id/config` 与 `POST /api/plugins/reload`，桌面端顶栏新增「插件」管理弹窗支持启停开关、配置表单保存与一键重新扫描，配套中文开发指南（`docs/PLUGIN_GUIDE.md`）。配置表单输入框 100% 宽度、数字框约 104px，保存按钮右边缘与启用开关齐平。
 
 ### 15. 配置化软件皮肤与界面样式管理
 - **基于 `theme.json` 的零框架皮肤系统**（`src/runtime/themeManager.ts`）：通过 `~/.app-services-manager-mcp/theme.json` 统一定义配色方案、字体族、字号、圆角与布局密度（紧凑 / 标准 / 宽松），内置 **4 套精选预设皮肤**：`dark-default`（深邃暗黑）、`light-clean`（清爽亮白）、`nord-slate`（北欧灰蓝）与 `midnight-emerald`（极夜翠绿）。
@@ -125,8 +130,8 @@
    - **MCP 诊断增强**：`get_logs` 工具新增 `errorsOnly` 参数，并随结果返回紧凑的 `errorSummary`（总异常数、去重异常数与 Top 异常摘要），便于 AI Agent 快速定位启动或运行期故障。
 3. **软件版本管理与更新检查**
    - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。
-   - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。
-   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.2.0`）及新版本提示红/蓝点，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令及下载链接。
+   - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。私有仓库可通过 `POST /api/version/token` 持久化 GitHub Token（`Authorization: Bearer`），API 只返回 `hasToken`。
+   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.3.5`）及新版本提示徽标，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
 4. **macOS / Windows / Linux 原生桌面端支持（低内存、零 Electron 负担）**
    - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务；Daemon Node 限制 `--max-old-space-size=128`，目标常驻 **RSS < 100 MB**，UI 内存卡片展示 RSS 与 `heapUsedMB`）。
    - **跨平台一键独立窗口**：`asm-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
@@ -406,5 +411,6 @@ node dist/cli.js stop-daemon
 - `APP_SERVICES_MCP_DAEMON_PORT`：Daemon 监听端口（默认 `47891`）
 - `APP_SERVICES_MCP_STATE_DIR`：状态与日志目录，日志文件位于 `<stateDir>/logs/`。默认 `~/.app-services-manager-mcp`；若新目录尚不存在而旧目录 `~/.spring-mcp` 存在，则自动继续使用旧目录，已有项目与设置无需迁移
 - `APP_SERVICES_MCP_UPDATE_REPO`：用于检查更新的 GitHub 仓库（格式 `owner/repo`，亦可在桌面端版本弹窗中配置）
+- `APP_SERVICES_MCP_GITHUB_TOKEN`：可选，私有仓库检查 GitHub Releases 所用 Token（优先级低于桌面端保存的 `settings.json` `githubToken`，高于 `GITHUB_TOKEN`）；日志与 API 不会回显明文
 - `APP_SERVICES_MCP_CLIENT`：可选，覆盖 Agent 调用记录中的调用方名称（默认取 MCP 客户端的 clientInfo）
 - `APP_SERVICES_MCP_NODE`：可选，指定 Tauri 桌面壳启动 Daemon 所用的 Node 可执行文件
