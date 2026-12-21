@@ -4,6 +4,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { EnvManager } from "../runtime/envManager.js";
+import { sanitizeRuntimeClasspath, splitClasspath } from "./directJavaLaunch.js";
 import type {
   CompiledClassInfo,
   CompileServiceOptions,
@@ -741,9 +742,10 @@ export class FastCompiler {
         `Unable to resolve Maven classpath for "${service.name}": mvn dependency:build-classpath did not produce a cache. Check -s settings.xml / -Dmaven.repo.local and that the module builds.`
       );
     }
-    return cache.classpath
+    const joined = cache.classpath
       ? `${classesDir}${path.delimiter}${cache.classpath}`
       : classesDir;
+    return sanitizeRuntimeClasspath(splitClasspath(joined)).entries.join(path.delimiter);
   }
 
   /** Drop on-disk Maven classpath cache entries belonging to a project (used on unregister). */
@@ -796,7 +798,12 @@ export class FastCompiler {
     if (mavenSettingsPath) args.push("-s", mavenSettingsPath);
     if (mavenLocalRepo) args.push(`-Dmaven.repo.local=${mavenLocalRepo}`);
     if (service.modulePath !== ".") args.push("-pl", service.modulePath);
-    args.push("dependency:build-classpath", `-Dmdep.outputFile=${tmpOut}`, "-DincludeScope=compile", "-q");
+    args.push(
+      "dependency:build-classpath",
+      `-Dmdep.outputFile=${tmpOut}`,
+      "-DincludeScope=runtime",
+      "-q"
+    );
 
     try {
       const res = await this.runCommand(buildBin, args, {

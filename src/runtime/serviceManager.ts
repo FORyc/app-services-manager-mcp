@@ -42,6 +42,7 @@ import {
   buildDirectJavaLaunchArgs,
   javaLaunchNeedsShell,
   resolveJavaExecutable,
+  sanitizeRuntimeClasspath,
   shouldUseDirectJavaLaunch,
   shouldUseManifestClasspath,
   splitClasspath,
@@ -714,9 +715,9 @@ export class ServiceManager {
     const inst = this.getOrCreateInstance(service);
 
     // Reconcile managed process liveness
-    if ((inst.status === "running" || inst.status === "starting") && inst.pid) {
-      if (!isProcessAlive(inst.pid)) {
-        inst.status = "stopped";
+    if (inst.status === "running" || inst.status === "starting") {
+      if (!inst.pid || !isProcessAlive(inst.pid)) {
+        inst.status = inst.status === "starting" ? "failed" : "stopped";
         inst.pid = undefined;
         inst.child = undefined;
       }
@@ -912,6 +913,7 @@ export class ServiceManager {
     cwd: string;
     env: NodeJS.ProcessEnv;
     shell: boolean;
+    warnings?: string[];
   }> {
     const mergedEnv: NodeJS.ProcessEnv = {
       ...(options.effectiveEnv?.env ?? process.env),
@@ -1144,6 +1146,7 @@ export class ServiceManager {
     cwd: string;
     env: NodeJS.ProcessEnv;
     shell: boolean;
+    warnings?: string[];
   }> {
     const mainClass = service.mainClass!.trim();
     if (options.profile) {
@@ -1156,9 +1159,18 @@ export class ServiceManager {
       mavenSettingsPath: options.effectiveEnv?.mavenSettingsPath,
       mavenLocalRepo: options.effectiveEnv?.mavenLocalRepo,
     });
-    const entries = splitClasspath(classpath);
+    const sanitized = sanitizeRuntimeClasspath(splitClasspath(classpath));
+    const entries = sanitized.entries;
+    const warnings =
+      sanitized.dropped.length > 0
+        ? [
+            `java -cp classpath 已排除冲突/测试依赖: ${sanitized.dropped
+              .map((d) => `${path.basename(d.path)} (${d.reason})`)
+              .join(", ")}`,
+          ]
+        : undefined;
     const useManifest = shouldUseManifestClasspath(service.shortenCommandLine);
-    let classpathOrJar = classpath;
+    let classpathOrJar = entries.join(path.delimiter);
     if (useManifest) {
       const safeName = `${this.getProjectName(service.projectRoot)}-${service.name}`.replace(
         /[^a-zA-Z0-9._-]+/g,
@@ -1186,6 +1198,7 @@ export class ServiceManager {
       cwd: service.workingDirectory ?? service.moduleDir,
       env: options.mergedEnv,
       shell: javaLaunchNeedsShell(javaBin),
+      warnings,
     };
   }
 
@@ -1318,6 +1331,10 @@ export class ServiceManager {
       env: options.env,
       effectiveEnv,
     });
+
+    for (const warning of launchSpec.warnings ?? []) {
+      inst.logBuffer.push(`[asm-mcp] ${warning}`, "stdout", "startup");
+    }
 
     inst.logBuffer.push(
       `[asm-mcp] Starting ${service.name}: ${launchSpec.command} ${launchSpec.args.join(" ")} (cwd: ${launchSpec.cwd})`,
@@ -1452,6 +1469,7 @@ export class ServiceManager {
 
     const pollInterval = setInterval(async () => {
       if (settled || inst.status !== "starting") return;
+      if (!inst.pid || !isProcessAlive(inst.pid)) return;
       try {
         const res = await fetch(healthUrl, { signal: AbortSignal.timeout(800) });
         if (service.kind === "frontend" ? res.status < 500 : res.ok) {
@@ -1481,6 +1499,22 @@ export class ServiceManager {
     const outcome = await readyPromise;
     clearInterval(pollInterval);
     clearTimeout(timer);
+
+    if (outcome.ok && (!inst.pid || !isProcessAlive(inst.pid))) {
+      inst.status = "failed";
+      inst.pid = undefined;
+      inst.child = undefined;
+      inst.lastError = "Process exited before staying ready (port may still be held by a previous process)";
+      this.emitStatus(inst);
+      const durationMs = Date.now() - startWall;
+      return {
+        service: await this.buildRuntimeInfo(service),
+        ready: false,
+        startupDurationMs: durationMs,
+        message: `Service "${service.name}" did not become ready: ${inst.lastError}`,
+        recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(25),
+      };
+    }
 
     const durationMs = Date.now() - startWall;
     const runtimeInfo = await this.buildRuntimeInfo(service);
@@ -1551,7 +1585,10 @@ export class ServiceManager {
     inst.pid = undefined;
     inst.child = undefined;
     // Windows taskkill can report the PID dead while the listen socket is still bound.
-    await waitForPortIdle(service.port);
+    if (!(await waitForPortIdle(service.port))) {
+      await killProcessTree(targetPid);
+      await waitForPortIdle(service.port);
+    }
     this.emitStatus(inst);
     void this.pluginManager?.emitHook("serviceStop", {
       projectRoot: service.projectRoot,

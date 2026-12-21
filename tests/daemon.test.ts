@@ -160,6 +160,7 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
         MOCK_APP_NAME: "ExternalDemo",
       },
       stdio: "ignore",
+      windowsHide: true,
     });
 
     try {

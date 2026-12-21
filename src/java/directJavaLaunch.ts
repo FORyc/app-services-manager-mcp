@@ -37,6 +37,117 @@ export function splitClasspath(cp: string): string[] {
     .filter(Boolean);
 }
 
+/** Maven artifactId inferred from a local-repo jar filename (version suffix stripped). */
+export function jarArtifactId(entry: string): string {
+  const base = path.basename(entry).replace(/\.jar$/i, "");
+  return base.replace(/-\d[\w.-]*$/, "").toLowerCase();
+}
+
+const SLF4J_BINDINGS = new Set([
+  "logback-classic",
+  "slf4j-log4j12",
+  "slf4j-reload4j",
+  "slf4j-jdk14",
+  "slf4j-simple",
+  "slf4j-nop",
+  "slf4j-jcl",
+  "log4j-slf4j-impl",
+  "log4j-slf4j2-impl",
+]);
+
+const LOG4J12_BINDINGS = new Set(["slf4j-log4j12", "slf4j-reload4j"]);
+
+const TEST_ARTIFACT_IDS = new Set([
+  "junit",
+  "junit-jupiter",
+  "junit-jupiter-api",
+  "junit-jupiter-engine",
+  "junit-jupiter-params",
+  "junit-vintage-engine",
+  "junit-platform-commons",
+  "junit-platform-engine",
+  "junit-platform-launcher",
+  "junit-platform-suite-api",
+  "hamcrest",
+  "hamcrest-core",
+  "hamcrest-library",
+  "mockito-core",
+  "mockito-inline",
+  "mockito-junit-jupiter",
+  "assertj-core",
+  "testng",
+  "spring-boot-starter-test",
+  "spring-test",
+  "jsonassert",
+  "xmlunit-core",
+]);
+
+function isTestClasspathJar(entry: string): boolean {
+  const base = path.basename(entry);
+  if (/[-.]tests?\.jar$/i.test(base) || /[-.]test-sources\.jar$/i.test(base)) return true;
+  return TEST_ARTIFACT_IDS.has(jarArtifactId(entry));
+}
+
+export interface SanitizeClasspathResult {
+  entries: string[];
+  dropped: Array<{ path: string; reason: string }>;
+}
+
+/**
+ * Runtime classpath hygiene for `java -cp` / Manifest launch:
+ * drop test-scoped jars and break SLF4J / log4j bridging loops
+ * (slf4j-log4j12 + logback-classic + log4j-over-slf4j).
+ */
+export function sanitizeRuntimeClasspath(entries: string[]): SanitizeClasspathResult {
+  const dropped: Array<{ path: string; reason: string }> = [];
+  const kept: string[] = [];
+
+  for (const entry of entries) {
+    if (/\.jar$/i.test(entry) && isTestClasspathJar(entry)) {
+      dropped.push({ path: entry, reason: "test-scoped" });
+      continue;
+    }
+    kept.push(entry);
+  }
+
+  const ids = kept.map((entry) => ({ entry, id: jarArtifactId(entry) }));
+  const drop = new Map<string, string>();
+
+  const hasLogback = ids.some((x) => x.id === "logback-classic");
+  if (hasLogback) {
+    for (const x of ids) {
+      if (SLF4J_BINDINGS.has(x.id) && x.id !== "logback-classic") {
+        drop.set(x.entry, "slf4j-binding-conflict");
+      }
+    }
+  }
+
+  const hasLog4jOverSlf4j = ids.some((x) => x.id === "log4j-over-slf4j");
+  const hasLog4j12Binding = ids.some((x) => LOG4J12_BINDINGS.has(x.id) && !drop.has(x.entry));
+  if (hasLog4jOverSlf4j && hasLog4j12Binding) {
+    for (const x of ids) {
+      if (LOG4J12_BINDINGS.has(x.id)) drop.set(x.entry, "log4j-over-slf4j-loop");
+    }
+  }
+
+  if (hasLog4jOverSlf4j) {
+    for (const x of ids) {
+      if (x.id === "log4j") drop.set(x.entry, "log4j-over-slf4j-loop");
+    }
+  }
+
+  const entriesOut: string[] = [];
+  for (const entry of kept) {
+    const reason = drop.get(entry);
+    if (reason) {
+      dropped.push({ path: entry, reason });
+      continue;
+    }
+    entriesOut.push(entry);
+  }
+  return { entries: entriesOut, dropped };
+}
+
 export function wrapManifest72(line: string): string {
   const bytes = Buffer.from(line, "utf8");
   if (bytes.length <= 72) return line + "\r\n";
