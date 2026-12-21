@@ -120,7 +120,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.4.0",
+    version: "0.5.0",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -293,6 +293,18 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         .boolean()
         .optional()
         .describe("Whether to wait until startup log or Actuator health is ready (default true)."),
+      killOccupant: z
+        .boolean()
+        .optional()
+        .describe(
+          "If the listen port is occupied by an unmanaged process, explicitly request to terminate it. Default false — never auto-kills external processes. Still blocked by the process whitelist (Daemon, desktop shell, PID 0/1/4, systemd/init/launchd/csrss/lsass, other users)."
+        ),
+      confirmPid: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Occupant PID that the caller confirmed. Required with killOccupant; must match the live occupant."),
     },
     async (args) => {
       try {
@@ -308,6 +320,8 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           jvmArgs: args.jvmArgs,
           timeoutMs: args.timeoutMs,
           waitForReady: args.waitForReady,
+          killOccupant: args.killOccupant,
+          confirmPid: args.confirmPid,
         });
         return formatJsonResult(result);
       } catch (err) {
@@ -748,6 +762,71 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           return formatJsonResult({ ...queue, recent: [] });
         }
         return formatJsonResult(queue);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 13. list_launch_groups
+  server.tool(
+    "list_launch_groups",
+    "List launch groups: YAML groups from .app-services-mcp.yaml plus UI groups persisted in <stateDir>/groups.json. Each group has members and dependsOn.",
+    {
+      project: z.string().optional().describe("Optional project filter (projectName, alias, or path)."),
+    },
+    async (args) => {
+      try {
+        await ensureDefaultProjectsRegistered();
+        let groups = await client.listLaunchGroups();
+        if (args.project) {
+          const summaries = await client.getProjectSummaries();
+          const match = summaries.find(
+            (p) =>
+              p.path === args.project ||
+              p.projectName === args.project ||
+              p.alias === args.project
+          );
+          const root = match?.path ?? args.project;
+          groups = groups.filter((g) => g.projectRoot === root);
+        }
+        return formatJsonResult({ count: groups.length, groups });
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 14. start_launch_group
+  server.tool(
+    "start_launch_group",
+    "Start a launch group in topological order. Waits for upstream health/ready before starting downstream. Circular dependsOn is rejected with the cycle path. Upstream failure or timeout skips remaining members.",
+    {
+      groupId: z.string().describe("Launch group id from list_launch_groups."),
+    },
+    async (args) => {
+      try {
+        await ensureDefaultProjectsRegistered();
+        const result = await client.startLaunchGroup(args.groupId);
+        return formatJsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 15. stop_launch_group
+  server.tool(
+    "stop_launch_group",
+    "Stop a launch group in reverse topological order. Refuses to kill unmanaged external processes.",
+    {
+      groupId: z.string().describe("Launch group id from list_launch_groups."),
+    },
+    async (args) => {
+      try {
+        await ensureDefaultProjectsRegistered();
+        const result = await client.stopLaunchGroup(args.groupId);
+        return formatJsonResult(result);
       } catch (err) {
         return formatErrorResult(err);
       }

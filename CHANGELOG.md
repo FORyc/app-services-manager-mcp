@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
+### Added
+- **单服务可视化参数覆盖**：覆盖项持久化到 `<stateDir>/service-overrides.json`（按 projectRoot + serviceName 隔离），绝不改写用户仓库 `.idea` / `.run`。字段：port、profile/script、jvmArgs、programArgs、env。优先级：界面覆盖 > `.app-services-mcp.yaml` > IDEA Run Configuration > 默认。运行中保存不自动重启，返回 `pendingRestart`，UI 展示「重启后生效」+「立即重启」。环境变量值不写入系统/审计日志。详情抽屉拆「概览 / 参数覆盖」Tab，「已覆盖」蓝底徽标，「保存覆盖」+ 页面内两步「恢复默认」。
+- **启动组 Launch Groups 与 dependsOn**：兼容读取 yaml `groups`；UI 增改删写入 `<stateDir>/groups.json`。保存前/启动前 DAG 环检测（返回 `A -> B -> A`）。拓扑序启动、逆序停止，等待上游就绪；失败短路返回 started/failed/skipped。服务行琥珀色「等待依赖 · &lt;服务名&gt;」。MCP：`list_launch_groups`、`start_launch_group`、`stop_launch_group`。侧栏可折叠启动组 + 主区按序启动/全部停止。
+- **端口冲突诊断与一键释放**：跨平台诊断 pid/processName/commandLine/canKill/denyReason。白名单保护 Daemon、桌面壳、PID 0/1/4、systemd/init/launchd/csrss/lsass 等及非当前用户。释放需 `confirm=true` 且 pid 匹配，并等待端口真正空闲。MCP 启动默认不杀外部进程，返回结构化 `portConflict`。UI：「端口被占」徽标、冲突诊断条、「释放端口 / 释放并启动」两步确认。
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

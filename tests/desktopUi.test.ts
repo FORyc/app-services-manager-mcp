@@ -99,6 +99,11 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(html).toContain("data-settings-tab=\"general\"");
       expect(html).toContain("filter-capsule");
       expect(html).toContain("id=\"detailDrawer\"");
+      expect(html).toContain("id=\"launchGroupNav\"");
+      expect(html).toContain("id=\"btnNewLaunchGroup\"");
+      expect(html).toContain("data-detail-tab=\"overrides\"");
+      expect(html).toContain("id=\"detailConflict\"");
+      expect(html).toContain("id=\"btnStartGroup\"");
       expect(html).toContain("id=\"logResizeHandle\"");
       expect(html).toContain("id=\"logServiceTabs\"");
       expect(html).toContain("data-settings-tab=\"env\"");
@@ -125,6 +130,11 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(jsText).toContain("openLogServiceTabState");
       expect(jsText).toContain('sessionStorage.setItem("asm_shell", "tauri")');
       expect(jsText).toContain("三步开始本地服务联调");
+      expect(jsText).toContain("已覆盖");
+      expect(jsText).toContain("端口被占");
+      expect(jsText).toContain("ov-port");
+      expect(jsText).toContain("/api/launch-groups");
+      expect(jsText).toContain("/api/ports/release");
       const envStep = jsText.indexOf("<h4>检测运行环境</h4>");
       const importStep = jsText.indexOf("<h4>导入首个项目</h4>");
       const mcpStep = jsText.indexOf("<h4>一键接入 Cursor / Claude Code</h4>");

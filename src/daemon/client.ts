@@ -7,11 +7,17 @@ import type {
   DaemonStateFile,
   EnvInventory,
   HealthCheckResult,
+  LaunchGroup,
+  LaunchGroupMember,
+  LaunchGroupRunResult,
   LogErrorsResult,
   LogQueryOptions,
+  PortOccupant,
   ProjectSummary,
   ResolvedServiceRef,
   LogQueryResult,
+  SaveOverrideResult,
+  ServiceParamOverride,
   ServiceRuntimeInfo,
   StartServiceOptions,
   StartServiceResult,
@@ -176,7 +182,7 @@ export class DaemonClient {
   }
 
   private async requestJson<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     endpoint: string,
     body?: unknown
   ): Promise<T> {
@@ -301,6 +307,79 @@ export class DaemonClient {
   ): Promise<HotReloadServiceResult> {
     const id = encodeURIComponent(serviceIdOrName);
     return this.requestJson<HotReloadServiceResult>("POST", `/api/services/${id}/hot-reload`, options);
+  }
+
+  public async listLaunchGroups(): Promise<LaunchGroup[]> {
+    const res = await this.requestJson<{ groups: LaunchGroup[] }>("GET", "/api/launch-groups");
+    return res.groups ?? [];
+  }
+
+  public async startLaunchGroup(groupId: string): Promise<LaunchGroupRunResult> {
+    return this.requestJson<LaunchGroupRunResult>(
+      "POST",
+      `/api/launch-groups/${encodeURIComponent(groupId)}/start`
+    );
+  }
+
+  public async stopLaunchGroup(groupId: string): Promise<LaunchGroupRunResult> {
+    return this.requestJson<LaunchGroupRunResult>(
+      "POST",
+      `/api/launch-groups/${encodeURIComponent(groupId)}/stop`
+    );
+  }
+
+  public async saveLaunchGroup(input: {
+    id?: string;
+    name: string;
+    projectRoot: string;
+    members: LaunchGroupMember[];
+  }): Promise<LaunchGroup> {
+    if (input.id) {
+      const res = await this.requestJson<{ group: LaunchGroup }>(
+        "PUT",
+        `/api/launch-groups/${encodeURIComponent(input.id)}`,
+        input
+      );
+      return res.group;
+    }
+    const res = await this.requestJson<{ group: LaunchGroup }>("POST", "/api/launch-groups", input);
+    return res.group;
+  }
+
+  public async getServiceOverride(
+    projectRoot: string,
+    serviceName: string
+  ): Promise<{ override: ServiceParamOverride; hasOverride: boolean; pendingRestart: boolean }> {
+    const params = new URLSearchParams({ projectRoot, serviceName });
+    return this.requestJson("GET", `/api/overrides?${params.toString()}`);
+  }
+
+  public async saveServiceOverride(
+    projectRoot: string,
+    serviceName: string,
+    override: ServiceParamOverride
+  ): Promise<SaveOverrideResult> {
+    return this.requestJson<SaveOverrideResult>("PUT", "/api/overrides", {
+      projectRoot,
+      serviceName,
+      override,
+    });
+  }
+
+  public async diagnosePortOccupant(options: {
+    port?: number;
+    projectRoot?: string;
+    serviceName?: string;
+  }): Promise<PortOccupant | null> {
+    const params = new URLSearchParams();
+    if (options.port != null) params.set("port", String(options.port));
+    if (options.projectRoot) params.set("projectRoot", options.projectRoot);
+    if (options.serviceName) params.set("serviceName", options.serviceName);
+    const res = await this.requestJson<{ occupant: PortOccupant | null }>(
+      "GET",
+      `/api/ports/diagnose?${params.toString()}`
+    );
+    return res.occupant ?? null;
   }
 
   public async getTaskQueue(): Promise<TaskQueuePublicSnapshot> {

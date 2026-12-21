@@ -80,6 +80,8 @@ describe("Software system logs & Agent call audit", () => {
     expect(out.token).toBe("***");
     expect((out.nested as Record<string, unknown>).apiKey).toBe("***");
     expect(String(out.big).length).toBeLessThan(500);
+    const envOut = sanitizeForLog({ env: { NACOS_ADDR: "127.0.0.1:8848" } }) as Record<string, unknown>;
+    expect(envOut.env).toEqual({ NACOS_ADDR: "***" });
   });
 
   it("filters, streams, downloads and clears system logs via Daemon API, and ingests UI/Tauri reports", async () => {

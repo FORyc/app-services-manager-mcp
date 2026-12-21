@@ -12,6 +12,8 @@ import type {
   LogLevel,
   QueueTaskKind,
   QueueTaskSource,
+  LaunchGroupMember,
+  ServiceParamOverride,
   StartServiceOptions,
   ArthasDebugAction,
   ArthasDebugRequest,
@@ -54,10 +56,13 @@ import {
   type McpClientId,
   type McpStdioServer,
 } from "../runtime/mcpClientConfig.js";
+import { LaunchGroupCycleError } from "../runtime/launchGroups.js";
+import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
+import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.4.0";
+export const DAEMON_VERSION = "0.5.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -1193,6 +1198,203 @@ export class DaemonServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/overrides") {
+        const projectRoot = reqUrl.searchParams.get("projectRoot") || "";
+        const serviceName = reqUrl.searchParams.get("serviceName") || "";
+        if (!projectRoot || !serviceName) {
+          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+          return;
+        }
+        const result = await this.manager.getServiceOverride(projectRoot, serviceName);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/overrides") {
+        const body = await readJsonBody<{
+          projectRoot?: string;
+          serviceName?: string;
+          override?: ServiceParamOverride;
+        }>(req);
+        if (!body.projectRoot || !body.serviceName) {
+          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+          return;
+        }
+        const result = await this.manager.saveServiceOverride(
+          body.projectRoot,
+          body.serviceName,
+          body.override ?? {}
+        );
+        this.systemLogger.info(
+          "runtime",
+          "service.override.save",
+          result.message,
+          {
+            projectRoot: body.projectRoot,
+            serviceName: body.serviceName,
+            port: result.override.port,
+            profile: result.override.profile,
+            script: result.override.script,
+            envKeys: envKeysOnly(result.override.env),
+            pendingRestart: result.pendingRestart,
+          }
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/overrides") {
+        const body = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
+        if (!body.projectRoot || !body.serviceName) {
+          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+          return;
+        }
+        const result = await this.manager.clearServiceOverride(body.projectRoot, body.serviceName);
+        this.systemLogger.info("runtime", "service.override.clear", result.message, {
+          projectRoot: body.projectRoot,
+          serviceName: body.serviceName,
+          pendingRestart: result.pendingRestart,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/launch-groups") {
+        const groups = await this.manager.listLaunchGroups();
+        sendJson(res, 200, { groups });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/launch-groups") {
+        const body = await readJsonBody<{
+          name?: string;
+          projectRoot?: string;
+          members?: LaunchGroupMember[];
+        }>(req);
+        if (!body.name || !body.projectRoot) {
+          sendJson(res, 400, { error: "name and projectRoot are required" });
+          return;
+        }
+        try {
+          const group = await this.manager.saveLaunchGroup({
+            name: body.name,
+            projectRoot: body.projectRoot,
+            members: body.members ?? [],
+          });
+          sendJson(res, 200, { group });
+        } catch (err) {
+          this.sendLaunchGroupError(res, err);
+        }
+        return;
+      }
+
+      const lgMatch = pathname.match(/^\/api\/launch-groups\/([^/]+)(?:\/(start|stop))?$/);
+      if (lgMatch) {
+        const groupId = decodeURIComponent(lgMatch[1]);
+        const action = lgMatch[2];
+        if (method === "PUT" && !action) {
+          const body = await readJsonBody<{
+            name?: string;
+            projectRoot?: string;
+            members?: LaunchGroupMember[];
+          }>(req);
+          try {
+            const existing = (await this.manager.listLaunchGroups()).find((g) => g.id === groupId);
+            const group = await this.manager.saveLaunchGroup({
+              id: groupId.startsWith("yaml:") ? undefined : groupId,
+              name: body.name || existing?.name || "group",
+              projectRoot: body.projectRoot || existing?.projectRoot || "",
+              members: body.members ?? existing?.members ?? [],
+            });
+            sendJson(res, 200, { group });
+          } catch (err) {
+            this.sendLaunchGroupError(res, err);
+          }
+          return;
+        }
+        if (method === "DELETE" && !action) {
+          try {
+            const ok = await this.manager.deleteLaunchGroup(groupId);
+            sendJson(res, 200, { deleted: ok });
+          } catch (err) {
+            this.sendLaunchGroupError(res, err);
+          }
+          return;
+        }
+        if (method === "POST" && action === "start") {
+          try {
+            const result = await this.runQueued(req, "start", "", groupId, () =>
+              this.manager.startLaunchGroup(groupId)
+            );
+            sendJson(res, 200, result);
+          } catch (err) {
+            this.sendLaunchGroupError(res, err);
+          }
+          return;
+        }
+        if (method === "POST" && action === "stop") {
+          try {
+            const result = await this.manager.stopLaunchGroup(groupId);
+            sendJson(res, 200, result);
+          } catch (err) {
+            this.sendLaunchGroupError(res, err);
+          }
+          return;
+        }
+      }
+
+      if (method === "GET" && pathname === "/api/ports/diagnose") {
+        const portParam = reqUrl.searchParams.get("port");
+        const projectRoot = reqUrl.searchParams.get("projectRoot") || "";
+        const serviceName = reqUrl.searchParams.get("serviceName") || "";
+        if (projectRoot && serviceName) {
+          const occupant = await this.manager.diagnoseServicePort(projectRoot, serviceName);
+          sendJson(res, 200, { occupant: occupant ?? null });
+          return;
+        }
+        const port = Number.parseInt(portParam || "", 10);
+        if (!Number.isFinite(port)) {
+          sendJson(res, 400, { error: "port or projectRoot+serviceName is required" });
+          return;
+        }
+        const occupant = await diagnosePort(port);
+        sendJson(res, 200, { occupant: occupant ?? null });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/ports/release") {
+        const body = await readJsonBody<{
+          port?: number;
+          pid?: number;
+          confirm?: boolean;
+          projectRoot?: string;
+          serviceName?: string;
+          startAfter?: boolean;
+        }>(req);
+        if (!body.pid || body.confirm !== true) {
+          sendJson(res, 400, { error: "pid and confirm=true are required" });
+          return;
+        }
+        if (body.projectRoot && body.serviceName) {
+          const result = await this.manager.releaseServicePort({
+            projectRoot: body.projectRoot,
+            serviceName: body.serviceName,
+            pid: body.pid,
+            confirm: true,
+            startAfter: body.startAfter,
+          });
+          sendJson(res, result.ok ? 200 : 409, result);
+          return;
+        }
+        if (typeof body.port !== "number") {
+          sendJson(res, 400, { error: "port or projectRoot+serviceName is required" });
+          return;
+        }
+        const result = await releasePort({ port: body.port, pid: body.pid, confirm: true });
+        sendJson(res, result.ok ? 200 : 409, result);
+        return;
+      }
+
       if (method === "POST" && pathname === "/services/start") {
         const body = await readJsonBody<StartServiceOptions>(req);
         if (!body.projectRoot || !body.serviceName) {
@@ -1457,6 +1659,15 @@ export class DaemonServer {
       });
       sendJson(res, 500, { error: message });
     }
+  }
+
+  private sendLaunchGroupError(res: http.ServerResponse, err: unknown): void {
+    if (err instanceof LaunchGroupCycleError) {
+      sendJson(res, 400, { error: err.message, code: err.code, cycle: err.cyclePath });
+      return;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    sendJson(res, 400, { error: message });
   }
 
   private logServiceAction(

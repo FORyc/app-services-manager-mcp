@@ -111,7 +111,17 @@ export function sanitizeForLog(value: unknown, depth = 0): unknown {
         out["…"] = "truncated";
         break;
       }
-      out[k] = SENSITIVE_KEY.test(k) ? "***" : sanitizeForLog(v, depth + 1);
+      if (SENSITIVE_KEY.test(k) || /^(env|environment|environmentvariables)$/i.test(k)) {
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          const redacted: Record<string, string> = {};
+          for (const ek of Object.keys(v as Record<string, unknown>)) redacted[ek] = "***";
+          out[k] = redacted;
+        } else {
+          out[k] = "***";
+        }
+        continue;
+      }
+      out[k] = sanitizeForLog(v, depth + 1);
     }
     return out;
   }
