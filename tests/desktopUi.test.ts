@@ -135,6 +135,18 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(jsText).toContain("ov-port");
       expect(jsText).toContain("/api/launch-groups");
       expect(jsText).toContain("/api/ports/release");
+      expect(html).toContain("id=\"btnToggleLaunchGroups\"");
+      expect(jsText).toContain("launchGroupsCollapsed");
+      expect(jsText).toContain("topoOrderMembers");
+      expect(jsText).toContain("plaintext");
+      expect(jsText).toContain("armedPid");
+      expect(jsText).toContain("/api/overrides?");
+      const renderLg = jsText.indexOf("function renderLaunchGroupMain()");
+      expect(renderLg).toBeGreaterThan(-1);
+      const lgSlice = jsText.slice(renderLg, renderLg + 900);
+      expect(lgSlice.indexOf("if (state.editingLaunchGroup)")).toBeGreaterThan(-1);
+      expect(lgSlice.indexOf("if (state.editingLaunchGroup)")).toBeLessThan(lgSlice.indexOf("启动组不存在"));
+      expect(jsText).toContain('placeholder="${escapeHtml(portPlaceholder)}"');
       const envStep = jsText.indexOf("<h4>检测运行环境</h4>");
       const importStep = jsText.indexOf("<h4>导入首个项目</h4>");
       const mcpStep = jsText.indexOf("<h4>一键接入 Cursor / Claude Code</h4>");

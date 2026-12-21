@@ -73,6 +73,7 @@ import {
   isOverrideEmpty,
 } from "./serviceOverrides.js";
 import {
+  blockedByFailedUpstream,
   findDependencyCycle,
   formatCyclePath,
   LaunchGroupCycleError,
@@ -2106,15 +2107,17 @@ export class ServiceManager {
     const started: string[] = [];
     const failed: LaunchGroupRunResult["failed"] = [];
     const skipped: LaunchGroupRunResult["skipped"] = [];
-    let blockedBy: { serviceName: string; reason: string } | undefined;
+    const blocked = new Set<string>();
+    const blockedReason = new Map<string, string>();
 
     for (const name of sorted.order) {
-      if (blockedBy) {
-        skipped.push({
-          serviceName: name,
-          status: "skipped",
-          reason: `上游 ${blockedBy.serviceName} ${blockedBy.reason}`,
-        });
+      const upstream = blockedByFailedUpstream(members, name, blocked);
+      if (upstream) {
+        const upReason = blockedReason.get(upstream) ?? "失败或未启动";
+        const reason = `上游 ${upstream} ${upReason}`;
+        skipped.push({ serviceName: name, status: "skipped", reason });
+        blocked.add(name);
+        blockedReason.set(name, reason);
         continue;
       }
       const member = members.find((m) => m.serviceName === name)!;
@@ -2134,8 +2137,10 @@ export class ServiceManager {
       inst.waitingOn = undefined;
       this.emitStatus(inst);
       if (depFailed) {
-        blockedBy = { serviceName: name, reason: `等待依赖失败（${depFailed}）` };
-        failed.push({ serviceName: name, status: "failed", reason: blockedBy.reason });
+        const reason = `等待依赖失败（${depFailed}）`;
+        failed.push({ serviceName: name, status: "failed", reason });
+        blocked.add(name);
+        blockedReason.set(name, reason);
         continue;
       }
       const result = await this.startService({
@@ -2146,13 +2151,14 @@ export class ServiceManager {
       if (result.ready) {
         started.push(name);
       } else {
-        blockedBy = { serviceName: name, reason: result.message };
         failed.push({ serviceName: name, status: "failed", reason: result.message });
+        blocked.add(name);
+        blockedReason.set(name, result.message);
       }
     }
 
-    const message = blockedBy
-      ? `启动组「${group.name}」中止：${blockedBy.serviceName} ${blockedBy.reason}`
+    const message = failed.length
+      ? `启动组「${group.name}」完成：成功 ${started.length}，失败 ${failed.length}，跳过 ${skipped.length}`
       : `启动组「${group.name}」已按序启动 ${started.length} 个服务`;
     return {
       groupId: group.id,

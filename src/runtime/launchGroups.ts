@@ -113,6 +113,23 @@ export function reverseTopologicalOrder(members: LaunchGroupMember[]): {
   return { order: [...fwd.order].reverse() };
 }
 
+/**
+ * If `serviceName` directly depends on any name in `blocked`, return that upstream name.
+ * Call in topological order and add skipped services to `blocked` so transitive dependents are covered.
+ */
+export function blockedByFailedUpstream(
+  members: LaunchGroupMember[],
+  serviceName: string,
+  blocked: Set<string>
+): string | undefined {
+  const member = members.find((m) => m.serviceName === serviceName);
+  if (!member) return undefined;
+  for (const dep of member.dependsOn ?? []) {
+    if (blocked.has(dep)) return dep;
+  }
+  return undefined;
+}
+
 export function normalizeMembers(input: unknown): LaunchGroupMember[] {
   if (!Array.isArray(input)) return [];
   const out: LaunchGroupMember[] = [];

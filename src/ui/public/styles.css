@@ -183,11 +183,23 @@ html, body {
   margin-top: 10px;
 }
 
+.launch-groups-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  min-width: 0;
+}
+
 .launch-group-nav {
   display: flex;
   flex-direction: column;
   gap: 4px;
   padding-bottom: 8px;
+}
+
+.launch-group-nav.is-collapsed {
+  display: none;
 }
 
 .lg-item {

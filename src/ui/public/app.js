@@ -26,6 +26,7 @@ const state = {
   editingLaunchGroup: null,
   detailTab: "overview",
   overrideDraft: null,
+  overrideLoadingKey: null,
   portKillArmed: null,
   overrideResetArmed: null,
   launchGroupsCollapsed: false,
@@ -216,7 +217,10 @@ function renderSidebar() {
   const selectedGroup = state.selectedLaunchGroupId
     ? state.launchGroups.find((g) => g.id === state.selectedLaunchGroupId)
     : null;
-  if (selectedGroup) {
+  if (state.editingLaunchGroup && !selectedGroup) {
+    titleEl.textContent = "新建启动组";
+    subEl.textContent = state.editingLaunchGroup.projectRoot || "";
+  } else if (selectedGroup) {
     titleEl.textContent = "启动组 · " + selectedGroup.name;
     subEl.textContent = selectedGroup.projectRoot;
   } else if (state.selectedProject) {
@@ -250,6 +254,9 @@ function renderSidebar() {
 function renderLaunchGroupNav() {
   const nav = document.getElementById("launchGroupNav");
   if (!nav) return;
+  nav.classList.toggle("is-collapsed", Boolean(state.launchGroupsCollapsed));
+  const chevron = document.getElementById("launchGroupsChevron");
+  if (chevron) chevron.textContent = state.launchGroupsCollapsed ? "▸" : "▾";
   if (!state.launchGroups.length) {
     nav.innerHTML = '<div class="lg-item-meta" style="padding:4px 8px">暂无启动组</div>';
     return;
@@ -516,8 +523,9 @@ function renderPortConflictBanner(svc) {
   const deny = occ && occ.denyReason;
   const armed = state.portKillArmed && state.portKillArmed.key === serviceKey(svc);
   const armedAction = armed ? state.portKillArmed.action : "";
-  const releaseLabel = armed && armedAction === "release" ? `确认终止 PID ${pid}?` : "释放端口";
-  const startLabel = armed && armedAction === "release-start" ? `确认终止 PID ${pid}?` : "释放并启动";
+  const armedPid = armed ? state.portKillArmed.pid : null;
+  const releaseLabel = armed && armedAction === "release" ? `确认终止 PID ${armedPid}?` : "释放端口";
+  const startLabel = armed && armedAction === "release-start" ? `确认终止 PID ${armedPid}?` : "释放并启动";
   el.innerHTML = `
     <div><strong>端口 ${svc.port} 被占用</strong> · ${escapeHtml((occ && occ.processName) || "未知进程")} · PID ${pid || "?"}</div>
     ${occ && occ.commandLine ? `<div class="conflict-cmd">${escapeHtml(occ.commandLine)}</div>` : ""}
@@ -545,21 +553,56 @@ async function loadPortOccupant(svc) {
   }
 }
 
-function renderOverrideForm(svc) {
-  const draft = state.overrideDraft && state.overrideDraft.key === serviceKey(svc) ? state.overrideDraft : null;
-  const ov = draft || {
+function isPlaintextOverrideDraft(key) {
+  return Boolean(state.overrideDraft && state.overrideDraft.key === key && state.overrideDraft.plaintext);
+}
+
+function overrideDraftFromApi(svc, ov) {
+  const rec = ov && typeof ov === "object" ? ov : {};
+  const env = rec.env && typeof rec.env === "object" ? rec.env : {};
+  return {
     key: serviceKey(svc),
-    port: (svc.override && svc.override.port) || svc.port || "",
-    profile: (svc.override && (svc.override.profile || svc.override.script)) || (svc.kind === "frontend" ? svc.defaultScript : svc.activeProfile) || "",
-    programArgs: ((svc.override && svc.override.programArgs) || svc.programArgs || []).join(" "),
-    jvmArgs: ((svc.override && svc.override.jvmArgs) || svc.jvmArgs || []).join("\n"),
-    envRows: Object.keys((svc.override && svc.override.env) || {}).map((k) => ({
-      key: k,
-      value: svc.override.env[k] === "***" ? "" : svc.override.env[k],
-    })),
+    plaintext: true,
+    port: rec.port != null && rec.port !== "" ? String(rec.port) : "",
+    profile: rec.profile || rec.script || "",
+    programArgs: Array.isArray(rec.programArgs) ? rec.programArgs.join(" ") : "",
+    jvmArgs: Array.isArray(rec.jvmArgs) ? rec.jvmArgs.join("\n") : "",
+    envRows: Object.keys(env).length
+      ? Object.entries(env).map(([k, v]) => ({ key: k, value: v == null ? "" : String(v) }))
+      : [{ key: "", value: "" }],
   };
-  if (!ov.envRows || !ov.envRows.length) ov.envRows = [{ key: "", value: "" }];
-  state.overrideDraft = ov;
+}
+
+async function ensureOverrideDraft(svc) {
+  const key = serviceKey(svc);
+  if (isPlaintextOverrideDraft(key)) return;
+  if (state.overrideLoadingKey === key) return;
+  state.overrideLoadingKey = key;
+  try {
+    const res = await api(
+      "/api/overrides?projectRoot=" +
+        encodeURIComponent(svc.projectRoot) +
+        "&serviceName=" +
+        encodeURIComponent(svc.name)
+    );
+    if (state.selectedServiceKey !== key) return;
+    state.overrideDraft = overrideDraftFromApi(svc, res.override || {});
+  } catch {
+    if (state.selectedServiceKey !== key) return;
+    state.overrideDraft = overrideDraftFromApi(svc, {});
+  } finally {
+    if (state.overrideLoadingKey === key) state.overrideLoadingKey = null;
+  }
+  if (state.selectedServiceKey === key && state.detailTab === "overrides") renderDetailDrawer();
+}
+
+function renderOverrideForm(svc) {
+  const key = serviceKey(svc);
+  if (!isPlaintextOverrideDraft(key)) {
+    void ensureOverrideDraft(svc);
+    return `<div class="ov-hint">正在加载参数覆盖…</div>`;
+  }
+  const ov = state.overrideDraft;
   const isFrontend = svc.kind === "frontend";
   const envRows = ov.envRows
     .map(
@@ -570,9 +613,10 @@ function renderOverrideForm(svc) {
       </div>`
     )
     .join("");
-  const resetArmed = state.overrideResetArmed === serviceKey(svc);
+  const resetArmed = state.overrideResetArmed === key;
+  const portPlaceholder = svc.port != null ? String(svc.port) : "";
   return `<form class="ov-form" id="overrideForm">
-    <div class="ov-field"><label>端口</label><input class="input ov-port" type="number" id="ovPort" min="1" max="65535" value="${escapeHtml(ov.port)}" /></div>
+    <div class="ov-field"><label>端口</label><input class="input ov-port" type="number" id="ovPort" min="1" max="65535" value="${escapeHtml(ov.port)}" placeholder="${escapeHtml(portPlaceholder)}" /></div>
     <div class="ov-field"><label>${isFrontend ? "脚本" : "Profile"}</label><input class="input" id="ovProfile" value="${escapeHtml(ov.profile || "")}" /></div>
     <div class="ov-field"><label>Program 参数</label><input class="input" id="ovProgramArgs" value="${escapeHtml(ov.programArgs || "")}" /></div>
     <div class="ov-field"><label>环境变量</label>${envRows}
@@ -755,13 +799,50 @@ function findCyclePath(members) {
   return null;
 }
 
+function topoOrderMembers(members) {
+  const names = (members || []).map((m) => m.serviceName);
+  const indegree = {};
+  const dependents = {};
+  for (const m of members || []) {
+    indegree[m.serviceName] = indegree[m.serviceName] || 0;
+    for (const dep of m.dependsOn || []) {
+      if (!names.includes(dep)) continue;
+      indegree[m.serviceName] = (indegree[m.serviceName] || 0) + 1;
+      (dependents[dep] = dependents[dep] || []).push(m.serviceName);
+    }
+  }
+  const queue = names.filter((n) => !indegree[n]);
+  const order = [];
+  while (queue.length) {
+    const n = queue.shift();
+    order.push(n);
+    for (const d of dependents[n] || []) {
+      indegree[d] -= 1;
+      if (indegree[d] === 0) queue.push(d);
+    }
+  }
+  return order.length === names.length ? order : names;
+}
+
 function renderLaunchGroupMain() {
+  if (state.editingLaunchGroup) {
+    const group =
+      state.launchGroups.find((g) => g.id === state.selectedLaunchGroupId) || {
+        id: state.editingLaunchGroup.id || "",
+        name: state.editingLaunchGroup.name || "",
+        projectRoot: state.editingLaunchGroup.projectRoot || "",
+        members: state.editingLaunchGroup.members || [],
+        source: "ui",
+      };
+    return renderLaunchGroupEditor(group);
+  }
   const group = state.launchGroups.find((g) => g.id === state.selectedLaunchGroupId);
   if (!group) return '<div class="empty-state"><h3>启动组不存在</h3></div>';
-  if (state.editingLaunchGroup) return renderLaunchGroupEditor(group);
   const members = group.members || [];
-  const rows = members
-    .map((m, i) => {
+  const order = topoOrderMembers(members);
+  const rows = order
+    .map((serviceName, i) => {
+      const m = members.find((x) => x.serviceName === serviceName) || { serviceName, dependsOn: [] };
       const svc = state.services.find((s) => s.projectRoot === group.projectRoot && s.name === m.serviceName);
       const deps = (m.dependsOn || []).map((d) => `<span class="lg-dep-chip">依赖: ${escapeHtml(d)}</span>`).join(" ");
       const card = svc ? renderServiceCard(svc) : `<div class="service-card service-row"><span class="service-name">${escapeHtml(m.serviceName)}</span></div>`;
@@ -1645,7 +1726,8 @@ document.getElementById("launchGroupNav").addEventListener("click", async (e) =>
   await refreshAll();
 });
 
-document.getElementById("btnNewLaunchGroup").addEventListener("click", () => {
+document.getElementById("btnNewLaunchGroup").addEventListener("click", (e) => {
+  e.stopPropagation();
   const first = state.projects[0];
   state.editingLaunchGroup = {
     id: "",
@@ -1654,9 +1736,19 @@ document.getElementById("btnNewLaunchGroup").addEventListener("click", () => {
     members: [],
   };
   state.selectedLaunchGroupId = "__new__";
+  state.launchGroupsCollapsed = false;
   renderSidebar();
   renderServices();
 });
+
+const btnToggleLaunchGroups = document.getElementById("btnToggleLaunchGroups");
+if (btnToggleLaunchGroups) {
+  btnToggleLaunchGroups.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.launchGroupsCollapsed = !state.launchGroupsCollapsed;
+    renderLaunchGroupNav();
+  });
+}
 
 document.getElementById("servicesContainer").addEventListener("click", async (e) => {
   const rescanBtn = e.target.closest("[data-rescan]");
@@ -1785,8 +1877,15 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
   }
   const row = e.target.closest("[data-select-service]");
   if (row) {
-    state.selectedServiceKey = row.getAttribute("data-select-service");
-    state.overrideDraft = null;
+    const newKey = row.getAttribute("data-select-service");
+    const sameService = state.selectedServiceKey === newKey;
+    state.selectedServiceKey = newKey;
+    if (!sameService) {
+      state.overrideDraft = null;
+      state.overrideLoadingKey = null;
+      state.overrideResetArmed = null;
+      state.portKillArmed = null;
+    }
     renderServices();
     renderDetailDrawer();
   }
@@ -3405,30 +3504,6 @@ async function installMcpClientFromUi(client) {
       const tab = e.target.closest("[data-detail-tab]");
       if (!tab) return;
       state.detailTab = tab.getAttribute("data-detail-tab") || "overview";
-      if (state.detailTab === "overrides" && state.selectedServiceKey) {
-        const svc = findServiceByKey(state.selectedServiceKey);
-        if (svc) {
-          try {
-            const res = await api(
-              "/api/overrides?projectRoot=" +
-                encodeURIComponent(svc.projectRoot) +
-                "&serviceName=" +
-                encodeURIComponent(svc.name)
-            );
-            const ov = res.override || {};
-            state.overrideDraft = {
-              key: serviceKey(svc),
-              port: ov.port || svc.port || "",
-              profile: ov.profile || ov.script || "",
-              programArgs: (ov.programArgs || []).join(" "),
-              jvmArgs: (ov.jvmArgs || []).join("\n"),
-              envRows: Object.entries(ov.env || {}).map(([k, v]) => ({ key: k, value: v })),
-            };
-          } catch {
-            // keep draft
-          }
-        }
-      }
       renderDetailDrawer();
     });
   }
@@ -3493,12 +3568,21 @@ async function installMcpClientFromUi(client) {
 async function saveOverrideFromForm() {
   const svc = findServiceByKey(state.selectedServiceKey);
   if (!svc || !state.overrideDraft) return;
+  if (!state.overrideDraft.plaintext) {
+    showToast("参数覆盖尚未加载完成，请稍后重试");
+    return;
+  }
   const env = {};
   for (const row of state.overrideDraft.envRows || []) {
+    if (row.value === "***") {
+      showToast("环境变量仍为脱敏值，已取消保存，请重新打开参数覆盖");
+      return;
+    }
     if (row.key && row.key.trim()) env[row.key.trim()] = row.value == null ? "" : String(row.value);
   }
   const isFrontend = svc.kind === "frontend";
-  const port = Number(state.overrideDraft.port);
+  const portRaw = String(state.overrideDraft.port == null ? "" : state.overrideDraft.port).trim();
+  const port = portRaw === "" ? NaN : Number(portRaw);
   const override = {
     port: Number.isFinite(port) && port > 0 ? port : undefined,
     profile: isFrontend ? undefined : state.overrideDraft.profile || undefined,
@@ -3551,14 +3635,21 @@ async function resetOverrideFromForm() {
 
 async function handlePortRelease(svc, action) {
   const occ = state.portOccupantCache && state.portOccupantCache.key === serviceKey(svc) ? state.portOccupantCache.occupant : svc.portOccupant;
-  const pid = occ && occ.pid;
-  if (!pid) {
-    showToast("无法确定占用 PID");
-    return;
-  }
+  const currentPid = occ && occ.pid;
   const key = serviceKey(svc);
   if (!state.portKillArmed || state.portKillArmed.key !== key || state.portKillArmed.action !== action) {
-    state.portKillArmed = { key, pid, action };
+    if (!currentPid) {
+      showToast("无法确定占用 PID");
+      return;
+    }
+    state.portKillArmed = { key, pid: currentPid, action };
+    renderPortConflictBanner(svc);
+    return;
+  }
+  const armedPid = state.portKillArmed.pid;
+  if (!currentPid || currentPid !== armedPid) {
+    state.portKillArmed = null;
+    showToast("占用进程已变化，已取消终止。请重新确认。", 4000);
     renderPortConflictBanner(svc);
     return;
   }
@@ -3570,7 +3661,7 @@ async function handlePortRelease(svc, action) {
       body: JSON.stringify({
         projectRoot: svc.projectRoot,
         serviceName: svc.name,
-        pid,
+        pid: armedPid,
         confirm: true,
         startAfter: action === "release-start",
       }),
