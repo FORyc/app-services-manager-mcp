@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Fallback when package.json cannot be read. Updated by scripts/sync-version.mjs */
-export const FALLBACK_APP_VERSION = "0.3.6";
+export const FALLBACK_APP_VERSION = "0.3.7";
 
 export function readAppVersion(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));

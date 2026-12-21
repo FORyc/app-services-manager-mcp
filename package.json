@@ -1,6 +1,6 @@
 {
   "name": "app-services-manager-mcp",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Agent-friendly multi-language local application service manager and MCP server (persistent daemon + thin MCP layer + low-memory desktop console). Built-in service adapters: Java/Spring Boot and Frontend (Vite/Next.js/...); more languages on the roadmap.",
   "repository": {
     "type": "git",
@@ -15,7 +15,7 @@
     "spring-mcp": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc && node scripts/copy-ui.mjs && node scripts/bundle-runtime-deps.mjs",
+    "build": "tsc && node scripts/copy-ui.mjs && node scripts/bundle-runtime-deps.mjs && node scripts/prepare-desktop-resources.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

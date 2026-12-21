@@ -227,6 +227,9 @@ describe("Software Version & Update Management", () => {
     );
     expect(tauriConf.bundle.windows.nsis.installMode).toBe("currentUser");
     expect(tauriConf.bundle.windows.nsis.installerHooks).toContain("installer-hooks.nsh");
+    expect(tauriConf.bundle.resources).toEqual({ "bundled-dist": "dist" });
+    expect(JSON.stringify(tauriConf.bundle.resources)).not.toContain("_up_");
+    expect(JSON.stringify(tauriConf.bundle.resources)).not.toContain("../../dist");
     await fs.access(path.join(repoRoot, "desktop/src-tauri/windows/installer-hooks.nsh"));
     await fs.access(path.join(repoRoot, "desktop/src-tauri/windows/preinstall.ps1"));
     const hooks = await fs.readFile(
@@ -234,11 +237,21 @@ describe("Software Version & Update Management", () => {
       "utf8"
     );
     expect(hooks).toContain("NSIS_HOOK_PREINSTALL");
+    expect(hooks).toContain('File "/oname=$PLUGINSDIR\\preinstall.ps1"');
+    expect(hooks).toContain('SetOutPath "$INSTDIR"');
+    expect(hooks).not.toContain('SetOutPath "$PLUGINSDIR"');
     const preinstall = await fs.readFile(
       path.join(repoRoot, "desktop/src-tauri/windows/preinstall.ps1"),
       "utf8"
     );
     expect(preinstall).toContain("/api/shutdown");
+    expect(preinstall).toContain("47891");
+    expect(preinstall).toContain("daemon.json");
+    expect(preinstall).toContain("Win32_Process");
+    expect(preinstall).toContain("node.exe");
+    expect(preinstall).toContain("dist\\cli.js");
+    expect(preinstall).toContain("taskkill /F /PID");
+    expect(preinstall).toContain("app-services-manager-mcp-desktop");
     expect(preinstall).not.toMatch(/Remove-Item.*\.app-services-manager-mcp/);
 
     // Verify PNG & ICO desktop icons exist with valid magic bytes
@@ -251,5 +264,30 @@ describe("Software Version & Update Management", () => {
     expect(ico.readUInt16LE(0)).toBe(0);
     expect(ico.readUInt16LE(2)).toBe(1);
     expect(ico.readUInt16LE(4)).toBeGreaterThanOrEqual(1);
+  });
+
+  it("prepare-desktop-resources copies runtime files and omits cli.d.ts / source maps", async () => {
+    const { prepareDesktopResources, shouldSkipDesktopResource } = await import(
+      "../scripts/prepare-desktop-resources.mjs"
+    );
+    expect(shouldSkipDesktopResource("cli.d.ts")).toBe(true);
+    expect(shouldSkipDesktopResource("cli.js.map")).toBe(true);
+    expect(shouldSkipDesktopResource("cli.js")).toBe(false);
+
+    const tmp = await makeTempDir("asm-bundle-");
+    const src = path.join(tmp, "dist");
+    const dest = path.join(tmp, "bundled-dist");
+    await fs.mkdir(path.join(src, "ui"), { recursive: true });
+    await fs.writeFile(path.join(src, "cli.js"), "export {}\n");
+    await fs.writeFile(path.join(src, "cli.d.ts"), "export {}\n");
+    await fs.writeFile(path.join(src, "cli.js.map"), "{}\n");
+    await fs.writeFile(path.join(src, "package.json"), "{}\n");
+    await fs.writeFile(path.join(src, "ui", "index.html"), "<html></html>\n");
+    prepareDesktopResources({ src, dest });
+    await fs.access(path.join(dest, "cli.js"));
+    await fs.access(path.join(dest, "package.json"));
+    await fs.access(path.join(dest, "ui", "index.html"));
+    await expect(fs.access(path.join(dest, "cli.d.ts"))).rejects.toThrow();
+    await expect(fs.access(path.join(dest, "cli.js.map"))).rejects.toThrow();
   });
 });
