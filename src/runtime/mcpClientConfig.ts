@@ -14,6 +14,16 @@ export interface McpStdioServer {
   env?: Record<string, string>;
 }
 
+export class McpConfigError extends Error {
+  constructor(
+    message: string,
+    public readonly code: "JSON_INVALID" | "EACCES" | "WRITE_FAILED"
+  ) {
+    super(message);
+    this.name = "McpConfigError";
+  }
+}
+
 export interface McpClientProbe {
   id: McpClientId;
   name: string;
@@ -22,6 +32,7 @@ export interface McpClientProbe {
   alreadyConfigured: boolean;
   otherServers: string[];
   stale: boolean;
+  jsonInvalid: boolean;
   detectedHint: string;
 }
 
@@ -131,15 +142,26 @@ export function listMcpClientTargets(homeDir = os.homedir()): Array<{
 }
 
 async function readJsonObject(filePath: string): Promise<Record<string, unknown> | null> {
+  let raw: string;
   try {
-    const raw = await fsp.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (!isRecord(parsed)) return {};
-    return parsed;
+    raw = await fsp.readFile(filePath, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return null;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new McpConfigError(`没有权限读取 ${filePath}`, "EACCES");
+    }
     throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return {};
+    return parsed;
+  } catch {
+    throw new McpConfigError(
+      `${filePath} JSON 语法损坏，已停止写入以免覆盖原文件。请先修复或改用手动复制 JSON。`,
+      "JSON_INVALID"
+    );
   }
 }
 
@@ -151,14 +173,26 @@ export async function probeMcpClients(options: McpClientConfigOptions = {}): Pro
   const serveCommand = resolveServeCommand(options.serveCommand);
   const clients: McpClientProbe[] = [];
   for (const target of listMcpClientTargets(homeDir)) {
-    const existing = await readJsonObject(target.configPath);
+    let existing: Record<string, unknown> | null = null;
+    let jsonInvalid = false;
+    try {
+      existing = await readJsonObject(target.configPath);
+    } catch (err) {
+      if (err instanceof McpConfigError && err.code === "JSON_INVALID") {
+        jsonInvalid = true;
+      } else {
+        throw err;
+      }
+    }
     const servers = existing ? readMcpServers(existing) : {};
     const ours = servers[MCP_SERVER_KEY];
     const alreadyConfigured = sameServeEntry(ours, serveCommand);
     const otherServers = Object.keys(servers).filter((k) => k !== MCP_SERVER_KEY);
     const stale = Boolean(ours) && !alreadyConfigured && isStaleServeEntry(ours, serveCommand);
     let detectedHint = "未检测到配置文件";
-    if (existing) {
+    if (jsonInvalid) {
+      detectedHint = "配置文件 JSON 损坏，写入已禁用，请修复或手动复制 JSON";
+    } else if (existing) {
       detectedHint = alreadyConfigured
         ? "已接入（命令路径匹配）"
         : ours
@@ -181,10 +215,11 @@ export async function probeMcpClients(options: McpClientConfigOptions = {}): Pro
       id: target.id,
       name: target.name,
       configPath: target.configPath,
-      configExists: existing !== null,
+      configExists: existing !== null || jsonInvalid,
       alreadyConfigured,
       otherServers,
       stale,
+      jsonInvalid,
       detectedHint,
     });
   }
@@ -209,7 +244,13 @@ export async function installMcpClient(
   const stamp = formatStamp(options.now ? options.now() : new Date());
 
   await fsp.mkdir(path.dirname(configPath), { recursive: true });
-  const existing = await readJsonObject(configPath);
+  let existing: Record<string, unknown> | null;
+  try {
+    existing = await readJsonObject(configPath);
+  } catch (err) {
+    if (err instanceof McpConfigError) throw err;
+    throw err;
+  }
   const root: Record<string, unknown> = existing ? { ...existing } : {};
   const servers = readMcpServers(root);
   const otherServers = Object.keys(servers).filter((k) => k !== MCP_SERVER_KEY);
@@ -238,8 +279,17 @@ export async function installMcpClient(
   root.mcpServers = servers;
 
   const tmp = configPath + ".tmp." + stamp;
-  await fsp.writeFile(tmp, JSON.stringify(root, null, 2) + "\n", "utf8");
-  await fsp.rename(tmp, configPath);
+  try {
+    await fsp.writeFile(tmp, JSON.stringify(root, null, 2) + "\n", "utf8");
+    await fsp.rename(tmp, configPath);
+  } catch (err) {
+    await fsp.unlink(tmp).catch(() => undefined);
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new McpConfigError(`没有权限写入 ${configPath}`, "EACCES");
+    }
+    throw new McpConfigError(`写入 ${configPath} 失败: ${(err as Error).message}`, "WRITE_FAILED");
+  }
 
   return {
     id,
@@ -249,4 +299,71 @@ export async function installMcpClient(
     alreadyConfigured: true,
     otherServers,
   };
+}
+
+export function getManualMcpSnippet(serveCommand?: McpStdioServer): string {
+  const cmd = resolveServeCommand(serveCommand);
+  return JSON.stringify(
+    {
+      mcpServers: {
+        [MCP_SERVER_KEY]: {
+          command: cmd.command,
+          args: cmd.args,
+        },
+      },
+    },
+    null,
+    2
+  );
+}
+
+export async function testMcpClient(
+  id: McpClientId,
+  options: McpClientConfigOptions = {}
+): Promise<{
+  ok: boolean;
+  configPath: string;
+  checks: Array<{ name: string; ok: boolean; detail: string }>;
+}> {
+  const homeDir = options.homeDir ?? os.homedir();
+  const serveCommand = resolveServeCommand(options.serveCommand);
+  const configPath = getMcpClientConfigPath(id, homeDir);
+  const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
+  let existing: Record<string, unknown> | null = null;
+  try {
+    existing = await readJsonObject(configPath);
+    checks.push({
+      name: "配置文件",
+      ok: existing !== null,
+      detail: existing ? configPath : "尚未创建",
+    });
+  } catch (err) {
+    checks.push({
+      name: "配置文件",
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err),
+    });
+    return { ok: false, configPath, checks };
+  }
+  const servers = existing ? readMcpServers(existing) : {};
+  const ours = servers[MCP_SERVER_KEY];
+  const configured = sameServeEntry(ours, serveCommand);
+  checks.push({
+    name: "app-services-manager 条目",
+    ok: configured,
+    detail: configured ? "命令路径匹配" : ours ? "条目存在但命令路径不一致" : "尚未写入本服务",
+  });
+  const cliPath = serveCommand.args[0] || "";
+  let cliOk = false;
+  try {
+    cliOk = Boolean(cliPath) && fs.existsSync(cliPath);
+  } catch {
+    cliOk = false;
+  }
+  checks.push({
+    name: "serve CLI",
+    ok: cliOk,
+    detail: cliOk ? cliPath : `找不到 ${cliPath || "cli.js"}`,
+  });
+  return { ok: checks.every((c) => c.ok), configPath, checks };
 }

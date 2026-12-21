@@ -51,8 +51,8 @@
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
 - **内存透明展示**：36px 状态条「内存」项显示 Daemon RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控。
-- **v0.4.0 界面瘦身**：侧栏 224px；设置收口为 5 个 Tab（通用 / 运行环境 / 外观 / 插件 / 版本）；顶栏 44px + 状态筛选胶囊；36px 状态条替代 6 张 KPI 卡；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高并含实时日志 / 异常堆栈 / 系统日志 / Agent 调用。
-- **冷启动 3 步引导**：未导入项目时展示「导入项目 → 接入 MCP → 检查环境并启动」。
+- **v0.4.0 界面瘦身**：侧栏 224px；设置 5 Tab（外观与皮肤 / 插件管理 / 运行环境 / 版本与更新 / 关闭行为）；顶栏 44px + MCP 接入；36px 状态条；筛选胶囊「全部 / 运行中 / 失败 / 后端 / 前端」；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高。
+- **冷启动 3 步引导**：未导入项目时展示「检测运行环境（JDK / Maven / Node）→ 导入首个项目 → 一键接入 Cursor / Claude Code」。
 
 ### 6. 版本与更新管理
 - **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP、Tauri 桌面端以及内置插件（跟 `package.json` 主版本，不再硬编码 `0.2.0`）的版本号。
@@ -78,7 +78,7 @@
 ### 10. 关闭界面时停止服务开关
 - **侧边栏开关「关闭界面时停止服务」**：位于侧边栏底部版本号上方，用于控制关闭桌面 UI 后 MCP / Daemon 后台服务是否跟随一起关闭；设置持久化到 `<stateDir>/settings.json` 的 `stopDaemonOnUiClose` 字段（默认 `false`，即关闭界面后 Daemon / MCP 服务继续在后台常驻，AI 会话可继续使用）。
 - **Tauri 原生窗口关闭**：开启后，Tauri 桌面壳在窗口/应用退出时读取该设置，向 `POST /api/shutdown` 发送优雅关闭请求（停止所有受管服务并退出 Daemon），并等待端口真正释放；超时则强杀托管进程。失败时仅终止由本窗口拉起的 Daemon 进程，并将处理结果写入系统日志。
-- **浏览器 / `asm-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭。**Tauri 内嵌页面不注册 `pagehide` / `sendBeacon`**（webview 刷新或切入控制台会误触发停服），窗口关闭一律由原生壳 `handle_ui_close` 处理。
+- **浏览器 / `asm-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭。**Tauri 桌面端**从 splash 跳到 `/?shell=tauri` 并写入 `sessionStorage.asm_shell`，`isTauriShell()` 为真时不注册 `pagehide` / `sendBeacon`（F5 刷新不会停 Daemon）；窗口关闭一律由原生壳 `handle_ui_close` 处理。
 - **设置 API**：`GET /api/settings` / `POST /api/settings` 读写设置，合并写入时保留 `settings.json` 中的其他字段（如 `updateRepo`、`queueConcurrency`、`queueMaxSize`）。
 
 ### 11. Agent 友好的 Java Debug、混合快速增量编译与标准 HotSwap 热发布
@@ -119,7 +119,7 @@
 - **Agent 可观测**：MCP 新增 `list_task_queue` 与 `cancel_queued_task`，AI 在批量启停前可查看队列并取消等待项。
 
 ### 17. 冷启动引导与 MCP 一键无损接入
-- **3 步空状态**：未导入任何项目时，主区展示导入项目、接入 Cursor / Claude Code、检查运行环境并启动服务三步引导。
+- **3 步空状态**：未导入任何项目时，主区按固定顺序展示：1 检测运行环境（JDK / Maven / Node）→ 2 导入首个项目 → 3 一键接入 Cursor / Claude Code。
 - **探测 / 备份 / 增量合并**：桌面端「设置 → 通用」探测 `~/.cursor/mcp.json` 与 `~/.claude.json`；写入前复制 `*.bak.<时间戳>` 备份；只合并 `mcpServers.app-services-manager`（command 为当前 Node + `dist/cli.js serve`），保留其他 MCP 服务与 Claude Code 的其余字段。
 - **API**：`GET /api/mcp/clients` 返回探测结果与将要写入的 serve 命令；`POST /api/mcp/clients/install`（`{ "client": "cursor" | "claude-code" }`）执行创建 / 合并 / 已是最新三种动作。
 ---

@@ -15,8 +15,9 @@ const state = {
   collapsedProjects: new Set(),
   queue: null,
   statusFilter: "",
+  listFilter: "all",
   selectedServiceKey: null,
-  settingsTab: "general",
+  settingsTab: "theme",
   mcpClients: null,
 };
 
@@ -208,6 +209,17 @@ function renderSidebar() {
     subEl.textContent = state.projects.length
       ? state.projects.length + " 个项目已接入 MCP"
       : "点击左侧「导入项目」开始";
+  }
+  const startAll = document.getElementById("btnStartAll");
+  const stopAll = document.getElementById("btnStopAll");
+  const inProject = Boolean(state.selectedProject);
+  if (startAll) {
+    startAll.classList.toggle("hidden", !inProject);
+    if (inProject) startAll.setAttribute("data-root", state.selectedProject);
+  }
+  if (stopAll) {
+    stopAll.classList.toggle("hidden", !inProject);
+    if (inProject) stopAll.setAttribute("data-root", state.selectedProject);
   }
 }
 
@@ -465,6 +477,11 @@ function renderServices() {
   const container = document.getElementById("servicesContainer");
   const query = (document.getElementById("serviceSearch").value || "").trim().toLowerCase();
   const filtered = state.services.filter((s) => {
+    const lf = state.listFilter || "all";
+    if (lf === "running" && s.status !== "running") return false;
+    if (lf === "failed" && s.status !== "failed") return false;
+    if (lf === "backend" && s.kind === "frontend") return false;
+    if (lf === "frontend" && s.kind !== "frontend") return false;
     if (state.statusFilter && s.status !== state.statusFilter) return false;
     if (!query) return true;
     return (
@@ -483,30 +500,30 @@ function renderServices() {
     container.innerHTML = `
       <div class="empty-state">
         <h3>三步开始本地服务联调</h3>
-        <p>导入项目、接入 MCP、启动服务。桌面端导入的项目会实时同步给 Cursor / Claude Code。</p>
+        <p>先检测运行环境，再导入首个项目，最后一键接入 Cursor / Claude Code。</p>
         <div class="empty-guide">
           <div class="empty-guide-step">
             <div class="empty-guide-num">1</div>
             <div>
-              <h4>导入本地项目</h4>
-              <p>优先读取 IntelliJ IDEA 运行配置，按项目分组隔离同名服务。</p>
-              <button class="btn btn-primary" onclick="openImportModal()">+ 导入项目</button>
+              <h4>检测运行环境</h4>
+              <p>先确认本机 JDK / Maven / Node 是否齐全，避免导入后才发现无法启动。</p>
+              <button class="btn btn-primary" onclick="openSettings('env')">打开运行环境</button>
             </div>
           </div>
           <div class="empty-guide-step">
             <div class="empty-guide-num">2</div>
             <div>
-              <h4>接入 Cursor / Claude Code</h4>
-              <p>探测现有 MCP 配置，备份后增量合并，不覆盖其他服务。</p>
-              <button class="btn btn-secondary" onclick="openSettings('general')">打开 MCP 接入</button>
+              <h4>导入首个项目</h4>
+              <p>优先读取 IntelliJ IDEA 运行配置，按项目分组隔离同名服务。</p>
+              <button class="btn btn-secondary" onclick="openImportModal()">+ 导入项目</button>
             </div>
           </div>
           <div class="empty-guide-step">
             <div class="empty-guide-num">3</div>
             <div>
-              <h4>检查环境并启动服务</h4>
-              <p>确认 JDK / Maven / Node 后，从紧凑服务行一键启动，详情在右侧抽屉。</p>
-              <button class="btn btn-ghost" onclick="openSettings('env')">打开运行环境</button>
+              <h4>一键接入 Cursor / Claude Code</h4>
+              <p>探测现有 MCP 配置，备份后增量合并，不覆盖其他服务。</p>
+              <button class="btn btn-ghost" onclick="openMcpModal()">打开 MCP 接入</button>
             </div>
           </div>
         </div>
@@ -2520,7 +2537,6 @@ function switchSettingsTab(tab) {
   });
   if (state.settingsTab === "env") void loadEnvInventory(false);
   if (state.settingsTab === "version") void loadVersionInfo(false);
-  if (state.settingsTab === "general") void loadMcpClients();
   if (state.settingsTab === "plugins" && typeof window.__loadPlugins === "function") {
     void window.__loadPlugins();
   }
@@ -2530,7 +2546,20 @@ function openSettings(tab) {
   const modal = document.getElementById("settingsModal");
   if (!modal) return;
   modal.classList.remove("hidden");
-  switchSettingsTab(tab || "general");
+  switchSettingsTab(tab || "theme");
+}
+
+function openMcpModal() {
+  const modal = document.getElementById("mcpModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  void loadMcpClients();
+}
+window.openMcpModal = openMcpModal;
+
+function closeMcpModal() {
+  const modal = document.getElementById("mcpModal");
+  if (modal) modal.classList.add("hidden");
 }
 
 function closeSettings() {
@@ -2566,6 +2595,7 @@ async function loadMcpClients() {
             ? "其他服务: " + c.otherServers.map(escapeHtml).join(", ")
             : "尚无其他 MCP 服务";
           const action = c.alreadyConfigured ? "重新写入" : "备份并接入";
+          const installDisabled = c.jsonInvalid ? " disabled" : "";
           return (
             '<div class="mcp-client-card">' +
             '<div class="mcp-client-head"><strong>' +
@@ -2581,16 +2611,52 @@ async function loadMcpClients() {
             " · " +
             others +
             "</div>" +
-            '<div><button class="btn btn-sm btn-primary" data-mcp-install="' +
+            '<div class="mcp-client-actions">' +
+            '<button class="btn btn-sm btn-primary" data-mcp-install="' +
             escapeHtml(c.id) +
-            '">' +
+            '"' +
+            installDisabled +
+            ">" +
             action +
-            "</button></div></div>"
+            "</button>" +
+            '<button class="btn btn-sm btn-secondary" data-mcp-test="' +
+            escapeHtml(c.id) +
+            '">测试连通性</button>' +
+            '<button class="btn btn-sm btn-ghost" data-mcp-copy="' +
+            escapeHtml(c.id) +
+            '">手动复制 JSON</button>' +
+            "</div></div>"
           );
         })
         .join("");
   } catch (e) {
     box.textContent = "探测失败: " + (e && e.message ? e.message : e);
+  }
+}
+
+async function copyMcpSnippet() {
+  const cmd = (state.mcpClients && state.mcpClients.serveCommand) || {};
+  const snippet = JSON.stringify(
+    { mcpServers: { "app-services-manager": { command: cmd.command, args: cmd.args || [] } } },
+    null,
+    2
+  );
+  try {
+    await navigator.clipboard.writeText(snippet);
+    showToast("已复制 MCP JSON", 3000);
+  } catch {
+    showToast("复制失败，请手动选择文本", 3500);
+  }
+}
+
+async function testMcpClientFromUi(client) {
+  try {
+    const data = await api("/api/mcp/clients/test?client=" + encodeURIComponent(client));
+    const failed = (data.checks || []).filter((c) => !c.ok);
+    if (data.ok) showToast("连通性正常：" + client, 3500);
+    else showToast("连通性失败：" + failed.map((c) => c.name + " " + c.detail).join("；"), 5000);
+  } catch (e) {
+    showToast("连通性测试失败: " + e.message, 4000);
   }
 }
 
@@ -2606,7 +2672,18 @@ async function installMcpClientFromUi(client) {
     showToast(actionLabel + (r.backupPath ? "（已备份）" : ""), 4000);
     void loadMcpClients();
   } catch (e) {
-    showToast("接入失败: " + e.message, 4000);
+    showToast("接入失败: " + e.message + "（可手动复制 JSON）", 5000);
+    try {
+      const snippet = JSON.stringify(
+        { mcpServers: { "app-services-manager": (state.mcpClients && state.mcpClients.serveCommand) || {} } },
+        null,
+        2
+      );
+      await navigator.clipboard.writeText(snippet);
+      showToast("已复制 MCP JSON，可手动粘贴到客户端配置", 4000);
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -2614,7 +2691,7 @@ async function installMcpClientFromUi(client) {
   const modal = document.getElementById("settingsModal");
   const btnOpen = document.getElementById("btnOpenSettings");
   const btnClose = document.getElementById("btnCloseSettings");
-  if (btnOpen) btnOpen.addEventListener("click", () => openSettings("general"));
+  if (btnOpen) btnOpen.addEventListener("click", () => openSettings("theme"));
   if (btnClose) btnClose.addEventListener("click", closeSettings);
   if (modal) {
     modal.addEventListener("click", (e) => {
@@ -2627,8 +2704,46 @@ async function installMcpClientFromUi(client) {
   const mcpBox = document.getElementById("mcpClientsBox");
   if (mcpBox) {
     mcpBox.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-mcp-install]");
-      if (btn) void installMcpClientFromUi(btn.getAttribute("data-mcp-install"));
+      const installBtn = e.target.closest("[data-mcp-install]");
+      if (installBtn) void installMcpClientFromUi(installBtn.getAttribute("data-mcp-install"));
+      const testBtn = e.target.closest("[data-mcp-test]");
+      if (testBtn) void testMcpClientFromUi(testBtn.getAttribute("data-mcp-test"));
+      const copyBtn = e.target.closest("[data-mcp-copy]");
+      if (copyBtn) void copyMcpSnippet();
+    });
+  }
+  const btnMcp = document.getElementById("btnOpenMcp");
+  const btnCloseMcp = document.getElementById("btnCloseMcp");
+  const mcpModal = document.getElementById("mcpModal");
+  if (btnMcp) btnMcp.addEventListener("click", () => openMcpModal());
+  if (btnCloseMcp) btnCloseMcp.addEventListener("click", closeMcpModal);
+  if (mcpModal) {
+    mcpModal.addEventListener("click", (e) => {
+      if (e.target === mcpModal) closeMcpModal();
+    });
+  }
+  const startAll = document.getElementById("btnStartAll");
+  const stopAll = document.getElementById("btnStopAll");
+  if (startAll) {
+    startAll.addEventListener("click", () => {
+      const root = startAll.getAttribute("data-root");
+      if (root) void handleProjectBatchAction("start-all", root);
+    });
+  }
+  if (stopAll) {
+    stopAll.addEventListener("click", () => {
+      const root = stopAll.getAttribute("data-root");
+      if (root) void handleProjectBatchAction("stop-all", root);
+    });
+  }
+  const failedWrap = document.getElementById("kpiFailedWrap");
+  if (failedWrap) {
+    failedWrap.addEventListener("click", () => {
+      state.listFilter = "failed";
+      document.querySelectorAll("[data-list-filter]").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-list-filter") === "failed");
+      });
+      renderServices();
     });
   }
 })();
@@ -2637,9 +2752,10 @@ async function installMcpClientFromUi(client) {
   const bar = document.getElementById("filterCapsules");
   if (!bar) return;
   bar.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-status-filter]");
+    const btn = e.target.closest("[data-list-filter]");
     if (!btn) return;
-    state.statusFilter = btn.getAttribute("data-status-filter") || "";
+    state.listFilter = btn.getAttribute("data-list-filter") || "all";
+    state.statusFilter = "";
     bar.querySelectorAll(".filter-capsule").forEach((el) => {
       el.classList.toggle("active", el === btn);
     });
@@ -2674,8 +2790,30 @@ async function installMcpClientFromUi(client) {
   const handle = document.getElementById("logResizeHandle");
   const drawer = document.getElementById("logDrawer");
   if (!handle || !drawer) return;
+  const clampH = (h) => Math.max(160, Math.min(window.innerHeight * 0.65, h));
   const stored = Number(localStorage.getItem("asm_log_drawer_h") || 0);
-  if (stored >= 140) drawer.style.height = stored + "px";
+  if (stored >= 160) drawer.style.height = clampH(stored) + "px";
+  const persist = (h) => {
+    try {
+      localStorage.setItem("asm_log_drawer_h", String(Math.round(h)));
+    } catch {}
+  };
+  const minBtn = document.getElementById("btnLogMin");
+  const restoreBtn = document.getElementById("btnLogRestore");
+  const maxBtn = document.getElementById("btnLogMax");
+  if (minBtn) minBtn.addEventListener("click", () => {
+    drawer.style.height = "36px";
+    persist(36);
+  });
+  if (restoreBtn) restoreBtn.addEventListener("click", () => {
+    drawer.style.height = "220px";
+    persist(220);
+  });
+  if (maxBtn) maxBtn.addEventListener("click", () => {
+    const h = window.innerHeight * 0.65;
+    drawer.style.height = h + "px";
+    persist(h);
+  });
   let dragging = false;
   let startY = 0;
   let startH = 0;
@@ -2687,16 +2825,12 @@ async function installMcpClientFromUi(client) {
   });
   window.addEventListener("mousemove", (e) => {
     if (!dragging) return;
-    const next = Math.max(140, Math.min(window.innerHeight * 0.7, startH + (startY - e.clientY)));
-    drawer.style.height = next + "px";
+    drawer.style.height = clampH(startH + (startY - e.clientY)) + "px";
   });
   window.addEventListener("mouseup", () => {
     if (!dragging) return;
     dragging = false;
-    const h = Math.round(drawer.getBoundingClientRect().height);
-    try {
-      localStorage.setItem("asm_log_drawer_h", String(h));
-    } catch {}
+    persist(drawer.getBoundingClientRect().height);
   });
 })();
 
@@ -2706,8 +2840,21 @@ async function installMcpClientFromUi(client) {
 const uiCloseSetting = { stopDaemonOnUiClose: false, loaded: false };
 
 function isTauriShell() {
+  try {
+    if (new URLSearchParams(location.search).get("shell") === "tauri") {
+      sessionStorage.setItem("asm_shell", "tauri");
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (sessionStorage.getItem("asm_shell") === "tauri") return true;
+  } catch {
+    // ignore
+  }
   return Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
 }
+isTauriShell();
 
 function renderStopDaemonToggle() {
   const input = document.getElementById("toggleStopDaemonOnUiClose");

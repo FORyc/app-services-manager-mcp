@@ -175,5 +175,25 @@ describe("MCP client probe / backup / incremental merge", () => {
       body: JSON.stringify({ client: "unknown" }),
     });
     expect(bad.status).toBe(400);
+
+    const testRes = await fetch(base + "/api/mcp/clients/test?client=cursor");
+    expect(testRes.status).toBe(200);
+    const testJson = (await testRes.json()) as { ok: boolean; checks: Array<{ name: string }> };
+    expect(testJson.checks.length).toBeGreaterThan(0);
+  });
+
+  it("refuses to overwrite a damaged JSON config", async () => {
+    const homeDir = await makeTempDir();
+    const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
+    await fsp.mkdir(path.dirname(cursorPath), { recursive: true });
+    const broken = "{ not json";
+    await fsp.writeFile(cursorPath, broken, "utf8");
+    await expect(installMcpClient("cursor", { homeDir, serveCommand })).rejects.toMatchObject({
+      code: "JSON_INVALID",
+    });
+    expect(await fsp.readFile(cursorPath, "utf8")).toBe(broken);
+
+    const probe = await probeMcpClients({ homeDir, serveCommand });
+    expect(probe.clients[0].jsonInvalid).toBe(true);
   });
 });

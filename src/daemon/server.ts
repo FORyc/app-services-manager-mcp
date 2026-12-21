@@ -47,8 +47,10 @@ import {
   type SystemLogInput,
 } from "../runtime/systemLogger.js";
 import {
+  McpConfigError,
   installMcpClient,
   probeMcpClients,
+  testMcpClient,
   type McpClientId,
   type McpStdioServer,
 } from "../runtime/mcpClientConfig.js";
@@ -1023,17 +1025,43 @@ export class DaemonServer {
           sendJson(res, 400, { error: "client 必须是 cursor 或 claude-code" });
           return;
         }
-        const result = await installMcpClient(client, {
+        try {
+          const result = await installMcpClient(client, {
+            homeDir: this.mcpHomeDir,
+            serveCommand: this.mcpServeCommand,
+          });
+          this.systemLogger.info(
+            "daemon",
+            "mcp.client_install",
+            `MCP ${client} ${result.action} -> ${result.configPath}`,
+            { client, action: result.action, backupPath: result.backupPath }
+          );
+          sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          const code = err instanceof McpConfigError ? err.code : "WRITE_FAILED";
+          const message = err instanceof Error ? err.message : String(err);
+          this.systemLogger.warn("daemon", "mcp.client_install_failed", message, { client, code });
+          sendJson(res, code === "JSON_INVALID" || code === "EACCES" ? 409 : 500, {
+            ok: false,
+            error: message,
+            code,
+          });
+        }
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/mcp/clients/test") {
+        const raw = reqUrl.searchParams.get("client");
+        const client = raw === "cursor" || raw === "claude-code" ? (raw as McpClientId) : null;
+        if (!client) {
+          sendJson(res, 400, { error: "client 必须是 cursor 或 claude-code" });
+          return;
+        }
+        const result = await testMcpClient(client, {
           homeDir: this.mcpHomeDir,
           serveCommand: this.mcpServeCommand,
         });
-        this.systemLogger.info(
-          "daemon",
-          "mcp.client_install",
-          `MCP ${client} ${result.action} -> ${result.configPath}`,
-          { client, action: result.action, backupPath: result.backupPath }
-        );
-        sendJson(res, 200, { ok: true, result });
+        sendJson(res, 200, result);
         return;
       }
 
