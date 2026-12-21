@@ -36,13 +36,12 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Left Sidebar -->
     <aside class="sidebar">
       <div class="brand">
         <img class="brand-logo" src="/logo.png" alt="App Services Manager MCP" />
         <div>
           <div class="brand-title">App Services Manager</div>
-          <div class="brand-sub">多语言本地服务 MCP 控制台</div>
+          <div class="brand-sub">多语言本地服务 MCP</div>
         </div>
       </div>
 
@@ -54,30 +53,14 @@
       <button class="btn btn-primary btn-block" id="btnOpenImport">
         <span>+</span> 导入项目
       </button>
+      <button class="btn btn-secondary btn-block" id="btnOpenSettings" title="通用 / 运行环境 / 外观 / 插件 / 版本">设置</button>
 
       <div class="sidebar-section-title">已导入项目</div>
-      <nav class="project-nav" id="projectNav">
-        <!-- Populated dynamically -->
-      </nav>
+      <nav class="project-nav" id="projectNav"></nav>
 
       <div class="sidebar-footer">
-        <button class="queue-sidebar-card" id="btnOpenQueueSidebar" title="打开任务队列，配置并发与队列容量">
-          <div class="queue-sidebar-head">
-            <span class="queue-sidebar-title">任务队列</span>
-            <span class="pill-count" id="queueSidebarCount">0/32</span>
-          </div>
-          <div class="queue-sidebar-sub" id="queueSidebarHint">2 并发 · 等待 0 · 运行 0</div>
-        </button>
-        <label class="setting-toggle" id="stopDaemonToggleRow" title="开启时关闭窗口会同步停止 MCP 后台服务与受管进程；关闭时保持后台常驻">
-          <span class="setting-toggle-text">
-            <span class="setting-toggle-label">关闭界面时停止服务</span>
-            <span class="setting-toggle-sub" id="stopDaemonToggleHint">关闭：退出界面后 MCP 后台服务继续常驻</span>
-          </span>
-          <input type="checkbox" id="toggleStopDaemonOnUiClose" role="switch" aria-label="关闭界面时停止服务" />
-          <span class="setting-switch" aria-hidden="true"></span>
-        </label>
         <button class="version-pill" id="btnOpenVersion" title="查看版本与检查更新">
-          <span class="mono" id="versionPillText">v0.3.4</span>
+          <span class="mono" id="versionPillText">v0.4.0</span>
           <span class="update-badge hidden" id="updateBadge">有新版本</span>
         </button>
         <div class="meta-line">实时同步至 MCP Server</div>
@@ -85,78 +68,50 @@
       </div>
     </aside>
 
-    <!-- Main Workspace -->
     <main class="main-area">
       <header class="topbar">
         <div class="topbar-left">
           <h1 id="viewTitle">全部项目</h1>
           <span class="view-subtitle mono" id="viewSubtitle"></span>
         </div>
+        <div class="filter-capsules" id="filterCapsules" role="tablist" aria-label="服务状态筛选">
+          <button type="button" class="filter-capsule active" data-status-filter="">全部</button>
+          <button type="button" class="filter-capsule" data-status-filter="running">运行中</button>
+          <button type="button" class="filter-capsule" data-status-filter="stopped">已停止</button>
+          <button type="button" class="filter-capsule" data-status-filter="failed">失败</button>
+          <button type="button" class="filter-capsule" data-status-filter="external_running">外部</button>
+        </div>
         <div class="topbar-actions">
-          <button class="btn btn-ghost" id="btnOpenTheme" title="切换内置皮肤、微调样式或导入/导出主题配置">外观</button>
-          <button class="btn btn-ghost" id="btnOpenPlugins" title="查看与管理内置及第三方扩展插件">插件</button>
-          <button class="btn btn-ghost syslogs-btn" id="btnOpenQueue" title="查看并配置编译/启动任务队列与并发">
-            任务队列<span class="syslogs-err-badge hidden" id="queueBadge">0</span>
-          </button>
-          <button class="btn btn-ghost syslogs-btn" id="btnOpenEnv" title="查看本机 JDK / Maven / Node 运行环境与依赖诊断">
-            运行环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
-          </button>
-          <button class="btn btn-ghost syslogs-btn" id="btnOpenSysLogs" title="查看软件自身运行日志与 Agent 调用记录">
-            系统日志<span class="syslogs-err-badge hidden" id="sysLogsErrBadge">0</span>
-          </button>
-          <button class="btn btn-ghost" id="btnRefresh">刷新状态</button>
-          <button class="btn btn-secondary" id="btnCopyMcp">复制 MCP 配置</button>
+          <input type="text" id="serviceSearch" class="input input-sm topbar-search" placeholder="筛选服务 / 端口 / 模块..." />
+          <button class="btn btn-ghost" id="btnRefresh">刷新</button>
         </div>
       </header>
 
-      <!-- KPI Summary Bar -->
-      <section class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">已导入项目</div>
-          <div class="kpi-value" id="kpiProjects">0</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">受管服务总数</div>
-          <div class="kpi-value" id="kpiTotal">0</div>
-        </div>
-        <div class="kpi-card kpi-green">
-          <div class="kpi-label">运行中</div>
-          <div class="kpi-value" id="kpiRunning">0</div>
-        </div>
-        <div class="kpi-card kpi-amber">
-          <div class="kpi-label">外部运行</div>
-          <div class="kpi-value" id="kpiExternal">0</div>
-        </div>
-        <div class="kpi-card kpi-red">
-          <div class="kpi-label">启动失败</div>
-          <div class="kpi-value" id="kpiFailed">0</div>
-        </div>
-        <div class="kpi-card kpi-cyan" id="kpiMemCard" title="Daemon 进程 RSS">
-          <div class="kpi-label">Daemon 内存</div>
-          <div class="kpi-value mono" id="kpiMem">-- MB</div>
-          <div class="kpi-sub" id="kpiMemHeap">heap -- MB</div>
-        </div>
-      </section>
-
-      <!-- Services Panel -->
-      <section class="services-panel">
-        <div class="panel-header">
-          <div class="panel-title">
-            受管应用服务（后端 / 前端）
-            <span class="count-badge" id="serviceCountBadge">0</span>
+      <div class="workspace">
+        <section class="services-panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              受管应用服务
+              <span class="count-badge" id="serviceCountBadge">0</span>
+            </div>
           </div>
-          <div class="panel-filter">
-            <input type="text" id="serviceSearch" class="input input-sm" placeholder="筛选服务名 / 端口 / 模块..." />
+          <div id="servicesContainer" class="services-list"></div>
+        </section>
+
+        <aside class="detail-drawer hidden" id="detailDrawer" aria-label="服务详情">
+          <div class="detail-drawer-head">
+            <div>
+              <div class="detail-drawer-title" id="detailTitle">服务详情</div>
+              <div class="detail-drawer-sub mono" id="detailSubtitle"></div>
+            </div>
+            <button class="btn btn-xs btn-ghost" id="btnCloseDetail">关闭</button>
           </div>
-        </div>
+          <div class="detail-drawer-body" id="detailBody"></div>
+        </aside>
+      </div>
 
-        <div id="servicesContainer" class="services-list">
-          <!-- Populated dynamically -->
-        </div>
-      </section>
-
-      <!-- Enhanced Log Troubleshooting Drawer -->
       <section class="log-drawer hidden" id="logDrawer">
+        <div class="log-resize" id="logResizeHandle" title="拖动调整日志高度"></div>
         <div class="log-header">
           <div class="log-title">
             <span class="dot dot-online" id="logStreamDot"></span>
@@ -166,11 +121,15 @@
               <button class="tab-btn" id="tabLogsErrors" data-log-tab="errors">
                 异常堆栈 <span class="err-count-badge hidden" id="logErrorCountBadge">0</span>
               </button>
+              <button class="tab-btn" id="tabLogsSystem" data-log-tab="system">系统日志</button>
+              <button class="tab-btn" id="tabLogsAgent" data-log-tab="agent">
+                Agent 调用记录 <span class="count-badge" id="agentCallsCountBadge">0</span>
+              </button>
             </div>
             <span class="log-meta mono" id="logMeta"></span>
             <span class="badge mono hidden" id="logDiskSize">0 B</span>
           </div>
-          <div class="log-controls">
+          <div class="log-controls" id="logControlsLive">
             <select id="logLevelFilter" class="select select-sm">
               <option value="">全部级别</option>
               <option value="ERROR">ERROR</option>
@@ -191,11 +150,106 @@
         </div>
         <pre class="log-body mono" id="logBody">暂无日志</pre>
         <div class="error-groups-body hidden" id="errorGroupsBody"></div>
+        <div class="syslogs-embed hidden" id="sysLogsEmbed">
+          <div class="syslogs-toolbar" id="sysLogsToolbarSystem">
+            <select id="sysSourceFilter" class="select select-sm">
+              <option value="">全部来源</option>
+              <option value="daemon">Daemon</option>
+              <option value="mcp">MCP</option>
+              <option value="ui">UI</option>
+              <option value="tauri">Tauri</option>
+              <option value="discovery">Discovery</option>
+              <option value="runtime">Runtime</option>
+            </select>
+            <select id="sysLevelFilter" class="select select-sm">
+              <option value="">全部级别</option>
+              <option value="ERROR">ERROR</option>
+              <option value="WARN">WARN</option>
+              <option value="INFO">INFO</option>
+              <option value="DEBUG">DEBUG</option>
+            </select>
+            <input type="text" id="sysKeywordFilter" class="input input-sm" placeholder="关键词 / 正则搜索事件、消息、堆栈..." />
+          </div>
+          <div class="syslogs-toolbar hidden" id="sysLogsToolbarAgent">
+            <select id="agentToolFilter" class="select select-sm">
+              <option value="">全部工具</option>
+              <option value="list_services">list_services</option>
+              <option value="start_service">start_service</option>
+              <option value="stop_service">stop_service</option>
+              <option value="restart_service">restart_service</option>
+              <option value="get_logs">get_logs</option>
+              <option value="check_health">check_health</option>
+              <option value="check_environment">check_environment</option>
+              <option value="debug_java_service">debug_java_service</option>
+              <option value="compile_service">compile_service</option>
+              <option value="hot_reload_service">hot_reload_service</option>
+              <option value="list_task_queue">list_task_queue</option>
+              <option value="cancel_queued_task">cancel_queued_task</option>
+            </select>
+            <select id="agentStatusFilter" class="select select-sm">
+              <option value="">全部状态</option>
+              <option value="ok">成功</option>
+              <option value="error">失败</option>
+            </select>
+            <input type="text" id="agentKeywordFilter" class="input input-sm" placeholder="关键词搜索入参、摘要、错误..." />
+            <span class="syslogs-stats mono" id="agentCallsStats"></span>
+          </div>
+          <div class="syslogs-actions">
+            <label class="checkbox-label"><input type="checkbox" id="sysLogsLive" checked /> 实时更新</label>
+            <span class="flex-1"></span>
+            <button class="btn btn-xs btn-ghost" id="btnRefreshSysLogs">刷新</button>
+            <button class="btn btn-xs btn-ghost" id="btnExportSysLogs">导出 (.jsonl)</button>
+            <button class="btn btn-xs btn-ghost" id="btnCopySysLogs">复制排查信息</button>
+            <button class="btn btn-xs btn-ghost" id="btnMarkSysLogsRead" title="仅消除红色未读数字，保留日志记录">清除红点</button>
+            <button class="btn btn-xs btn-ghost danger-text" id="btnClearSysLogs" title="清空当前页签的全部日志与红点">清空日志</button>
+          </div>
+          <div class="syslogs-body" id="sysLogsBody"></div>
+          <div class="syslogs-body hidden" id="agentCallsBody"></div>
+          <div class="syslogs-footer mono" id="sysLogsDiskInfo"></div>
+        </div>
       </section>
+
+      <footer class="status-bar">
+        <div class="status-item" id="kpiProjectsWrap"><span class="status-k">项目</span><strong id="kpiProjects">0</strong></div>
+        <div class="status-item"><span class="status-k">服务</span><strong id="kpiTotal">0</strong></div>
+        <div class="status-item kpi-green"><span class="status-k">运行</span><strong id="kpiRunning">0</strong></div>
+        <div class="status-item kpi-amber"><span class="status-k">外部</span><strong id="kpiExternal">0</strong></div>
+        <div class="status-item kpi-red"><span class="status-k">失败</span><strong id="kpiFailed">0</strong></div>
+        <div class="status-item kpi-cyan" id="kpiMemCard" title="Daemon 进程 RSS">
+          <span class="status-k">内存</span>
+          <strong class="mono" id="kpiMem">-- MB</strong>
+          <span class="status-sub" id="kpiMemHeap">heap -- MB</span>
+        </div>
+        <span class="status-spacer"></span>
+        <button class="status-chip syslogs-btn" id="btnOpenQueue" title="任务队列">
+          任务队列<span class="syslogs-err-badge hidden" id="queueBadge">0</span>
+        </button>
+        <button class="status-chip syslogs-btn" id="btnOpenEnv" title="运行环境">
+          环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
+        </button>
+        <button class="status-chip syslogs-btn" id="btnOpenSysLogs" title="系统日志">
+          系统日志<span class="syslogs-err-badge hidden" id="sysLogsErrBadge">0</span>
+        </button>
+      </footer>
     </main>
   </div>
 
-  <!-- Import Project Modal -->
+  <button class="hidden" id="btnOpenTheme" type="button" aria-hidden="true">外观</button>
+  <button class="hidden" id="btnOpenPlugins" type="button" aria-hidden="true">插件</button>
+  <button class="hidden" id="btnCopyMcp" type="button" aria-hidden="true">复制 MCP</button>
+  <button class="hidden" id="btnOpenQueueSidebar" type="button" aria-hidden="true">队列</button>
+  <span class="hidden" id="queueSidebarCount">0/32</span>
+  <span class="hidden" id="queueSidebarHint"></span>
+  <span class="hidden" id="tabSysLogs"></span>
+  <span class="hidden" id="tabAgentCalls"></span>
+  <span class="hidden" id="sysLogsMeta"></span>
+  <span class="hidden" id="sysLogsModal"></span>
+  <button class="hidden" id="btnCloseSysLogs" type="button">✕</button>
+  <button class="hidden" id="btnCloseEnv" type="button">✕</button>
+  <button class="hidden" id="btnCloseTheme" type="button">✕</button>
+  <button class="hidden" id="btnClosePlugins" type="button">✕</button>
+  <button class="hidden" id="btnCloseVersion" type="button">✕</button>
+
   <div class="modal-backdrop hidden" id="importModal">
     <div class="modal">
       <div class="modal-header">
@@ -206,7 +260,6 @@
         <div class="import-hint">
           优先自动识别 <strong>IntelliJ IDEA (.idea)</strong> 运行配置参数（Profile、VM 参数、程序参数、环境变量），并兼容 Maven / Gradle 多模块扫描，以及前端项目与 Java + 前端全栈项目。
         </div>
-
         <div class="import-row">
           <button class="btn btn-secondary" id="btnNativePick">选择系统文件夹</button>
           <input type="text" id="importPathInput" class="input flex-1 mono" placeholder="输入或选择项目根目录路径，如 D:\project\mall-cloud" />
@@ -217,7 +270,6 @@
           <input type="text" id="importAliasInput" class="input flex-1" placeholder="例如 mall-cloud；留空则使用文件夹名，重名时自动加 -2 区分" />
         </div>
         <div class="import-feedback hidden" id="importFeedback"></div>
-
         <div class="browser-box">
           <div class="browser-toolbar">
             <button class="btn btn-xs btn-ghost" id="btnBrowseUp">↑ 上级目录</button>
@@ -231,174 +283,199 @@
     </div>
   </div>
 
-  <!-- Version & Update Modal -->
-  <div class="modal-backdrop hidden" id="versionModal">
-    <div class="modal" style="max-width: 560px;">
-      <div class="modal-header">
-        <h2>版本与更新管理</h2>
-        <button class="btn btn-xs btn-ghost" id="btnCloseVersion">✕</button>
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal settings-modal">
+      <div class="modal-header settings-header">
+        <h2>设置</h2>
+        <div class="settings-tabs" role="tablist">
+          <button type="button" class="settings-tab active" data-settings-tab="general">通用</button>
+          <button type="button" class="settings-tab" data-settings-tab="env">运行环境</button>
+          <button type="button" class="settings-tab" data-settings-tab="theme">外观</button>
+          <button type="button" class="settings-tab" data-settings-tab="plugins">插件</button>
+          <button type="button" class="settings-tab" data-settings-tab="version">版本</button>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btnCloseSettings">✕</button>
       </div>
-      <div class="modal-body">
-        <div class="version-grid">
-          <div class="version-card">
-            <div class="kpi-label">当前版本</div>
-            <div class="version-val mono" id="verCurrent">v0.3.4</div>
+      <div class="settings-panels">
+        <section class="settings-panel" data-settings-panel="general">
+          <div class="theme-section-title">关闭界面时停止服务</div>
+          <label class="setting-toggle" id="stopDaemonToggleRow" title="开启时关闭窗口会同步停止 MCP 后台服务与受管进程；关闭时保持后台常驻">
+            <span class="setting-toggle-text">
+              <span class="setting-toggle-label">关闭界面时停止服务</span>
+              <span class="setting-toggle-sub" id="stopDaemonToggleHint">关闭：退出界面后 MCP 后台服务继续常驻</span>
+            </span>
+            <input type="checkbox" id="toggleStopDaemonOnUiClose" role="switch" aria-label="关闭界面时停止服务" />
+            <span class="setting-switch" aria-hidden="true"></span>
+          </label>
+
+          <div class="theme-section-title" style="margin-top:16px;">MCP 一键接入（探测 / 备份 / 增量合并）</div>
+          <p class="queue-config-help">探测本机 Cursor 与 Claude Code 配置，写入前自动备份，并只合并 <span class="mono">app-services-manager</span> 条目，不覆盖其他 MCP 服务。</p>
+          <div class="mcp-clients" id="mcpClientsBox">正在探测 Cursor / Claude Code...</div>
+        </section>
+
+        <section class="settings-panel hidden" data-settings-panel="env" id="envModal">
+          <div class="env-panel-head">
+            <span class="log-meta mono" id="envMetaText">正在扫描本机 JDK / Maven / Node...</span>
+            <button class="btn btn-xs btn-secondary" id="btnRefreshEnv">重新扫描</button>
           </div>
-          <div class="version-card">
-            <div class="kpi-label">运行环境</div>
-            <div class="version-val mono" id="verPlatform">--</div>
+          <div class="env-modal-body">
+            <div class="env-section-label">本机已探测运行环境</div>
+            <div class="env-rt-grid" id="envRuntimesGrid"></div>
+            <div class="env-section-row">
+              <div class="env-section-label">下载镜像源与一键托管安装（安装至状态目录 runtimes/）</div>
+              <div class="env-mirror-bar">
+                <select id="envMirrorPreset" class="select select-sm">
+                  <option value="official">官方源 (Adoptium / Apache / nodejs.org)</option>
+                  <option value="china">国内镜像源 (清华 / 阿里云 / npmmirror)</option>
+                </select>
+                <button class="btn btn-xs btn-secondary" id="btnSaveMirror">保存镜像源</button>
+              </div>
+            </div>
+            <div class="env-install-bar">
+              <button class="btn btn-xs btn-ghost" data-env-install-kind="jdk" data-env-install-ver="17">+ 安装 Temurin JDK 17</button>
+              <button class="btn btn-xs btn-ghost" data-env-install-kind="jdk" data-env-install-ver="21">+ 安装 Temurin JDK 21</button>
+              <button class="btn btn-xs btn-ghost" data-env-install-kind="maven" data-env-install-ver="3.9.9">+ 安装 Maven 3.9.9</button>
+              <button class="btn btn-xs btn-ghost" data-env-install-kind="node" data-env-install-ver="20">+ 安装 Node.js 20 LTS</button>
+              <button class="btn btn-xs btn-ghost" data-env-install-kind="node" data-env-install-ver="22">+ 安装 Node.js 22 LTS</button>
+            </div>
+            <div class="env-jobs-box hidden" id="envInstallJobs"></div>
+            <div class="env-section-label" style="margin-top:12px;">已导入项目依赖诊断、脚手架版本与专属依赖配置文件</div>
+            <div class="env-projects-list" id="envProjectsList"></div>
           </div>
-          <div class="version-card">
-            <div class="kpi-label">最新版本</div>
-            <div class="version-val mono" id="verLatest">--</div>
+        </section>
+
+        <section class="settings-panel hidden" data-settings-panel="theme" id="themeModal">
+          <div class="modal-body theme-body">
+            <div>
+              <div class="theme-section-title">内置预设皮肤（点击实时切换）</div>
+              <span class="log-meta mono" id="themePathHint">~/.app-services-manager-mcp/theme.json</span>
+              <div class="theme-presets-grid" id="themePresetsGrid"></div>
+            </div>
+            <div>
+              <div class="theme-section-title">样式微调（实时预览，点击下方「保存皮肤」持久化）</div>
+              <div class="theme-controls-grid">
+                <div class="theme-control-item">
+                  <label for="themeColorAccent">主色调 (accent)</label>
+                  <div class="theme-color-row">
+                    <input type="color" id="themeColorAccent" />
+                    <span class="mono" id="themeColorAccentVal"></span>
+                  </div>
+                </div>
+                <div class="theme-control-item">
+                  <label for="themeColorBg">页面背景 (bg)</label>
+                  <div class="theme-color-row">
+                    <input type="color" id="themeColorBg" />
+                    <span class="mono" id="themeColorBgVal"></span>
+                  </div>
+                </div>
+                <div class="theme-control-item">
+                  <label for="themeColorPanel">面板表面 (panel)</label>
+                  <div class="theme-color-row">
+                    <input type="color" id="themeColorPanel" />
+                    <span class="mono" id="themeColorPanelVal"></span>
+                  </div>
+                </div>
+                <div class="theme-control-item">
+                  <label for="themeColorText">主文字色 (text)</label>
+                  <div class="theme-color-row">
+                    <input type="color" id="themeColorText" />
+                    <span class="mono" id="themeColorTextVal"></span>
+                  </div>
+                </div>
+                <div class="theme-control-item">
+                  <label for="themeRadiusRange">圆角大小 (<span id="themeRadiusVal">10</span>px)</label>
+                  <input type="range" id="themeRadiusRange" min="0" max="20" step="1" value="10" />
+                </div>
+                <div class="theme-control-item">
+                  <label for="themeFontSizeRange">基础字号 (<span id="themeFontSizeVal">13</span>px)</label>
+                  <input type="range" id="themeFontSizeRange" min="12" max="18" step="1" value="13" />
+                </div>
+                <div class="theme-control-item" style="grid-column: span 2;">
+                  <label>布局密度</label>
+                  <div class="theme-density-group" id="themeDensityGroup">
+                    <button type="button" class="theme-density-btn" data-density="compact">紧凑</button>
+                    <button type="button" class="theme-density-btn" data-density="comfortable">标准</button>
+                    <button type="button" class="theme-density-btn" data-density="spacious">宽松</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="theme-import-box hidden" id="themeImportBox">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="theme-section-title" style="margin:0;">粘贴皮肤 JSON 或选择 .json 文件</span>
+                <button class="btn btn-xs btn-ghost" id="btnChooseThemeFile">选择本地 .json 文件</button>
+                <input type="file" id="themeFileInput" accept=".json,application/json" class="hidden" />
+              </div>
+              <textarea class="mono" id="themeImportTextarea" placeholder='{"schemaVersion": 1, "theme": { ... }}'></textarea>
+              <div style="display:flex;justify-content:flex-end;gap:8px;">
+                <button class="btn btn-xs btn-ghost" id="btnCancelImportTheme">取消</button>
+                <button class="btn btn-xs btn-primary" id="btnConfirmImportTheme">确认导入</button>
+              </div>
+            </div>
+            <div class="theme-actions-bar">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-xs btn-secondary" id="btnExportTheme">导出 JSON</button>
+                <button class="btn btn-xs btn-secondary" id="btnToggleImportTheme">导入 JSON</button>
+                <button class="btn btn-xs btn-ghost" id="btnResetTheme">恢复默认</button>
+              </div>
+              <button class="btn btn-sm btn-primary" id="btnSaveTheme">保存皮肤</button>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div class="version-status-box" id="verStatusBox">点击「检查更新」获取最新 GitHub Release 信息。</div>
+        <section class="settings-panel hidden" data-settings-panel="plugins" id="pluginsModal">
+          <div class="plugins-toolbar">
+            <span class="log-meta mono" id="pluginsDirHint">~/.app-services-manager-mcp/plugins/</span>
+            <button class="btn btn-xs btn-secondary" id="btnReloadPlugins">重新扫描插件目录</button>
+          </div>
+          <div class="modal-body plugins-body">
+            <div class="plugins-summary-bar" id="pluginsSummaryBar">加载插件列表中...</div>
+            <div class="plugins-list" id="pluginsList"></div>
+          </div>
+        </section>
 
-        <div class="import-row">
-          <label class="alias-label" for="verRepoInput">更新仓库</label>
-          <input type="text" id="verRepoInput" class="input flex-1 mono" placeholder="owner/app-services-manager-mcp" />
-          <button class="btn btn-secondary" id="btnSaveRepo">保存</button>
-          <button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>
-        </div>
-
-        <div class="import-row">
-          <label class="alias-label" for="verTokenInput">GitHub Token</label>
-          <input type="password" id="verTokenInput" class="input flex-1 mono" placeholder="私有仓库需要（不会回显已保存的 Token）" autocomplete="off" />
-          <button class="btn btn-secondary" id="btnSaveToken">保存 Token</button>
-          <button class="btn btn-ghost" id="btnClearToken">清除</button>
-        </div>
-        <div class="meta-line" id="verTokenStatus">未配置 Token</div>
-
-        <div class="version-notes hidden" id="verReleaseNotes"></div>
-
-        <div class="version-actions">
-          <a class="btn btn-primary hidden" id="btnOpenRelease" href="#" target="_blank">前往下载新版本</a>
-          <span class="meta-line">支持 macOS (.dmg) 与 Windows (.exe / .msi) 桌面安装包</span>
-        </div>
+        <section class="settings-panel hidden" data-settings-panel="version" id="versionModal">
+          <div class="modal-body">
+            <div class="version-grid">
+              <div class="version-card">
+                <div class="kpi-label">当前版本</div>
+                <div class="version-val mono" id="verCurrent">v0.4.0</div>
+              </div>
+              <div class="version-card">
+                <div class="kpi-label">运行环境</div>
+                <div class="version-val mono" id="verPlatform">--</div>
+              </div>
+              <div class="version-card">
+                <div class="kpi-label">最新版本</div>
+                <div class="version-val mono" id="verLatest">--</div>
+              </div>
+            </div>
+            <div class="version-status-box" id="verStatusBox">点击「检查更新」获取最新 GitHub Release 信息。</div>
+            <div class="import-row">
+              <label class="alias-label" for="verRepoInput">更新仓库</label>
+              <input type="text" id="verRepoInput" class="input flex-1 mono" placeholder="owner/app-services-manager-mcp" />
+              <button class="btn btn-secondary" id="btnSaveRepo">保存</button>
+              <button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>
+            </div>
+            <div class="import-row">
+              <label class="alias-label" for="verTokenInput">GitHub Token</label>
+              <input type="password" id="verTokenInput" class="input flex-1 mono" placeholder="私有仓库需要（不会回显已保存的 Token）" autocomplete="off" />
+              <button class="btn btn-secondary" id="btnSaveToken">保存 Token</button>
+              <button class="btn btn-ghost" id="btnClearToken">清除</button>
+            </div>
+            <div class="meta-line" id="verTokenStatus">未配置 Token</div>
+            <div class="version-notes hidden" id="verReleaseNotes"></div>
+            <div class="version-actions">
+              <a class="btn btn-primary hidden" id="btnOpenRelease" href="#" target="_blank">前往下载新版本</a>
+              <span class="meta-line">支持 macOS (.dmg)、Windows (.exe / .msi) 与 Linux 桌面安装包</span>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   </div>
 
-  <!-- System Logs & Agent Call Audit Modal -->
-  <div class="modal-backdrop hidden" id="sysLogsModal">
-    <div class="modal syslogs-modal">
-      <div class="modal-header">
-        <div class="syslogs-title">
-          <h2>系统日志与 Agent 调用记录</h2>
-          <div class="log-tabs">
-            <button class="tab-btn active" id="tabSysLogs" data-sys-tab="system">软件运行日志</button>
-            <button class="tab-btn" id="tabAgentCalls" data-sys-tab="agent">
-              Agent 调用记录 <span class="count-badge" id="agentCallsCountBadge">0</span>
-            </button>
-          </div>
-          <span class="log-meta mono" id="sysLogsMeta"></span>
-        </div>
-        <button class="btn btn-xs btn-ghost" id="btnCloseSysLogs">✕</button>
-      </div>
-      <div class="syslogs-toolbar" id="sysLogsToolbarSystem">
-        <select id="sysSourceFilter" class="select select-sm">
-          <option value="">全部来源</option>
-          <option value="daemon">Daemon</option>
-          <option value="mcp">MCP</option>
-          <option value="ui">UI</option>
-          <option value="tauri">Tauri</option>
-          <option value="discovery">Discovery</option>
-          <option value="runtime">Runtime</option>
-        </select>
-        <select id="sysLevelFilter" class="select select-sm">
-          <option value="">全部级别</option>
-          <option value="ERROR">ERROR</option>
-          <option value="WARN">WARN</option>
-          <option value="INFO">INFO</option>
-          <option value="DEBUG">DEBUG</option>
-        </select>
-        <input type="text" id="sysKeywordFilter" class="input input-sm" placeholder="关键词 / 正则搜索事件、消息、堆栈..." />
-      </div>
-      <div class="syslogs-toolbar hidden" id="sysLogsToolbarAgent">
-        <select id="agentToolFilter" class="select select-sm">
-          <option value="">全部工具</option>
-          <option value="list_services">list_services</option>
-          <option value="start_service">start_service</option>
-          <option value="stop_service">stop_service</option>
-          <option value="restart_service">restart_service</option>
-          <option value="get_logs">get_logs</option>
-          <option value="check_health">check_health</option>
-          <option value="check_environment">check_environment</option>
-          <option value="debug_java_service">debug_java_service</option>
-          <option value="compile_service">compile_service</option>
-          <option value="hot_reload_service">hot_reload_service</option>
-          <option value="list_task_queue">list_task_queue</option>
-          <option value="cancel_queued_task">cancel_queued_task</option>
-        </select>
-        <select id="agentStatusFilter" class="select select-sm">
-          <option value="">全部状态</option>
-          <option value="ok">成功</option>
-          <option value="error">失败</option>
-        </select>
-        <input type="text" id="agentKeywordFilter" class="input input-sm" placeholder="关键词搜索入参、摘要、错误..." />
-        <span class="syslogs-stats mono" id="agentCallsStats"></span>
-      </div>
-      <div class="syslogs-actions">
-        <label class="checkbox-label"><input type="checkbox" id="sysLogsLive" checked /> 实时更新</label>
-        <span class="flex-1"></span>
-        <button class="btn btn-xs btn-ghost" id="btnRefreshSysLogs">刷新</button>
-        <button class="btn btn-xs btn-ghost" id="btnExportSysLogs">导出 (.jsonl)</button>
-        <button class="btn btn-xs btn-ghost" id="btnCopySysLogs">复制排查信息</button>
-        <button class="btn btn-xs btn-ghost" id="btnMarkSysLogsRead" title="仅消除右上角红色未读数字，保留日志记录">清除红点</button>
-        <button class="btn btn-xs btn-ghost danger-text" id="btnClearSysLogs" title="清空当前页签的全部日志与红点">清空日志</button>
-      </div>
-      <div class="syslogs-body" id="sysLogsBody"></div>
-      <div class="syslogs-body hidden" id="agentCallsBody"></div>
-      <div class="syslogs-footer mono" id="sysLogsDiskInfo"></div>
-    </div>
-  </div>
-
-  <!-- Runtime Environment Dependency Management Modal -->
-  <div class="modal-backdrop hidden" id="envModal">
-    <div class="modal syslogs-modal">
-      <div class="modal-header">
-        <div class="syslogs-title">
-          <h2>项目运行环境依赖管理</h2>
-          <span class="log-meta mono" id="envMetaText">正在扫描本机 JDK / Maven / Node...</span>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <button class="btn btn-xs btn-secondary" id="btnRefreshEnv">重新扫描</button>
-          <button class="btn btn-xs btn-ghost" id="btnCloseEnv">✕</button>
-        </div>
-      </div>
-      <div class="env-modal-body">
-        <div class="env-section-label">本机已探测运行环境</div>
-        <div class="env-rt-grid" id="envRuntimesGrid"></div>
-
-        <div class="env-section-row">
-          <div class="env-section-label">下载镜像源与一键托管安装（安装至状态目录 runtimes/）</div>
-          <div class="env-mirror-bar">
-            <select id="envMirrorPreset" class="select select-sm">
-              <option value="official">官方源 (Adoptium / Apache / nodejs.org)</option>
-              <option value="china">国内镜像源 (清华 / 阿里云 / npmmirror)</option>
-            </select>
-            <button class="btn btn-xs btn-secondary" id="btnSaveMirror">保存镜像源</button>
-          </div>
-        </div>
-        <div class="env-install-bar">
-          <button class="btn btn-xs btn-ghost" data-env-install-kind="jdk" data-env-install-ver="17">+ 安装 Temurin JDK 17</button>
-          <button class="btn btn-xs btn-ghost" data-env-install-kind="jdk" data-env-install-ver="21">+ 安装 Temurin JDK 21</button>
-          <button class="btn btn-xs btn-ghost" data-env-install-kind="maven" data-env-install-ver="3.9.9">+ 安装 Maven 3.9.9</button>
-          <button class="btn btn-xs btn-ghost" data-env-install-kind="node" data-env-install-ver="20">+ 安装 Node.js 20 LTS</button>
-          <button class="btn btn-xs btn-ghost" data-env-install-kind="node" data-env-install-ver="22">+ 安装 Node.js 22 LTS</button>
-        </div>
-        <div class="env-jobs-box hidden" id="envInstallJobs"></div>
-
-        <div class="env-section-label" style="margin-top:12px;">已导入项目依赖诊断、脚手架版本与专属依赖配置文件</div>
-        <div class="env-projects-list" id="envProjectsList"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Local File / Directory Picker Modal (for settings.xml, init.gradle, .npmrc, local repos) -->
-  <div class="modal-backdrop hidden" id="fsPickerModal" style="z-index: 1200;">
+  <div class="modal-backdrop hidden" id="fsPickerModal">
     <div class="modal fs-picker-modal">
       <div class="modal-header">
         <div class="syslogs-title">
@@ -407,8 +484,8 @@
         </div>
         <button class="btn btn-xs btn-ghost" id="btnCloseFsPicker">✕</button>
       </div>
-      <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;">
-        <div style="display:flex;gap:6px;align-items:center;">
+      <div class="modal-body fs-picker-body">
+        <div class="import-row">
           <button class="btn btn-xs btn-secondary" id="btnFsPickerUp">↑ 上一级</button>
           <input class="input input-sm flex-1 mono" id="fsPickerPathInput" placeholder="输入目录路径后回车..." />
           <button class="btn btn-xs btn-secondary" id="btnFsPickerGo">跳转</button>
@@ -419,100 +496,6 @@
     </div>
   </div>
 
-
-
-  <!-- Theme / Skin Manager Modal -->
-  <div class="modal-backdrop hidden" id="themeModal">
-    <div class="modal theme-modal">
-      <div class="modal-header">
-        <div class="syslogs-title">
-          <h2>外观与皮肤</h2>
-          <span class="log-meta mono" id="themePathHint">~/.app-services-manager-mcp/theme.json</span>
-        </div>
-        <button class="btn btn-xs btn-ghost" id="btnCloseTheme">✕</button>
-      </div>
-      <div class="modal-body theme-body">
-        <div>
-          <div class="theme-section-title">内置预设皮肤（点击实时切换）</div>
-          <div class="theme-presets-grid" id="themePresetsGrid"></div>
-        </div>
-
-        <div>
-          <div class="theme-section-title">样式微调（实时预览，点击下方「保存皮肤」持久化）</div>
-          <div class="theme-controls-grid">
-            <div class="theme-control-item">
-              <label for="themeColorAccent">主色调 (accent)</label>
-              <div class="theme-color-row">
-                <input type="color" id="themeColorAccent" />
-                <span class="mono" id="themeColorAccentVal" style="font-size:11px;"></span>
-              </div>
-            </div>
-            <div class="theme-control-item">
-              <label for="themeColorBg">页面背景 (bg)</label>
-              <div class="theme-color-row">
-                <input type="color" id="themeColorBg" />
-                <span class="mono" id="themeColorBgVal" style="font-size:11px;"></span>
-              </div>
-            </div>
-            <div class="theme-control-item">
-              <label for="themeColorPanel">面板表面 (panel)</label>
-              <div class="theme-color-row">
-                <input type="color" id="themeColorPanel" />
-                <span class="mono" id="themeColorPanelVal" style="font-size:11px;"></span>
-              </div>
-            </div>
-            <div class="theme-control-item">
-              <label for="themeColorText">主文字色 (text)</label>
-              <div class="theme-color-row">
-                <input type="color" id="themeColorText" />
-                <span class="mono" id="themeColorTextVal" style="font-size:11px;"></span>
-              </div>
-            </div>
-            <div class="theme-control-item">
-              <label for="themeRadiusRange">圆角大小 (<span id="themeRadiusVal">10</span>px)</label>
-              <input type="range" id="themeRadiusRange" min="0" max="20" step="1" value="10" />
-            </div>
-            <div class="theme-control-item">
-              <label for="themeFontSizeRange">基础字号 (<span id="themeFontSizeVal">13</span>px)</label>
-              <input type="range" id="themeFontSizeRange" min="12" max="18" step="1" value="13" />
-            </div>
-            <div class="theme-control-item" style="grid-column: span 2;">
-              <label>布局密度</label>
-              <div class="theme-density-group" id="themeDensityGroup">
-                <button type="button" class="theme-density-btn" data-density="compact">紧凑</button>
-                <button type="button" class="theme-density-btn" data-density="comfortable">标准</button>
-                <button type="button" class="theme-density-btn" data-density="spacious">宽松</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="theme-import-box hidden" id="themeImportBox">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span class="theme-section-title" style="margin:0;">粘贴皮肤 JSON 或选择 .json 文件</span>
-            <button class="btn btn-xs btn-ghost" id="btnChooseThemeFile">选择本地 .json 文件</button>
-            <input type="file" id="themeFileInput" accept=".json,application/json" class="hidden" />
-          </div>
-          <textarea class="mono" id="themeImportTextarea" placeholder='{"schemaVersion": 1, "theme": { ... }}'></textarea>
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button class="btn btn-xs btn-ghost" id="btnCancelImportTheme">取消</button>
-            <button class="btn btn-xs btn-primary" id="btnConfirmImportTheme">确认导入</button>
-          </div>
-        </div>
-
-        <div class="theme-actions-bar">
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn btn-xs btn-secondary" id="btnExportTheme">导出 JSON</button>
-            <button class="btn btn-xs btn-secondary" id="btnToggleImportTheme">导入 JSON</button>
-            <button class="btn btn-xs btn-ghost" id="btnResetTheme">恢复默认</button>
-          </div>
-          <button class="btn btn-sm btn-primary" id="btnSaveTheme">保存皮肤</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Task Queue / Load Control Modal -->
   <div class="modal-backdrop hidden" id="queueModal">
     <div class="modal queue-modal">
       <div class="modal-header">
@@ -520,7 +503,7 @@
           <h2>任务队列与负载控制</h2>
           <span class="log-meta mono" id="queueMetaHint">并发限制编译 / 启动 / 重启 / 热发布</span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div class="modal-header-actions">
           <button class="btn btn-xs btn-secondary" id="btnToggleQueuePause">暂停调度</button>
           <button class="btn btn-xs btn-ghost" id="btnCloseQueue">✕</button>
         </div>
@@ -544,13 +527,11 @@
             <button class="btn btn-sm btn-primary" id="btnSaveQueueConfig">保存配置</button>
           </div>
         </div>
-
         <div class="queue-section-head">
           <div class="theme-section-title" style="margin:0;">运行中 / 排队中</div>
           <button class="btn btn-xs btn-ghost danger-text" id="btnCancelAllQueued">取消全部排队</button>
         </div>
         <div class="queue-list" id="queueActiveList"></div>
-
         <div class="queue-section-head">
           <div class="theme-section-title" style="margin:0;">最近完成</div>
           <button class="btn btn-xs btn-ghost" id="btnClearQueueRecent">清空记录</button>
@@ -560,29 +541,7 @@
     </div>
   </div>
 
-  <!-- Plugin Manager Modal -->
-  <div class="modal-backdrop hidden" id="pluginsModal">
-    <div class="modal plugins-modal">
-      <div class="modal-header">
-        <div class="syslogs-title">
-          <h2>插件管理</h2>
-          <span class="log-meta mono" id="pluginsDirHint">~/.app-services-manager-mcp/plugins/</span>
-        </div>
-        <div class="modal-header-actions" style="display:flex;gap:8px;align-items:center;">
-          <button class="btn btn-xs btn-secondary" id="btnReloadPlugins">重新扫描插件目录</button>
-          <button class="btn btn-xs btn-ghost" id="btnClosePlugins">✕</button>
-        </div>
-      </div>
-      <div class="modal-body plugins-body">
-        <div class="plugins-summary-bar" id="pluginsSummaryBar">加载插件列表中...</div>
-        <div class="plugins-list" id="pluginsList"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Toast Notification -->
   <div class="toast hidden" id="toast"></div>
-
   <script src="/app.js"></script>
 </body>
 </html>

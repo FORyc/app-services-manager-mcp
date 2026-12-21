@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.3.8`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.4.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
@@ -50,7 +50,9 @@
 - **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 47891 Daemon、按 `daemon.json` / `state.json` PID 结束进程树、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并结束占用安装目录 `dist` / `_up_\_up_\dist` 的 `node.exe`；并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。钩子不得把 NSIS `$OUTDIR` 改到 `$PLUGINSDIR`。桌面包将 Daemon 资源映射为 `dist/`（不再打进 `_up_/_up_/dist`），且不含 `cli.d.ts` 等声明文件。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
 - **内存卡片透明展示**：KPI「Daemon 内存」主值显示进程 RSS，hover 与副标题补充实际 `heapUsedMB`。
-- **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控、一键复制 MCP 配置。
+- **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控。
+- **v0.4.0 界面瘦身**：侧栏 224px；设置收口为 5 个 Tab（通用 / 运行环境 / 外观 / 插件 / 版本）；顶栏 44px + 状态筛选胶囊；36px 状态条替代 6 张 KPI 卡；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高并含实时日志 / 异常堆栈 / 系统日志 / Agent 调用。
+- **冷启动 3 步引导**：未导入项目时展示「导入项目 → 接入 MCP → 检查环境并启动」。
 
 ### 6. 版本与更新管理
 - **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP、Tauri 桌面端以及内置插件（跟 `package.json` 主版本，不再硬编码 `0.2.0`）的版本号。
@@ -115,6 +117,11 @@
 - **队列可视化与控制**：顶栏角标与侧边栏摘要展示运行/等待数量；面板支持暂停调度、取消排队任务、清空最近记录；服务卡片显示「排队中 / 执行中」徽标；项目分组提供「全部启动」（走队列）与「全部停止」（立即执行）。
 - **队列满与取消语义**：等待槽满时新提交返回 HTTP `429` / `QUEUE_FULL`；取消排队中的任务会使对应 HTTP/MCP 调用返回 `409` / `QUEUE_CANCELLED`。运行中的任务不能通过取消队列中止（请用停止服务）。
 - **Agent 可观测**：MCP 新增 `list_task_queue` 与 `cancel_queued_task`，AI 在批量启停前可查看队列并取消等待项。
+
+### 17. 冷启动引导与 MCP 一键无损接入
+- **3 步空状态**：未导入任何项目时，主区展示导入项目、接入 Cursor / Claude Code、检查运行环境并启动服务三步引导。
+- **探测 / 备份 / 增量合并**：桌面端「设置 → 通用」探测 `~/.cursor/mcp.json` 与 `~/.claude.json`；写入前复制 `*.bak.<时间戳>` 备份；只合并 `mcpServers.app-services-manager`（command 为当前 Node + `dist/cli.js serve`），保留其他 MCP 服务与 Claude Code 的其余字段。
+- **API**：`GET /api/mcp/clients` 返回探测结果与将要写入的 serve 命令；`POST /api/mcp/clients/install`（`{ "client": "cursor" | "claude-code" }`）执行创建 / 合并 / 已是最新三种动作。
 ---
 
 ## 核心特性
@@ -132,7 +139,7 @@
 3. **软件版本管理与更新检查**
    - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。
    - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。私有仓库可通过 `POST /api/version/token` 持久化 GitHub Token（`Authorization: Bearer`），API 只返回 `hasToken`。
-   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.3.8`）及新版本提示徽标，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
+   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.4.0`）及新版本提示徽标，点击即可打开 **「版本与更新管理」**（设置 → 版本）查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
 4. **macOS / Windows / Linux 原生桌面端支持（低内存、零 Electron 负担）**
    - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务；Daemon Node 限制 `--max-old-space-size=128`，目标常驻 **RSS < 100 MB**，UI 内存卡片展示 RSS 与 `heapUsedMB`）。
    - **跨平台一键独立窗口**：`asm-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
@@ -196,6 +203,8 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `GET /api/health`（别名 `GET /ping`） | Daemon 存活检查：正常时返回 `ok`、PID、监听地址与端口、版本与运行时长；正在关闭时立即返回 HTTP `503` `{ ok: false, shuttingDown: true, pid, version }`，避免新开桌面实例把旧进程误判为可用 |
 | `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果 |
 | `POST /api/version/repo` | 保存用于检测更新的 GitHub `owner/repo` 至 `~/.app-services-manager-mcp/settings.json` |
+| `GET /api/mcp/clients` | 探测 Cursor（`~/.cursor/mcp.json`）与 Claude Code（`~/.claude.json`）MCP 配置，返回是否已接入、其他服务名与将写入的 serve 命令 |
+| `POST /api/mcp/clients/install` | `{ "client": "cursor" \| "claude-code" }`：备份后增量合并 `app-services-manager`，不覆盖其他 MCP 服务 |
 | `GET /api/settings` | 读取应用设置 `{ stopDaemonOnUiClose, updateRepo?, queueConcurrency, queueMaxSize }`（`stopDaemonOnUiClose` 默认 `false`，队列默认并发 2 / 容量 32） |
 | `POST /api/settings` | 合并保存应用设置（含 `queueConcurrency` 1~16、`queueMaxSize` 1~200）至 `<stateDir>/settings.json`，不影响其他字段 |
 | `GET /api/queue` | 任务队列快照（配置、CPU 核数、建议并发、运行中/排队中/最近完成） |
@@ -249,7 +258,7 @@ Linux 下 `asm-mcp ui` 优先使用 Chrome / Chromium / Edge / Brave 的 `--app`
 
 ### 3. 在 Cursor 中配置 MCP
 
-在桌面端导入项目后，Cursor 的 `.cursor/mcp.json` 无需硬编码 `--project`（会自动读取桌面端已导入的所有项目）：
+推荐在桌面端「设置 → 通用」对 Cursor 执行一键接入（探测现有配置、备份后增量合并）。也可手动编辑用户级 `~/.cursor/mcp.json`；无需硬编码 `--project`（会自动读取桌面端已导入的所有项目）：
 
 ```json
 {
@@ -266,6 +275,8 @@ Linux 下 `asm-mcp ui` 优先使用 Chrome / Chromium / Edge / Brave 的 `--app`
 ```
 
 ### 4. 在 Claude Code 中配置 MCP
+
+推荐在桌面端「设置 → 通用」对 Claude Code 一键接入（写入 `~/.claude.json` 的 `mcpServers`，不覆盖其他字段）。也可使用 CLI：
 
 ```bash
 claude mcp add app-services-manager -- node /path/to/app-services-manager-mcp/dist/cli.js serve

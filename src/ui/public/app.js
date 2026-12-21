@@ -4,7 +4,7 @@ const state = {
   selectedProject: null, // null = all projects
   stats: null,
   activeLogService: null, // { projectRoot, serviceName }
-  activeLogTab: "live", // "live" | "errors"
+  activeLogTab: "live", // "live" | "errors" | "system" | "agent"
   logAutoScroll: true,
   logEventSource: null,
   logTimer: null,
@@ -14,6 +14,10 @@ const state = {
   busyKeys: new Set(),
   collapsedProjects: new Set(),
   queue: null,
+  statusFilter: "",
+  selectedServiceKey: null,
+  settingsTab: "general",
+  mcpClients: null,
 };
 
 const STATUS_LABELS = {
@@ -121,6 +125,7 @@ async function refreshAll() {
   renderSidebar();
   renderStats();
   renderServices();
+  renderDetailDrawer();
 }
 
 function renderStats() {
@@ -206,8 +211,27 @@ function renderSidebar() {
   }
 }
 
+function serviceKey(svc) {
+  return svc.projectRoot + "::" + svc.name;
+}
+
+function findServiceByKey(key) {
+  return state.services.find((s) => serviceKey(s) === key) || null;
+}
+
+function warnAndQueueBadges(svc) {
+  const warnBadges = (svc.envWarnings || [])
+    .map((w) => `<span class="badge badge-warn badge-must" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
+    .join("");
+  const qt = findQueueTaskForService(svc.projectRoot, svc.name);
+  const queueBadge = qt
+    ? `<span class="badge badge-queue badge-must">${qt.status === "running" ? "执行中" : "排队中"} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`
+    : "";
+  return warnBadges + queueBadge;
+}
+
 function renderServiceCard(svc) {
-      const key = svc.projectRoot + "::" + svc.name;
+      const key = serviceKey(svc);
       const busy = state.busyKeys.has(key);
       const isRunning = svc.status === "running";
       const isStarting = svc.status === "starting";
@@ -251,9 +275,7 @@ function renderServiceCard(svc) {
         : !isFrontend && svc.requiredJavaVersion
           ? `<span class="badge mono">Java ${escapeHtml(svc.requiredJavaVersion)}</span>`
           : "";
-      const warnBadges = (svc.envWarnings || [])
-        .map((w) => `<span class="badge badge-warn" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
-        .join("");
+      const mustBadges = warnAndQueueBadges(svc);
 
       const paramChips = [];
       if (svc.jvmArgs && svc.jvmArgs.length > 0) {
@@ -277,80 +299,117 @@ function renderServiceCard(svc) {
           ? `<a class="port-link mono" href="http://127.0.0.1:${svc.port}" target="_blank">:${svc.port}</a>`
           : `<span class="mono">:${svc.port}</span>`;
 
+      const active = state.selectedServiceKey === key ? " active" : "";
       return `
-        <div class="service-card" data-key="${escapeHtml(key)}">
+        <div class="service-card service-row${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
           <div class="service-top">
             <div class="service-id">
+              <span class="status-pill status-${svc.status}">
+                <span class="dot ${isRunning ? "dot-online" : svc.status === "failed" ? "dot-offline" : "dot-idle"}"></span>
+                ${statusLabel}
+              </span>
               <span class="service-name">${escapeHtml(svc.name)}</span>
-              <span class="service-id-chip mono" title="serviceId（MCP 中可用此 ID 精确定位）">${escapeHtml(svc.serviceId || svc.name)}</span>
               ${feBadge}
               <span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>
               ${ideaBadge}
               ${envReqBadge}
-              ${warnBadges}
-              ${
-                (() => {
-                  const qt = findQueueTaskForService(svc.projectRoot, svc.name);
-                  if (!qt) return "";
-                  const label = qt.status === "running" ? "执行中" : "排队中";
-                  return `<span class="badge badge-queue">${label} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`;
-                })()
-              }
-              <span class="badge mono">${escapeHtml(svc.modulePath)}</span>
-            </div>
-            <span class="status-pill status-${svc.status}">
-              <span class="dot ${isRunning ? "dot-online" : svc.status === "failed" ? "dot-offline" : "dot-idle"}"></span>
-              ${statusLabel}
-            </span>
-          </div>
-
-          ${paramChips.length ? `<div class="idea-params-row">${paramChips.join("")}</div>` : ""}
-
-          <div class="service-meta-row">
-            <div class="service-specs">
-              <span class="spec-item">端口: <strong>${portHtml}</strong></span>
-              <span class="spec-item">PID: <strong class="mono">${svc.pid ?? svc.externalProcess?.pid ?? "-"}</strong></span>
-              ${svc.debugPort ? `<span class="spec-item">JDWP: <strong class="mono">:${svc.debugPort}</strong></span>` : ""}
-              ${svc.arthasAttached ? `<span class="badge badge-arthas" title="Arthas MCP 调试已附着（空闲自动断开）">Arthas :${svc.arthasHttpPort || ""}</span>` : ""}
-              <span class="spec-item">运行时长: <strong class="mono">${formatUptime(svc.uptimeSeconds)}</strong></span>
-            </div>
-
-            <div class="service-actions">
-              <select class="select select-sm" data-profile-for="${escapeHtml(key)}">
-                ${profileOptions}
-              </select>
-              ${
-                !isRunning && !isStarting && !isExternal
-                  ? `<button class="btn btn-sm btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>` +
-                    (isFrontend
-                      ? ""
-                      : ` <button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="debug" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">Debug</button>`)
-                  : ""
-              }
-              ${
-                isRunning
-                  ? `<button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">重启</button>
-                     <button class="btn btn-sm btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
-                  : ""
-              }
-${
-                !isFrontend
-                  ? `<button class="btn btn-sm btn-ghost" ${busy ? "disabled" : ""} data-action="compile" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="快速增量编译（javac-fast / mvnd / mvn / Gradle）">增量编译</button>` +
-                    (isRunning
-                      ? ` <button class="btn btn-sm btn-accent" ${busy ? "disabled" : ""} data-action="hot-reload" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="增量编译并热发布（JDWP RedefineClasses / Arthas retransform）">热发布</button>`
-                      : "") +
-                    (svc.arthasAttached
-                      ? ` <button class="btn btn-sm btn-ghost danger-text" ${busy ? "disabled" : ""} data-action="debug-detach" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="断开 Arthas Debug 附着释放内存">断开 Debug</button>`
-                      : "")
-                  : ""
-              }
-              <button class="btn btn-sm btn-ghost" data-action="health" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">健康检查</button>
-              <button class="btn btn-sm btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
+              <span class="service-badges">${mustBadges}</span>
             </div>
           </div>
+          <span class="spec-item">端口 <strong>${portHtml}</strong></span>
+          <div class="service-actions">
+            ${
+              !isRunning && !isStarting && !isExternal
+                ? `<button class="btn btn-xs btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>`
+                : ""
+            }
+            ${
+              isRunning
+                ? `<button class="btn btn-xs btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
+                : ""
+            }
+            <button class="btn btn-xs btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
+          </div>
+          <select class="hidden" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
         </div>
       `;
     }
+
+function renderDetailDrawer() {
+  const drawer = document.getElementById("detailDrawer");
+  const body = document.getElementById("detailBody");
+  if (!drawer || !body) return;
+  const svc = state.selectedServiceKey ? findServiceByKey(state.selectedServiceKey) : null;
+  if (!svc) {
+    drawer.classList.add("hidden");
+    return;
+  }
+  drawer.classList.remove("hidden");
+  const key = serviceKey(svc);
+  const busy = state.busyKeys.has(key);
+  const isFrontend = svc.kind === "frontend";
+  const isRunning = svc.status === "running";
+  const isStarting = svc.status === "starting";
+  const isExternal = svc.status === "external_running";
+  document.getElementById("detailTitle").textContent = svc.name;
+  document.getElementById("detailSubtitle").textContent = svc.serviceId || key;
+  const profiles = Array.from(
+    new Set(
+      isFrontend
+        ? [...(svc.scripts || []), ...(svc.activeScript ? [svc.activeScript] : []), ...(svc.defaultScript ? [svc.defaultScript] : [])]
+        : [...(svc.profiles || []), ...(svc.activeProfile ? [svc.activeProfile] : [])]
+    )
+  );
+  const selectedVal = isFrontend ? (svc.activeScript || svc.defaultScript || "") : (svc.activeProfile || "");
+  const profileOptions = [
+    isFrontend ? '<option value="">默认脚本</option>' : '<option value="">默认 Profile</option>',
+    ...profiles.map((pr) => `<option value="${escapeHtml(pr)}" ${pr === selectedVal ? "selected" : ""}>${escapeHtml(pr)}</option>`),
+  ].join("");
+  const portHtml =
+    isRunning || isExternal
+      ? `<a class="port-link mono" href="http://127.0.0.1:${svc.port}" target="_blank">:${svc.port}</a>`
+      : `<span class="mono">:${svc.port}</span>`;
+  body.innerHTML = `
+    <div class="service-badges">${warnAndQueueBadges(svc)}</div>
+    <div class="service-specs">
+      <span class="spec-item">端口: <strong>${portHtml}</strong></span>
+      <span class="spec-item">PID: <strong class="mono">${svc.pid ?? svc.externalProcess?.pid ?? "-"}</strong></span>
+      ${svc.debugPort ? `<span class="spec-item">JDWP: <strong class="mono">:${svc.debugPort}</strong></span>` : ""}
+      ${svc.arthasAttached ? `<span class="badge badge-arthas">Arthas :${svc.arthasHttpPort || ""}</span>` : ""}
+      <span class="spec-item">运行时长: <strong class="mono">${formatUptime(svc.uptimeSeconds)}</strong></span>
+      <span class="spec-item">模块: <strong class="mono">${escapeHtml(svc.modulePath)}</strong></span>
+    </div>
+    ${paramChipsFor(svc)}
+    <select class="select select-sm" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
+    <div class="service-actions" style="flex-wrap:wrap">
+      ${
+        !isRunning && !isStarting && !isExternal
+          ? `<button class="btn btn-sm btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>` +
+            (isFrontend ? "" : ` <button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="debug" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">Debug</button>`)
+          : ""
+      }
+      ${
+        isRunning
+          ? `<button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">重启</button>
+             <button class="btn btn-sm btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
+          : ""
+      }
+      ${
+        !isFrontend
+          ? `<button class="btn btn-sm btn-ghost" ${busy ? "disabled" : ""} data-action="compile" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">增量编译</button>` +
+            (isRunning
+              ? ` <button class="btn btn-sm btn-accent" ${busy ? "disabled" : ""} data-action="hot-reload" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">热发布</button>`
+              : "") +
+            (svc.arthasAttached
+              ? ` <button class="btn btn-sm btn-ghost danger-text" ${busy ? "disabled" : ""} data-action="debug-detach" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">断开 Debug</button>`
+              : "")
+          : ""
+      }
+      <button class="btn btn-sm btn-ghost" data-action="health" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">健康检查</button>
+      <button class="btn btn-sm btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
+    </div>
+  `;
+}
 
 function projectLabel(projectRoot) {
   const p = state.projects.find((x) => x.path === projectRoot);
@@ -388,10 +447,25 @@ function renderProjectGroup(project, services) {
   `;
 }
 
+function paramChipsFor(svc) {
+  const chips = [];
+  if (svc.jvmArgs && svc.jvmArgs.length > 0) {
+    chips.push(`<span class="param-chip mono" title="${escapeHtml(svc.jvmArgs.join(" "))}">VM: ${escapeHtml(svc.jvmArgs.slice(0, 2).join(" "))}${svc.jvmArgs.length > 2 ? " +" + (svc.jvmArgs.length - 2) : ""}</span>`);
+  }
+  if (svc.programArgs && svc.programArgs.length > 0) {
+    chips.push(`<span class="param-chip mono" title="${escapeHtml(svc.programArgs.join(" "))}">Args: ${escapeHtml(svc.programArgs.slice(0, 2).join(" "))}</span>`);
+  }
+  if (svc.envKeys && svc.envKeys.length > 0) {
+    chips.push(`<span class="param-chip mono" title="${escapeHtml(svc.envKeys.join(", "))}">Env: ${svc.envKeys.length} 项</span>`);
+  }
+  return chips.length ? `<div class="idea-params-row">${chips.join("")}</div>` : "";
+}
+
 function renderServices() {
   const container = document.getElementById("servicesContainer");
   const query = (document.getElementById("serviceSearch").value || "").trim().toLowerCase();
   const filtered = state.services.filter((s) => {
+    if (state.statusFilter && s.status !== state.statusFilter) return false;
     if (!query) return true;
     return (
       s.name.toLowerCase().includes(query) ||
@@ -408,9 +482,34 @@ function renderServices() {
   if (state.projects.length === 0) {
     container.innerHTML = `
       <div class="empty-state">
-        <h3>尚未导入任何项目</h3>
-        <p>导入本地项目后，将优先读取 IntelliJ IDEA 运行配置，并实时同步给 Cursor / Claude Code MCP。不同项目会按项目分组展示，同名服务互不干扰。</p>
-        <button class="btn btn-primary" onclick="openImportModal()">+ 立即导入项目</button>
+        <h3>三步开始本地服务联调</h3>
+        <p>导入项目、接入 MCP、启动服务。桌面端导入的项目会实时同步给 Cursor / Claude Code。</p>
+        <div class="empty-guide">
+          <div class="empty-guide-step">
+            <div class="empty-guide-num">1</div>
+            <div>
+              <h4>导入本地项目</h4>
+              <p>优先读取 IntelliJ IDEA 运行配置，按项目分组隔离同名服务。</p>
+              <button class="btn btn-primary" onclick="openImportModal()">+ 导入项目</button>
+            </div>
+          </div>
+          <div class="empty-guide-step">
+            <div class="empty-guide-num">2</div>
+            <div>
+              <h4>接入 Cursor / Claude Code</h4>
+              <p>探测现有 MCP 配置，备份后增量合并，不覆盖其他服务。</p>
+              <button class="btn btn-secondary" onclick="openSettings('general')">打开 MCP 接入</button>
+            </div>
+          </div>
+          <div class="empty-guide-step">
+            <div class="empty-guide-num">3</div>
+            <div>
+              <h4>检查环境并启动服务</h4>
+              <p>确认 JDK / Maven / Node 后，从紧凑服务行一键启动，详情在右侧抽屉。</p>
+              <button class="btn btn-ghost" onclick="openSettings('env')">打开运行环境</button>
+            </div>
+          </div>
+        </div>
       </div>
     `;
     return;
@@ -524,6 +623,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
 
   state.busyKeys.add(key);
   renderServices();
+  renderDetailDrawer();
   try {
     if (action === "start" || action === "debug") {
       showToast(`正在启动 ${serviceName}...`);
@@ -607,11 +707,29 @@ function formatBytes(bytes) {
 
 function setLogTab(tab) {
   state.activeLogTab = tab;
-  document.getElementById("tabLogsLive").classList.toggle("active", tab === "live");
-  document.getElementById("tabLogsErrors").classList.toggle("active", tab === "errors");
-  document.getElementById("logBody").classList.toggle("hidden", tab !== "live");
-  document.getElementById("errorGroupsBody").classList.toggle("hidden", tab !== "errors");
-  if (tab === "errors") void fetchLogErrors();
+  const live = tab === "live";
+  const errors = tab === "errors";
+  const system = tab === "system";
+  const agent = tab === "agent";
+  document.getElementById("tabLogsLive").classList.toggle("active", live);
+  document.getElementById("tabLogsErrors").classList.toggle("active", errors);
+  const tabSys = document.getElementById("tabLogsSystem");
+  const tabAgent = document.getElementById("tabLogsAgent");
+  if (tabSys) tabSys.classList.toggle("active", system);
+  if (tabAgent) tabAgent.classList.toggle("active", agent);
+  document.getElementById("logBody").classList.toggle("hidden", !live);
+  document.getElementById("errorGroupsBody").classList.toggle("hidden", !errors);
+  const embed = document.getElementById("sysLogsEmbed");
+  if (embed) embed.classList.toggle("hidden", !system && !agent);
+  const controls = document.getElementById("logControlsLive");
+  if (controls) controls.classList.toggle("hidden", system || agent);
+  if (system || agent) {
+    if (typeof setSysTab === "function") setSysTab(agent ? "agent" : "system");
+    else {
+      if (typeof fetchSystemLogs === "function") void fetchSystemLogs();
+      if (typeof fetchAgentCalls === "function") void fetchAgentCalls();
+    }
+  } else if (errors) void fetchLogErrors();
   else void fetchLogs();
 }
 
@@ -1081,12 +1199,20 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
     return;
   }
   const btn = e.target.closest("[data-action]");
-  if (!btn) return;
-  handleServiceAction(
-    btn.getAttribute("data-action"),
-    btn.getAttribute("data-root"),
-    btn.getAttribute("data-name")
-  );
+  if (btn) {
+    handleServiceAction(
+      btn.getAttribute("data-action"),
+      btn.getAttribute("data-root"),
+      btn.getAttribute("data-name")
+    );
+    return;
+  }
+  const row = e.target.closest("[data-select-service]");
+  if (row) {
+    state.selectedServiceKey = row.getAttribute("data-select-service");
+    renderServices();
+    renderDetailDrawer();
+  }
 });
 
 document.getElementById("btnNativePick").addEventListener("click", async () => {
@@ -1137,6 +1263,10 @@ document.getElementById("logKeywordFilter").addEventListener("input", fetchLogs)
 document.getElementById("logStartupOnly").addEventListener("change", fetchLogs);
 document.getElementById("tabLogsLive").addEventListener("click", () => setLogTab("live"));
 document.getElementById("tabLogsErrors").addEventListener("click", () => setLogTab("errors"));
+const tabLogsSystem = document.getElementById("tabLogsSystem");
+const tabLogsAgent = document.getElementById("tabLogsAgent");
+if (tabLogsSystem) tabLogsSystem.addEventListener("click", () => openSysLogsModal("system"));
+if (tabLogsAgent) tabLogsAgent.addEventListener("click", () => openSysLogsModal("agent"));
 document.getElementById("btnToggleScroll").addEventListener("click", () => {
   state.logAutoScroll = !state.logAutoScroll;
   document.getElementById("btnToggleScroll").textContent = state.logAutoScroll ? "暂停滚动" : "继续滚动";
@@ -1169,11 +1299,11 @@ document.getElementById("btnCopyLogs").addEventListener("click", async () => {
 
 // Version modal listeners
 document.getElementById("btnOpenVersion").addEventListener("click", () => {
-  document.getElementById("versionModal").classList.remove("hidden");
+  openSettings("version");
   void loadVersionInfo(false);
 });
 document.getElementById("btnCloseVersion").addEventListener("click", () => {
-  document.getElementById("versionModal").classList.add("hidden");
+  closeSettings();
 });
 document.getElementById("btnCheckUpdate").addEventListener("click", async () => {
   const btn = document.getElementById("btnCheckUpdate");
@@ -1469,8 +1599,9 @@ function connectSysLogStream() {
 }
 
 function openSysLogsModal(tab) {
-  document.getElementById("sysLogsModal").classList.remove("hidden");
-  setSysTab(tab === "agent" ? "agent" : "system");
+  const drawer = document.getElementById("logDrawer");
+  if (drawer) drawer.classList.remove("hidden");
+  setLogTab(tab === "agent" ? "agent" : "system");
   void fetchSystemLogs();
   void fetchAgentCalls();
   connectSysLogStream();
@@ -2118,12 +2249,12 @@ async function loadEnvInventory(refresh = false) {
 }
 
 function openEnvModal() {
-  document.getElementById("envModal").classList.remove("hidden");
+  openSettings("env");
   void loadEnvInventory(false);
 }
 
 function closeEnvModal() {
-  document.getElementById("envModal").classList.add("hidden");
+  closeSettings();
 }
 
 async function triggerEnvInstall(kind, version) {
@@ -2352,6 +2483,7 @@ if (window.__INITIAL_STATE__) {
   renderSidebar();
   renderStats();
   renderServices();
+  renderDetailDrawer();
 } else {
   refreshAll();
 }
@@ -2377,6 +2509,196 @@ if (!qsInit.has("nosse")) {
 if (!new URLSearchParams(location.search).has("nosse")) {
   window.addEventListener("load", () => setTimeout(connectSse, 80));
 }
+
+function switchSettingsTab(tab) {
+  state.settingsTab = tab || "general";
+  document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-settings-tab") === state.settingsTab);
+  });
+  document.querySelectorAll("[data-settings-panel]").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.getAttribute("data-settings-panel") !== state.settingsTab);
+  });
+  if (state.settingsTab === "env") void loadEnvInventory(false);
+  if (state.settingsTab === "version") void loadVersionInfo(false);
+  if (state.settingsTab === "general") void loadMcpClients();
+  if (state.settingsTab === "plugins" && typeof window.__loadPlugins === "function") {
+    void window.__loadPlugins();
+  }
+}
+
+function openSettings(tab) {
+  const modal = document.getElementById("settingsModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  switchSettingsTab(tab || "general");
+}
+
+function closeSettings() {
+  const modal = document.getElementById("settingsModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+window.openSettings = openSettings;
+window.openImportModal = openImportModal;
+
+async function loadMcpClients() {
+  const box = document.getElementById("mcpClientsBox");
+  if (!box) return;
+  try {
+    const data = await api("/api/mcp/clients");
+    state.mcpClients = data;
+    const clients = data.clients || [];
+    const cmd = data.serveCommand || {};
+    box.innerHTML =
+      '<div class="mcp-client-hint mono">将写入 command: ' +
+      escapeHtml(cmd.command || "node") +
+      " " +
+      escapeHtml((cmd.args || []).join(" ")) +
+      "</div>" +
+      clients
+        .map((c) => {
+          const status = c.alreadyConfigured
+            ? '<span class="badge badge-fe">已接入</span>'
+            : c.stale
+              ? '<span class="badge badge-warn">路径失效</span>'
+              : '<span class="badge">未接入</span>';
+          const others = (c.otherServers || []).length
+            ? "其他服务: " + c.otherServers.map(escapeHtml).join(", ")
+            : "尚无其他 MCP 服务";
+          const action = c.alreadyConfigured ? "重新写入" : "备份并接入";
+          return (
+            '<div class="mcp-client-card">' +
+            '<div class="mcp-client-head"><strong>' +
+            escapeHtml(c.name) +
+            "</strong>" +
+            status +
+            "</div>" +
+            '<div class="mcp-client-path mono">' +
+            escapeHtml(c.configPath) +
+            "</div>" +
+            '<div class="mcp-client-hint">' +
+            escapeHtml(c.detectedHint) +
+            " · " +
+            others +
+            "</div>" +
+            '<div><button class="btn btn-sm btn-primary" data-mcp-install="' +
+            escapeHtml(c.id) +
+            '">' +
+            action +
+            "</button></div></div>"
+          );
+        })
+        .join("");
+  } catch (e) {
+    box.textContent = "探测失败: " + (e && e.message ? e.message : e);
+  }
+}
+
+async function installMcpClientFromUi(client) {
+  try {
+    const res = await api("/api/mcp/clients/install", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client }),
+    });
+    const r = res.result || {};
+    const actionLabel = r.action === "created" ? "已创建配置" : r.action === "merged" ? "已增量合并" : "已是最新，无需改写";
+    showToast(actionLabel + (r.backupPath ? "（已备份）" : ""), 4000);
+    void loadMcpClients();
+  } catch (e) {
+    showToast("接入失败: " + e.message, 4000);
+  }
+}
+
+(function initSettingsShell() {
+  const modal = document.getElementById("settingsModal");
+  const btnOpen = document.getElementById("btnOpenSettings");
+  const btnClose = document.getElementById("btnCloseSettings");
+  if (btnOpen) btnOpen.addEventListener("click", () => openSettings("general"));
+  if (btnClose) btnClose.addEventListener("click", closeSettings);
+  if (modal) {
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeSettings();
+    });
+  }
+  document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchSettingsTab(btn.getAttribute("data-settings-tab")));
+  });
+  const mcpBox = document.getElementById("mcpClientsBox");
+  if (mcpBox) {
+    mcpBox.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-mcp-install]");
+      if (btn) void installMcpClientFromUi(btn.getAttribute("data-mcp-install"));
+    });
+  }
+})();
+
+(function initFilterCapsules() {
+  const bar = document.getElementById("filterCapsules");
+  if (!bar) return;
+  bar.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-status-filter]");
+    if (!btn) return;
+    state.statusFilter = btn.getAttribute("data-status-filter") || "";
+    bar.querySelectorAll(".filter-capsule").forEach((el) => {
+      el.classList.toggle("active", el === btn);
+    });
+    renderServices();
+  });
+})();
+
+(function initDetailDrawer() {
+  const btn = document.getElementById("btnCloseDetail");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      state.selectedServiceKey = null;
+      renderServices();
+      renderDetailDrawer();
+    });
+  }
+  const body = document.getElementById("detailBody");
+  if (body) {
+    body.addEventListener("click", (e) => {
+      const actionBtn = e.target.closest("[data-action]");
+      if (!actionBtn) return;
+      handleServiceAction(
+        actionBtn.getAttribute("data-action"),
+        actionBtn.getAttribute("data-root"),
+        actionBtn.getAttribute("data-name")
+      );
+    });
+  }
+})();
+
+(function initLogResize() {
+  const handle = document.getElementById("logResizeHandle");
+  const drawer = document.getElementById("logDrawer");
+  if (!handle || !drawer) return;
+  const stored = Number(localStorage.getItem("asm_log_drawer_h") || 0);
+  if (stored >= 140) drawer.style.height = stored + "px";
+  let dragging = false;
+  let startY = 0;
+  let startH = 0;
+  handle.addEventListener("mousedown", (e) => {
+    dragging = true;
+    startY = e.clientY;
+    startH = drawer.getBoundingClientRect().height;
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const next = Math.max(140, Math.min(window.innerHeight * 0.7, startH + (startY - e.clientY)));
+    drawer.style.height = next + "px";
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    const h = Math.round(drawer.getBoundingClientRect().height);
+    try {
+      localStorage.setItem("asm_log_drawer_h", String(h));
+    } catch {}
+  });
+})();
 
 // ---------------------------------------------------------------------------
 // Setting: stop the MCP / Daemon service when the desktop UI is closed
@@ -2927,14 +3249,12 @@ async function loadQueueSnapshot() {
     }
   }
 
+  window.__loadPlugins = loadPlugins;
   btnOpen.addEventListener("click", () => {
-    modal.classList.remove("hidden");
+    openSettings("plugins");
     void loadPlugins();
   });
-  if (btnClose) btnClose.addEventListener("click", () => modal.classList.add("hidden"));
-  modal.addEventListener("click", (e) => {
-    if (e.target === modal) modal.classList.add("hidden");
-  });
+  if (btnClose) btnClose.addEventListener("click", closeSettings);
   if (btnReload) {
     btnReload.addEventListener("click", async () => {
       btnReload.disabled = true;
@@ -3355,16 +3675,11 @@ async function loadQueueSnapshot() {
 
   if (btnOpen && modal) {
     btnOpen.addEventListener("click", () => {
-      modal.classList.remove("hidden");
+      openSettings("theme");
       void loadThemeFromDaemon();
     });
   }
-  if (btnClose) btnClose.addEventListener("click", closeModal);
-  if (modal) {
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal) closeModal();
-    });
-  }
+  if (btnClose) btnClose.addEventListener("click", closeSettings);
 
   // Initial load on page startup
   void loadThemeFromDaemon();
