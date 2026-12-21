@@ -18,7 +18,8 @@
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
-- **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.run/*.run.xml` / `.run/*.xml`（项目共享运行配置，最高优先级）、`.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`，复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量、工作目录、`ALTERNATIVE_JRE_PATH` 与 `SHORTEN_COMMAND_LINE`（优先级：`.app-services-mcp.yaml` > IDEA 配置 > 配置文件）。
+- **Java 扫描剪枝**：IDEA Run Config 已提供 `mainClass` 时跳过源码扫描；否则优先按 `*Application` / `*Bootstrap` / `*Main` / `*Starter`（含 `.java` / `.kt`）浅层优先查找启动类，避免整文件读取大量业务源码。
+- **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.run/*.run.xml` / `.run/*.xml`（项目共享运行配置，最高优先级）、`.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`（仅截取 `<component name="RunManager">` 片段再解析，避免把数 MB 的 workspace 建成完整对象树），复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量、工作目录、`ALTERNATIVE_JRE_PATH` 与 `SHORTEN_COMMAND_LINE`（优先级：`.app-services-mcp.yaml` > IDEA 配置 > 配置文件）。
 - **多项目严格隔离**：支持同时导入多个项目并自定义项目别名，不同项目中的同名服务以 `项目名/服务名` 严格区分，互不串扰。
 - **配置共享持久化**：桌面端导入或移除的项目保存在 `~/.app-services-manager-mcp/projects.json`，MCP Server 实时同步。
 
@@ -42,7 +43,8 @@
 
 ### 5. 极低内存跨平台桌面端
 - **macOS / Windows / Linux 三端支持**：基于 Tauri v2 打包（macOS `.dmg` / `.app`、Windows `.exe` / `.msi`、Linux `.deb` / `.rpm` / `.AppImage`），亦可通过 `asm-mcp ui` 独立窗口启动。
-- **超低内存占用**：零框架原生前端（约 44 KB），Daemon + UI 总内存约 40~80 MB RSS。
+- **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
+- **内存卡片透明展示**：KPI「Daemon 内存」主值显示进程 RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控、一键复制 MCP 配置。
 
 ### 6. 版本与更新管理
@@ -112,7 +114,7 @@
 ## 核心特性
 
 1. **优先适配 IntelliJ IDEA 服务配置（`.idea` / `.run`）**
-   - 导入项目时，自动优先解析 `.run/*.run.xml` / `.run/*.xml`（IntelliJ 2020+ 项目共享运行配置）、`.idea/runConfigurations/*.xml` 与 `.idea/workspace.xml`（`RunManager`）。
+   - 导入项目时，自动优先解析 `.run/*.run.xml` / `.run/*.xml`（IntelliJ 2020+ 项目共享运行配置）、`.idea/runConfigurations/*.xml` 与 `.idea/workspace.xml`（仅截取 `RunManager` 片段解析）。
    - 自动提取并真实应用 IDEA 配置中的 **Active Profiles**、**VM Parameters**（含 `-Dserver.port=...` 等）、**Program Parameters**（含 `--server.port=...` 等）、**Environment Variables**、**Working Directory**（支持 `$PROJECT_DIR$` / `$MODULE_DIR$` 宏展开）、**ALTERNATIVE_JRE_PATH** 与 **SHORTEN_COMMAND_LINE**。
    - 同一模块下存在多个 IDEA 运行配置（如 `dev` 与 `local`）时全部保留，桌面端清晰展示 `IDEA` 徽章及生效的启动参数。
    - 无 `spring-boot-maven-plugin` 的多模块 Maven（如 EDAS / Pandora Boot）在已知 mainClass 时改为 `java -cp` / Manifest 缩短命令行启动，避免 `No plugin found for prefix 'spring-boot'`。
@@ -126,7 +128,7 @@
    - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。
    - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.2.0`）及新版本提示红/蓝点，点击即可打开 **「版本与更新管理」** 弹窗查看系统平台、更新说明、升级命令及下载链接。
 4. **macOS / Windows / Linux 原生桌面端支持（低内存、零 Electron 负担）**
-   - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务，Daemon 内存约 **40~80 MB RSS**）。
+   - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务；Daemon Node 限制 `--max-old-space-size=128`，目标常驻 **RSS < 100 MB**，UI 内存卡片展示 RSS 与 `heapUsedMB`）。
    - **跨平台一键独立窗口**：`asm-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
    - **Tauri v2 跨平台原生安装包**（`desktop/`）：
      - **macOS**：支持 Apple Silicon（`aarch64-apple-darwin`）与 Intel（`x86_64-apple-darwin`）`.dmg` / `.app`，内置 Finder 启动场景下的多路径 Node 解析（Homebrew / `/usr/local` / nvm / fnm / volta / `PATH`）。

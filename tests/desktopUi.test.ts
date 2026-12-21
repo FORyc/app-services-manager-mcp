@@ -90,10 +90,14 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(html).toContain("App Services Manager MCP");
       expect(html).toContain("任务队列");
       expect(html).toContain("queueConcurrencyRange");
+      expect(html).toContain("id=\"kpiMemCard\"");
+      expect(html).toContain("id=\"kpiMemHeap\"");
       expect(cssRes.status).toBe(200);
       expect(jsRes.status).toBe(200);
       const jsText = await jsRes.text();
       expect(jsText).toContain("/api/queue");
+      expect(jsText).toContain("heapUsedMB");
+      expect(jsText).toContain("kpiMemHeap");
       const queueRes = await fetch(`${base1}/api/queue`);
       expect(queueRes.status).toBe(200);
       const queueJson = (await queueRes.json()) as { config: { concurrency: number; queueMaxSize: number } };
@@ -127,10 +131,12 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       const statsRes = await fetch(`${base1}/api/stats`);
       const statsJson = (await statsRes.json()) as {
         memoryRssMB: number;
+        heapUsedMB: number;
         projectCount: number;
         pid: number;
       };
       expect(statsJson.memoryRssMB).toBeGreaterThan(0);
+      expect(statsJson.heapUsedMB).toBeGreaterThan(0);
       expect(statsJson.projectCount).toBe(1);
       expect(statsJson.pid).toBe(process.pid);
 
@@ -144,6 +150,7 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       const text = new TextDecoder().decode(chunk.value);
       expect(text).toContain("event: daemon_stats");
       expect(text).toContain("memoryRssMB");
+      expect(text).toContain("heapUsedMB");
       ac.abort();
 
       // MCP <-> Desktop Sync: MCP with NO defaultProjects automatically sees the imported project!

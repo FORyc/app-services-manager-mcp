@@ -264,6 +264,24 @@ export function parseIdeaRunConfigsFromXml(
 }
 
 /**
+ * Slice `<component name="RunManager">...</component>` from a workspace.xml document.
+ * Callers should parse only this fragment so the rest of a multi-MB file is never
+ * turned into a full configuration object tree.
+ */
+export function extractRunManagerXmlFragment(xml: string): string | undefined {
+  const startRe = /<component\b(?=[^>]*\bname="RunManager")[^>]*\/?>/;
+  const match = startRe.exec(xml);
+  if (!match) return undefined;
+  const openTag = match[0];
+  const start = match.index;
+  if (/\/>\s*$/.test(openTag)) return openTag;
+  const endTag = "</component>";
+  const end = xml.indexOf(endTag, start + openTag.length);
+  if (end < 0) return undefined;
+  return xml.slice(start, end + endTag.length);
+}
+
+/**
  * Load IntelliJ IDEA Run Configurations from:
  * 1. .run/*.xml / .run/*.run.xml (IntelliJ IDEA 2020+ "Store as project file", highest priority)
  * 2. .idea/runConfigurations/*.xml (legacy shared run configurations)
@@ -296,16 +314,16 @@ export async function loadIdeaRunConfigs(projectRoot: string): Promise<IdeaRunCo
     }
   }
 
-  // 2. .idea/workspace.xml (<component name="RunManager">)
+  // 2. .idea/workspace.xml — parse only the RunManager component fragment
   const workspaceXmlPath = path.join(ideaDir, "workspace.xml");
   try {
     const content = await fs.readFile(workspaceXmlPath, "utf8");
-    const runManagerMatch =
-      /<component\b[^>]*name="RunManager"[^>]*>([\s\S]*?)<\/component>/.exec(content);
-    const slice = runManagerMatch ? runManagerMatch[1] : content;
-    for (const cfg of parseIdeaRunConfigsFromXml(slice, resolvedRoot, "idea-workspace")) {
-      if (!byName.has(cfg.name)) {
-        byName.set(cfg.name, cfg);
+    const fragment = extractRunManagerXmlFragment(content);
+    if (fragment) {
+      for (const cfg of parseIdeaRunConfigsFromXml(fragment, resolvedRoot, "idea-workspace")) {
+        if (!byName.has(cfg.name)) {
+          byName.set(cfg.name, cfg);
+        }
       }
     }
   } catch {

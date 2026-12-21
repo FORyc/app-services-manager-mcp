@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { DaemonServer } from "../src/daemon/server.js";
-import { DaemonClient } from "../src/daemon/client.js";
+import { DaemonClient, daemonNodeHeapArgs, DAEMON_MAX_OLD_SPACE_SIZE_MB } from "../src/daemon/client.js";
 import { checkPortListening, waitForPortIdle } from "../src/runtime/processScanner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -192,5 +192,21 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
       externalProc.kill("SIGTERM");
       await new Promise((r) => setTimeout(r, 200));
     }
+  });
+
+  it("caps the Daemon Node old-space at 128 MB", async () => {
+    expect(DAEMON_MAX_OLD_SPACE_SIZE_MB).toBe(128);
+    expect(daemonNodeHeapArgs()).toEqual(["--max-old-space-size=128"]);
+    const repoRoot = path.resolve(__dirname, "..");
+    const rust = await fs.readFile(
+      path.join(repoRoot, "desktop", "src-tauri", "src", "main.rs"),
+      "utf8"
+    );
+    expect(rust).toContain("--max-old-space-size=128");
+    const clientSrc = await fs.readFile(
+      path.join(repoRoot, "src", "daemon", "client.ts"),
+      "utf8"
+    );
+    expect(clientSrc).toContain("daemonNodeHeapArgs()");
   });
 });

@@ -126,11 +126,21 @@ async function refreshAll() {
 function renderStats() {
   const s = state.stats;
   if (!s) return;
-  document.getElementById("daemonPillText").textContent =
-    "Daemon · " + s.memoryRssMB.toFixed(1) + " MB";
+  const rss = s.memoryRssMB.toFixed(1);
+  const heap =
+    typeof s.heapUsedMB === "number" && Number.isFinite(s.heapUsedMB)
+      ? s.heapUsedMB.toFixed(1)
+      : "--";
+  document.getElementById("daemonPillText").textContent = "Daemon · " + rss + " MB";
   document.getElementById("daemonEndpoint").textContent = s.host + ":" + s.port;
   document.getElementById("kpiProjects").textContent = String(state.projects.length);
-  document.getElementById("kpiMem").textContent = s.memoryRssMB.toFixed(1) + " MB";
+  document.getElementById("kpiMem").textContent = rss + " MB";
+  const heapEl = document.getElementById("kpiMemHeap");
+  if (heapEl) heapEl.textContent = "heap " + heap + " MB";
+  const memCard = document.getElementById("kpiMemCard");
+  if (memCard) {
+    memCard.title = "RSS " + rss + " MB · heapUsed " + heap + " MB";
+  }
 
   const list = state.services;
   document.getElementById("kpiTotal").textContent = String(list.length);
