@@ -49,7 +49,7 @@
 - **安装升级自动换新 Daemon**：桌面壳启动时以 HTTP `GET /api/health` 判定就绪（必须 200 且非 `shuttingDown`，不再只看 TCP 端口）。若端口可连但返回 503、版本与当前安装包不一致或无法解析，则 `POST /api/shutdown`，最多约 5 秒等待端口释放，仍不退出则按 `~/.app-services-manager-mcp/daemon.json`（及 `state.json`）中的 PID 兜底终止，再拉起当前安装包自带的 `dist/cli.js`，并轮询直到 `/api/health` 返回 200。系统日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
 - **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 47891 Daemon、按 `daemon.json` / `state.json` PID 结束进程树、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并结束占用安装目录 `dist` / `_up_\_up_\dist` 的 `node.exe`；并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。钩子不得把 NSIS `$OUTDIR` 改到 `$PLUGINSDIR`。桌面包将 Daemon 资源映射为 `dist/`（不再打进 `_up_/_up_/dist`），且不含 `cli.d.ts` 等声明文件。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
-- **内存卡片透明展示**：KPI「Daemon 内存」主值显示进程 RSS，hover 与副标题补充实际 `heapUsedMB`。
+- **内存透明展示**：36px 状态条「内存」项显示 Daemon RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控。
 - **v0.4.0 界面瘦身**：侧栏 224px；设置收口为 5 个 Tab（通用 / 运行环境 / 外观 / 插件 / 版本）；顶栏 44px + 状态筛选胶囊；36px 状态条替代 6 张 KPI 卡；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高并含实时日志 / 异常堆栈 / 系统日志 / Agent 调用。
 - **冷启动 3 步引导**：未导入项目时展示「导入项目 → 接入 MCP → 检查环境并启动」。
@@ -64,7 +64,7 @@
 - **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.app-services-manager-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从磁盘恢复，重启后日志不丢失。
 - **Agent 调用审计日志**：每次 MCP 工具调用（全部 12 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。
 - **桌面 UI 与 Tauri 异常上报**：前端捕获 `window.error`、`unhandledrejection` 以及接口请求失败（非 2xx / 网络错误，带递归保护），Tauri 壳层把启动、Node 解析、Daemon 拉起失败等写入同一系统日志，统一通过 `POST /api/system-logs/report` 汇总。
-- **系统日志查看入口**：桌面端顶栏「系统日志」按钮（有 ERROR 时显示红色计数角标）打开「系统日志与 Agent 调用记录」面板，含「软件运行日志」（来源/级别/关键词筛选、展开堆栈与 Meta、实时更新）与「Agent 调用记录」（工具/状态筛选、耗时与统计）两个标签，支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
+- **系统日志查看入口**：状态条「系统日志」芯片（有 ERROR 时显示红色计数角标）切入底部日志抽屉的「系统日志 / Agent 调用记录」Tab，含来源/级别/关键词筛选、展开堆栈与 Meta、实时更新，以及 Agent 调用记录（工具/状态筛选、耗时与统计），支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
 
 ### 8. 项目运行环境依赖管理
 - **本地环境自动探测**：自动扫描本机 JDK（`JAVA_HOME`、`PATH`、SDKMAN、macOS/Linux/Windows 标准安装目录与托管目录）、Maven、Gradle、Node.js（`PATH`、nvm、fnm、Volta 与托管目录）以及 `npm`/`pnpm`/`yarn`/`bun`；自动提取 `pom.xml`/`build.gradle` 要求的 Java 版本与 `.nvmrc`/`package.json` 要求的 Node 版本和包管理器。
