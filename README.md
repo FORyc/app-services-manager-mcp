@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.3.6`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.3.7`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
@@ -46,7 +46,7 @@
 ### 5. 极低内存跨平台桌面端
 - **macOS / Windows / Linux 三端支持**：基于 Tauri v2 打包（macOS `.dmg` / `.app`、Windows `.exe` / `.msi`、Linux `.deb` / `.rpm` / `.AppImage`），亦可通过 `asm-mcp ui` 独立窗口启动。
 - **安装升级自动换新 Daemon**：桌面壳启动时若端口已有 Daemon，会 `GET /api/health` 比对 `version` 与当前安装包版本；不一致或无法解析则 `POST /api/shutdown`，最多约 5 秒等待端口释放，仍不退出则按 `~/.app-services-manager-mcp/daemon.json`（及 `state.json`）中的 PID 兜底终止，再拉起当前安装包自带的 `dist/cli.js`。系统日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
-- **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 Daemon、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
+- **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 47891 Daemon、按 `daemon.json` / `state.json` PID 结束进程树、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并结束占用安装目录 `dist` / `_up_\_up_\dist` 的 `node.exe`；并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。钩子不得把 NSIS `$OUTDIR` 改到 `$PLUGINSDIR`。桌面包将 Daemon 资源映射为 `dist/`（不再打进 `_up_/_up_/dist`），且不含 `cli.d.ts` 等声明文件。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
 - **内存卡片透明展示**：KPI「Daemon 内存」主值显示进程 RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控、一键复制 MCP 配置。

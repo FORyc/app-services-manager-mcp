@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-21
+
+### Fixed
+- **Windows NSIS 覆盖安装写 dist 失败**：v0.3.6 安装时报 `Error opening file for writing: ...\Temp\nssXXXX.tmp\_up_\_up_\dist\cli.d.ts`。根因有两层：① `NSIS_HOOK_PREINSTALL` 使用 `SetOutPath $PLUGINSDIR` 后未恢复 `$INSTDIR`，Tauri 随后 `File /oname=_up_\_up_\dist\...` 写到临时目录且父目录未创建；② 旧 Daemon 以独立 `node.exe` 占用已安装的 `dist`（关闭桌面壳不会带走它），覆盖 `cli.js` 等文件会被锁。安装解包前现在会 `POST /api/shutdown`、结束 47891 端口占用进程、`daemon.json`/`state.json` PID 进程树、桌面壳，以及命令行命中本产品 `dist\cli.js` / `_up_\_up_\dist` 的 `node.exe`，并等待文件解锁。钩子改为 `File /oname=$PLUGINSDIR\preinstall.ps1`，结束时 `SetOutPath $INSTDIR`。
+- **安装包资源路径与多余声明文件**：`bundle.resources` 从 `../../dist`（Tauri 会打成 `_up_/_up_/dist`）改为打包 `bundled-dist` → `dist/`；`prepare-desktop-resources.mjs` 排除 `*.d.ts` 与 `*.js.map`（运行时不需要 `cli.d.ts`）。
+
 ## [0.3.6] - 2026-12-21
 
 ### Fixed
