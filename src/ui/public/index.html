@@ -263,6 +263,14 @@
           <button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>
         </div>
 
+        <div class="import-row">
+          <label class="alias-label" for="verTokenInput">GitHub Token</label>
+          <input type="password" id="verTokenInput" class="input flex-1 mono" placeholder="私有仓库需要（不会回显已保存的 Token）" autocomplete="off" />
+          <button class="btn btn-secondary" id="btnSaveToken">保存 Token</button>
+          <button class="btn btn-ghost" id="btnClearToken">清除</button>
+        </div>
+        <div class="meta-line" id="verTokenStatus">未配置 Token</div>
+
         <div class="version-notes hidden" id="verReleaseNotes"></div>
 
         <div class="version-actions">

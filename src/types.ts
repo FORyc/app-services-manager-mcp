@@ -599,6 +599,8 @@ export interface VersionInfo {
   checkedAt: string | null;
   checkStatus: "ok" | "unconfigured" | "offline" | "error";
   errorMessage?: string;
+  /** Whether a GitHub token is configured. Never expose the token itself. */
+  hasToken: boolean;
 }
 
 // ---------------------------------------------------------------------------

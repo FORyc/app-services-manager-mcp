@@ -49,7 +49,7 @@ import {
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.3.4";
+export const DAEMON_VERSION = "0.3.5";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -547,6 +547,7 @@ export class DaemonServer {
         const body = await readJsonBody<{
           stopDaemonOnUiClose?: unknown;
           updateRepo?: unknown;
+          githubToken?: unknown;
           queueConcurrency?: unknown;
           queueMaxSize?: unknown;
         }>(req);
@@ -560,6 +561,14 @@ export class DaemonServer {
           typeof body.updateRepo !== "string"
         ) {
           sendJson(res, 400, { error: "updateRepo must be a string or null" });
+          return;
+        }
+        if (
+          body.githubToken !== undefined &&
+          body.githubToken !== null &&
+          typeof body.githubToken !== "string"
+        ) {
+          sendJson(res, 400, { error: "githubToken must be a string or null" });
           return;
         }
         if (
@@ -579,11 +588,15 @@ export class DaemonServer {
         const patch: SettingsPatch = {};
         if (typeof body.stopDaemonOnUiClose === "boolean") patch.stopDaemonOnUiClose = body.stopDaemonOnUiClose;
         if (body.updateRepo !== undefined) patch.updateRepo = body.updateRepo as string | null;
+        if (body.githubToken !== undefined) patch.githubToken = body.githubToken as string | null;
         if (typeof body.queueConcurrency === "number") patch.queueConcurrency = body.queueConcurrency;
         if (typeof body.queueMaxSize === "number") patch.queueMaxSize = body.queueMaxSize;
         const updated = toPublicSettings(await updateSettingsFile(this.stateDir, patch));
         if (patch.updateRepo !== undefined) {
           await this.versionManager.setUpdateRepo(patch.updateRepo ?? null);
+        }
+        if (patch.githubToken !== undefined) {
+          await this.versionManager.setGithubToken(patch.githubToken ?? null);
         }
         if (patch.queueConcurrency !== undefined || patch.queueMaxSize !== undefined) {
           this.taskQueue.configure({
@@ -596,6 +609,7 @@ export class DaemonServer {
           stopDaemonOnUiClose: updated.stopDaemonOnUiClose,
           queueConcurrency: updated.queueConcurrency,
           queueMaxSize: updated.queueMaxSize,
+          hasGithubToken: updated.hasGithubToken,
         });
         sendJson(res, 200, updated);
         return;
@@ -663,6 +677,26 @@ export class DaemonServer {
         const repo = await this.versionManager.setUpdateRepo(body.repo ?? null);
         const info = await this.versionManager.getVersionInfo({ forceCheck: Boolean(repo) });
         sendJson(res, 200, { updateRepo: repo, version: info });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/version/token") {
+        const body = await readJsonBody<{ token?: string | null }>(req);
+        if (body.token !== undefined && body.token !== null && typeof body.token !== "string") {
+          sendJson(res, 400, { error: "token must be a string or null" });
+          return;
+        }
+        const hasToken = await this.versionManager.setGithubToken(body.token ?? null);
+        this.systemLogger.info(
+          "daemon",
+          hasToken ? "version.token_saved" : "version.token_cleared",
+          hasToken ? "GitHub token saved for private Release checks" : "GitHub token cleared"
+        );
+        const info = await this.versionManager.getVersionInfo({
+          forceCheck: hasToken,
+          skipRemote: !hasToken,
+        });
+        sendJson(res, 200, { hasToken, version: info });
         return;
       }
 

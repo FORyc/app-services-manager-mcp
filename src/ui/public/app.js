@@ -771,6 +771,13 @@ function renderVersionInfo(info) {
     document.getElementById("verRepoInput").value = info.updateRepo;
   }
 
+  const tokenStatus = document.getElementById("verTokenStatus");
+  if (tokenStatus) {
+    tokenStatus.textContent = info.hasToken
+      ? "已配置 GitHub Token（接口只返回 hasToken，不会回显明文）"
+      : "未配置 Token（公开仓库可留空；私有仓库请保存 Token）";
+  }
+
   const badge = document.getElementById("updateBadge");
   const box = document.getElementById("verStatusBox");
   const btnDl = document.getElementById("btnOpenRelease");
@@ -1205,6 +1212,40 @@ document.getElementById("btnSaveRepo").addEventListener("click", async () => {
     showToast(repo ? "已保存更新仓库并完成检查" : "已清除更新仓库");
   } catch (e) {
     showToast("保存失败: " + e.message, 4000);
+  }
+});
+document.getElementById("btnSaveToken").addEventListener("click", async () => {
+  const input = document.getElementById("verTokenInput");
+  const token = input.value.trim();
+  if (!token) {
+    showToast("请输入 GitHub Token 后再保存", 3000);
+    return;
+  }
+  try {
+    const res = await api("/api/version/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    input.value = "";
+    if (res.version) renderVersionInfo(res.version);
+    showToast("已保存 GitHub Token");
+  } catch (e) {
+    showToast("保存 Token 失败: " + e.message, 4000);
+  }
+});
+document.getElementById("btnClearToken").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/version/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: null }),
+    });
+    document.getElementById("verTokenInput").value = "";
+    if (res.version) renderVersionInfo(res.version);
+    showToast("已清除 GitHub Token");
+  } catch (e) {
+    showToast("清除 Token 失败: " + e.message, 4000);
   }
 });
 
@@ -2766,9 +2807,9 @@ async function loadQueueSnapshot() {
                   );
                 })
                 .join("") +
-              '<div style="display:flex;justify-content:flex-end;"><button class="btn btn-xs btn-secondary" data-save-plugin-cfg="' +
+              '<div class="plugin-config-row plugin-config-save"><div></div><div><button class="btn btn-xs btn-secondary" data-save-plugin-cfg="' +
               esc(pl.id) +
-              '">保存配置</button></div></div>'
+              '">保存配置</button></div></div></div>'
             : "";
 
         return (

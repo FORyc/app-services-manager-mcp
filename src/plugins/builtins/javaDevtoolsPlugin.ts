@@ -1,9 +1,10 @@
+import { APP_VERSION } from "../../runtime/appVersion.js";
 import type { AppPlugin } from "../types.js";
 
 export const javaDevtoolsBuiltinPlugin: AppPlugin = {
   id: "builtin-java-devtools",
   name: "Java Debug / 快速编译 / HotSwap",
-  version: "0.2.0",
+  version: APP_VERSION,
   description: "按需附着 Arthas MCP 调试代理、Maven/Gradle 混合快速增量编译与 JDWP/Arthas 双路径标准热发布（零常驻内存）。",
   category: "devtools",
   builtin: true,

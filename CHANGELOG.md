@@ -5,8 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-21
+
 ### Added
-- **Daemon 低内存占用优化**：
+- **安装与启动时自动换新 Daemon**：桌面壳 `ensure_daemon_running()` 在端口可达时 `GET /api/health` 比对版本；不一致或无法解析则 `POST /api/shutdown`，轮询最多约 5 秒，仍不退出则按 `daemon.json` / `state.json` 的 PID 兜底终止，再拉起当前安装包自带 `dist/cli.js`。日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
+- **Windows NSIS 安装前停 Daemon / 卸旧版**：`NSIS_HOOK_PREINSTALL` 优雅停止 Daemon、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并对 App Services Manager MCP / Spring Boot MCP 卸载项执行 `/S` 静默卸载；**不删除** `%USERPROFILE%\.app-services-manager-mcp`。固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`。
+- **私有仓库 GitHub Token 检查更新**：Token 优先级 `settings.json githubToken` → `APP_SERVICES_MCP_GITHUB_TOKEN` → `GITHUB_TOKEN`，带 `Authorization: Bearer`。API/日志只返回 `hasToken`。新增 `POST /api/version/token` 持久化或清除 Token。无 Token 且 GitHub 404 提示改为说明仓库可能未发 Release 或为私有仓库。`updateAvailable` 时左下角版本号旁显示升级徽标。
+- **java -cp 首次未编译自动补编译**：启动前检查 `target/classes` 与 `mainClass` 对应 `.class`，缺失则自动编译该模块（尊重 `-s settings.xml` / `-Dmaven.repo.local`），失败返回明确错误。
+- **导入/移除刷新缓存**：`importProject()` 在 `listServices` 前删除 `discoveryCache`；`unregisterProject()` 同步清理 `discoveryCache` 与 FastCompiler classpath 磁盘缓存。
+- **插件配置表单样式**：输入框 100% 宽度、数字框约 104px、表单间距 12px，保存按钮右边缘与启用开关齐平。
+- **内置插件版本跟随主版本**：`src/plugins/builtins/*.ts` 不再硬编码 `0.2.0`，统一使用 `APP_VERSION`（`scripts/sync-version.mjs` 同步 fallback）。
+
+### Fixed
+- **Node 预检兼容扁平安装目录**：`nodeHome` 下无 `bin/node` 时回退已探测到的 `nodeBin`（nvm-windows 等布局）。
+- **Daemon 低内存占用优化**（随 0.3.4 之后合入 main，本版本一并发布）：
   - Java 扫描剪枝：IDEA Run Config 已有 `mainClass` 时跳过源码扫描；否则 `findSpringBootMainClass()` 优先 `*Application` / `*Bootstrap` / `*Main` / `*Starter` 浅层查找。
   - `.idea/workspace.xml` 仅截取 `<component name="RunManager">` 片段再解析。
   - 桌面端与 CLI 拉起 Daemon 的 Node 进程增加 `--max-old-space-size=128`；UI 内存卡片 hover/副标题展示 `heapUsedMB`。

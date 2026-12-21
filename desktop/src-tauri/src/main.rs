@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
@@ -561,9 +561,178 @@ fn stop_daemon_on_ui_close_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Minimal JSON string lookup for a key (no external crates).
+fn json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = raw.find(&needle)?;
+    let rest = raw[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            '"' => return Some(out),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Minimal JSON unsigned integer lookup for a key (no external crates).
+fn json_u32_field(raw: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{}\"", key);
+    let idx = raw.find(&needle)?;
+    let rest = raw[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if num.is_empty() {
+        return None;
+    }
+    num.parse().ok()
+}
+
+fn http_request_daemon(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> Option<(u16, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let req = if body.is_empty() && method.eq_ignore_ascii_case("GET") {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            method, path, port
+        )
+    } else {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method, path, port, body.len(), body
+        )
+    };
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    if buf.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())?;
+    let body = if let Some(idx) = text.find("\r\n\r\n") {
+        text[idx + 4..].to_string()
+    } else if let Some(idx) = text.find("\n\n") {
+        text[idx + 2..].to_string()
+    } else {
+        String::new()
+    };
+    Some((status, body))
+}
+
+/// GET /api/health and return the Daemon `version` field when present.
+fn get_daemon_health_version(port: u16) -> Option<String> {
+    let (status, body) = http_request_daemon(
+        port,
+        "GET",
+        "/api/health",
+        "",
+        Duration::from_millis(800),
+    )?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let version = json_string_field(&body, "version")?.trim().to_string();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version)
+    }
+}
+
+/// Read Daemon PID from daemon.json (current) or state.json (legacy / task alias).
+fn read_daemon_pid_from_state() -> Option<u32> {
+    let dir = state_dir();
+    let self_pid = std::process::id();
+    for name in ["daemon.json", "state.json"] {
+        let raw = match std::fs::read_to_string(dir.join(name)) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if let Some(pid) = json_u32_field(&raw, "pid") {
+            if pid > 0 && pid != self_pid {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn kill_pid(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        return cmd.status().map(|s| s.success()).unwrap_or(false);
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        thread::sleep(Duration::from_millis(200));
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        true
+    }
+}
+
+/// Ask the existing Daemon to exit so this shell can spawn the bundled CLI.
+/// POST /api/shutdown, wait up to ~5s for the port to free, then kill PID from state files.
+fn replace_outdated_daemon(port: u16) -> bool {
+    let _ = post_to_daemon_checked(port, "/api/shutdown", "{}", Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && is_daemon_reachable(port) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !is_daemon_reachable(port) {
+        return true;
+    }
+    if let Some(pid) = read_daemon_pid_from_state() {
+        let _ = kill_pid(pid);
+        let extra = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < extra && is_daemon_reachable(port) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    !is_daemon_reachable(port)
+}
+
 /// POST to the Daemon and return true when it answers with a 2xx status.
 fn post_to_daemon_checked(port: u16, path: &str, body: &str, timeout: Duration) -> bool {
-    use std::io::Read;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
@@ -790,16 +959,47 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
     let _ = std::fs::create_dir_all(&log_dir);
     let bootstrap_log = log_dir.join("daemon-bootstrap.log");
 
+    let expected_version = env!("CARGO_PKG_VERSION");
+    let mut upgraded_from: Option<String> = None;
     if is_daemon_reachable(port) {
-        tauri_log("INFO", "tauri.daemon_already_running", "Daemon already reachable", None);
-        return DaemonStartResult {
-            ok: true,
-            node_bin: String::new(),
-            cli_script: String::new(),
-            bootstrap_log,
-            error: None,
-            stderr_tail: String::new(),
-        };
+        match get_daemon_health_version(port) {
+            Some(running) if running == expected_version => {
+                tauri_log(
+                    "INFO",
+                    "tauri.daemon_already_running",
+                    "Daemon already reachable",
+                    Some(&format!(
+                        "{{\"version\":\"{}\",\"port\":{}}}",
+                        json_escape(&running),
+                        port
+                    )),
+                );
+                return DaemonStartResult {
+                    ok: true,
+                    node_bin: String::new(),
+                    cli_script: String::new(),
+                    bootstrap_log,
+                    error: None,
+                    stderr_tail: String::new(),
+                };
+            }
+            running => {
+                let from_version = running.unwrap_or_else(|| "unknown".to_string());
+                tauri_log(
+                    "INFO",
+                    "tauri.daemon_version_mismatch",
+                    "Reachable Daemon version differs from this desktop shell; replacing it",
+                    Some(&format!(
+                        "{{\"fromVersion\":\"{}\",\"toVersion\":\"{}\",\"port\":{}}}",
+                        json_escape(&from_version),
+                        json_escape(expected_version),
+                        port
+                    )),
+                );
+                let _ = replace_outdated_daemon(port);
+                upgraded_from = Some(from_version);
+            }
+        }
     }
 
     let node_bin = normalize_path_for_node(resolve_node_binary());
@@ -916,10 +1116,27 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
         }
     }
 
+    let log_upgraded = || {
+        if let Some(from_version) = upgraded_from.as_deref() {
+            tauri_log(
+                "INFO",
+                "tauri.daemon_upgraded",
+                "Replaced outdated Daemon with the bundled CLI",
+                Some(&format!(
+                    "{{\"fromVersion\":\"{}\",\"toVersion\":\"{}\",\"port\":{}}}",
+                    json_escape(from_version),
+                    json_escape(expected_version),
+                    port
+                )),
+            );
+        }
+    };
+
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         if is_daemon_reachable(port) {
             tauri_log("INFO", "tauri.daemon_ready", "Daemon became reachable after spawn", None);
+            log_upgraded();
             return DaemonStartResult {
                 ok: true,
                 node_bin: node_str,
@@ -936,6 +1153,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
             .and_then(|mut slot| slot.as_mut().and_then(|c| c.try_wait().ok().flatten()));
         if let Some(status) = exited {
             if is_daemon_reachable(port) {
+                log_upgraded();
                 return DaemonStartResult {
                     ok: true,
                     node_bin: node_str,

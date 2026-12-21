@@ -1364,6 +1364,10 @@ export class EnvManager {
         nodeBin = path.join(binDir, nodeExe);
         if (await pathExists(nodeBin)) {
           prependBins.push(binDir);
+        } else if (autoMatchedNode?.nodeBin && (await pathExists(autoMatchedNode.nodeBin))) {
+          // nodeHome may be a flat layout (nvm-windows or wrapper dirs) without bin/
+          nodeBin = autoMatchedNode.nodeBin;
+          prependBins.push(path.dirname(nodeBin));
         } else if (!service.command) {
           preflightErrors.push(
             `指定的 Node.js 路径无效 (${nodeHome})：找不到 ${nodeBin}。请在「运行环境」重新选择 Node 版本。`,

@@ -70,6 +70,7 @@ describe("UI close / stop Daemon setting", () => {
       updateRepo: "owner/repo",
       queueConcurrency: 2,
       queueMaxSize: 32,
+      hasGithubToken: false,
     });
 
     const res = await fetch(base + "/api/settings", {
@@ -83,6 +84,7 @@ describe("UI close / stop Daemon setting", () => {
       updateRepo: "owner/repo",
       queueConcurrency: 2,
       queueMaxSize: 32,
+      hasGithubToken: false,
     });
 
     const onDisk = await readSettings(stateDir);

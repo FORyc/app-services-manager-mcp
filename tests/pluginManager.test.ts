@@ -1,6 +1,7 @@
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { LanguageAdapterRegistry } from "../src/languages/registry.js";
 import type { LanguageAdapter } from "../src/languages/types.js";
@@ -10,6 +11,8 @@ import type { AppPlugin } from "../src/plugins/types.js";
 import { DaemonServer } from "../src/daemon/server.js";
 import { DaemonClient } from "../src/daemon/client.js";
 import { createSpringMcpServer } from "../src/mcp/server.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const tmpDirs: string[] = [];
 
@@ -68,6 +71,12 @@ describe("Plugin Architecture (PluginManager & Built-in Plugins)", () => {
     expect(Boolean(languageRegistry.get("java"))).toBe(true);
     expect(Boolean(languageRegistry.get("frontend"))).toBe(true);
     expect(pm.getDebugProviders().some((d) => d.id === "java-arthas-jdwp")).toBe(true);
+    const rootPkg = JSON.parse(
+      await fsp.readFile(path.resolve(__dirname, "..", "package.json"), "utf8")
+    ) as { version: string };
+    expect(pm.get("builtin-java")?.version).toBe(rootPkg.version);
+    expect(pm.get("builtin-frontend")?.version).toBe(rootPkg.version);
+    expect(pm.get("builtin-java-devtools")?.version).toBe(rootPkg.version);
 
     // Disable builtin-frontend -> unregisters 'frontend' from LanguageAdapterRegistry
     const disabled = await pm.disable("builtin-frontend");

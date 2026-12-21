@@ -746,6 +746,35 @@ export class FastCompiler {
       : classesDir;
   }
 
+  /** Drop on-disk Maven classpath cache entries belonging to a project (used on unregister). */
+  public async clearClasspathCacheForProject(projectRoot: string): Promise<number> {
+    const cacheDir = path.join(this.stateDir, "cache", "classpath");
+    const root = path.resolve(projectRoot);
+    let names: string[] = [];
+    try {
+      names = await fsp.readdir(cacheDir);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const full = path.join(cacheDir, name);
+      try {
+        const raw = await fsp.readFile(full, "utf8");
+        const parsed = JSON.parse(raw) as { pomPath?: string };
+        const pom = typeof parsed.pomPath === "string" ? path.resolve(parsed.pomPath) : "";
+        if (pom === root || pom.startsWith(root + path.sep)) {
+          await fsp.unlink(full);
+          removed++;
+        }
+      } catch {
+        // ignore unreadable cache files
+      }
+    }
+    return removed;
+  }
+
   private async refreshMavenClasspathCache(
     service: DiscoveredService,
     moduleDir: string,

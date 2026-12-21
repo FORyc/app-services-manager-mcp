@@ -1,4 +1,5 @@
 import { getAppEnv } from "./appPaths.js";
+import { APP_VERSION } from "./appVersion.js";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -91,12 +92,12 @@ function readPackageMetadata(): { version: string; repo: string | null } {
           repo = repoRaw.trim();
         }
       }
-      if (pkg.version) return { version: pkg.version, repo };
+      if (pkg.version) return { version: pkg.version, repo: repo ?? null };
     } catch {
       // try next
     }
   }
-  return { version: "0.3.4", repo: null };
+  return { version: APP_VERSION, repo: null };
 }
 
 /** Default GitHub repository used for update checks when none is configured. */
@@ -115,6 +116,7 @@ export function normalizeGitHubRepo(input: string | undefined | null): string | 
 
 interface SettingsFile {
   updateRepo?: string;
+  githubToken?: string;
 }
 
 export class VersionManager {
@@ -123,6 +125,8 @@ export class VersionManager {
   private readonly currentVersion: string;
   private readonly pkgRepo: string | null;
   private configuredRepo: string | null = null;
+  private configuredToken: string | null = null;
+  private settingsLoaded = false;
   private cache: { expiresAt: number; info: VersionInfo } | null = null;
 
   constructor(options: { stateDir: string; persistSettings?: boolean; currentVersion?: string }) {
@@ -138,6 +142,8 @@ export class VersionManager {
   }
 
   private async loadSettings(): Promise<void> {
+    if (this.settingsLoaded) return;
+    this.settingsLoaded = true;
     if (!this.persistSettings) return;
     try {
       const raw = await fsp.readFile(this.settingsPath, "utf8");
@@ -145,37 +151,76 @@ export class VersionManager {
       if (parsed?.updateRepo) {
         this.configuredRepo = normalizeGitHubRepo(parsed.updateRepo);
       }
+      if (typeof parsed?.githubToken === "string" && parsed.githubToken.trim()) {
+        this.configuredToken = parsed.githubToken.trim();
+      }
     } catch {
       // ignore
     }
   }
 
+  private async persistSettingsPatch(patch: {
+    updateRepo?: string | null;
+    githubToken?: string | null;
+  }): Promise<void> {
+    if (!this.persistSettings) return;
+    await fsp.mkdir(path.dirname(this.settingsPath), { recursive: true });
+    let existing: Record<string, unknown> = {};
+    try {
+      const raw = await fsp.readFile(this.settingsPath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore
+    }
+    const payload: Record<string, unknown> = { ...existing };
+    if (patch.updateRepo !== undefined) {
+      if (patch.updateRepo) payload.updateRepo = patch.updateRepo;
+      else delete payload.updateRepo;
+    }
+    if (patch.githubToken !== undefined) {
+      if (patch.githubToken) payload.githubToken = patch.githubToken;
+      else delete payload.githubToken;
+    }
+    await fsp.writeFile(this.settingsPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  }
+
+  /**
+   * Token priority: settings.json githubToken -> APP_SERVICES_MCP_GITHUB_TOKEN -> GITHUB_TOKEN.
+   * Never log or return the raw token.
+   */
+  public resolveGithubToken(): string | null {
+    const fromSettings = this.configuredToken?.trim();
+    if (fromSettings) return fromSettings;
+    const fromApp = getAppEnv("GITHUB_TOKEN")?.trim();
+    if (fromApp) return fromApp;
+    const fromGh = process.env.GITHUB_TOKEN?.trim();
+    if (fromGh) return fromGh;
+    return null;
+  }
+
+  public hasGithubToken(): boolean {
+    return Boolean(this.resolveGithubToken());
+  }
+
   public async setUpdateRepo(repoInput: string | null): Promise<string | null> {
+    await this.loadSettings();
     const normalized = normalizeGitHubRepo(repoInput);
     this.configuredRepo = normalized;
     this.cache = null;
-    if (this.persistSettings) {
-      await fsp.mkdir(path.dirname(this.settingsPath), { recursive: true });
-      // Preserve unrelated settings (e.g. stopDaemonOnUiClose) already stored in settings.json.
-      let existing: Record<string, unknown> = {};
-      try {
-        const raw = await fsp.readFile(this.settingsPath, "utf8");
-        const parsed = JSON.parse(raw) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          existing = parsed as Record<string, unknown>;
-        }
-      } catch {
-        // ignore
-      }
-      const payload: Record<string, unknown> = { ...existing };
-      if (normalized) {
-        payload.updateRepo = normalized;
-      } else {
-        delete payload.updateRepo;
-      }
-      await fsp.writeFile(this.settingsPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
-    }
+    await this.persistSettingsPatch({ updateRepo: normalized });
     return normalized;
+  }
+
+  public async setGithubToken(tokenInput: string | null): Promise<boolean> {
+    await this.loadSettings();
+    const token = tokenInput?.trim() ? tokenInput.trim() : null;
+    this.configuredToken = token;
+    this.cache = null;
+    await this.persistSettingsPatch({ githubToken: token });
+    return Boolean(token);
   }
 
   private async resolveRepo(): Promise<string | null> {
@@ -195,13 +240,16 @@ export class VersionManager {
   public async getVersionInfo(options?: {
     forceCheck?: boolean;
     fetchImpl?: typeof fetch;
+    skipRemote?: boolean;
   }): Promise<VersionInfo> {
     const now = Date.now();
-    if (!options?.forceCheck && this.cache && this.cache.expiresAt > now) {
+    if (!options?.forceCheck && !options?.skipRemote && this.cache && this.cache.expiresAt > now) {
       return this.cache.info;
     }
 
+    await this.loadSettings();
     const repo = await this.resolveRepo();
+    const token = this.resolveGithubToken();
     const base: VersionInfo = {
       currentVersion: this.currentVersion,
       nodeVersion: process.version,
@@ -214,28 +262,42 @@ export class VersionManager {
       releaseNotes: null,
       checkedAt: new Date().toISOString(),
       checkStatus: "unconfigured",
+      hasToken: Boolean(token),
     };
 
     if (!repo) {
       this.cache = { expiresAt: now + CACHE_TTL_MS, info: base };
       return base;
     }
+    if (options?.skipRemote) {
+      return { ...base, checkStatus: "ok" };
+    }
 
     const fetchFn = options?.fetchImpl ?? fetch;
     try {
+      const headers: Record<string, string> = {
+        accept: "application/vnd.github+json",
+        "user-agent": `app-services-manager-mcp/${this.currentVersion}`,
+      };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
       const res = await fetchFn(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: {
-          accept: "application/vnd.github+json",
-          "user-agent": `app-services-manager-mcp/${this.currentVersion}`,
-        },
+        headers,
         signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
       });
 
       if (!res.ok) {
+        let errorMessage = `GitHub API HTTP ${res.status}`;
+        if (res.status === 404) {
+          errorMessage = token
+            ? "未获取到 Release：仓库可能尚未发布 Release，或 Token 无权访问该仓库"
+            : "未获取到 Release：仓库可能尚未发布 Release，或该仓库为私有仓库（请配置 GitHub Token）";
+        }
         const errInfo: VersionInfo = {
           ...base,
           checkStatus: res.status === 404 ? "ok" : "error",
-          errorMessage: res.status === 404 ? "仓库尚未发布任何 GitHub Release" : `GitHub API HTTP ${res.status}`,
+          errorMessage,
         };
         this.cache = { expiresAt: now + CACHE_TTL_MS, info: errInfo };
         return errInfo;
