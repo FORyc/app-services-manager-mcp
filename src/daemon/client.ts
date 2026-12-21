@@ -39,6 +39,13 @@ export interface DaemonClientOptions {
   autoStart?: boolean;
 }
 
+/** V8 old-space cap (MB) for the long-lived Daemon Node process. */
+export const DAEMON_MAX_OLD_SPACE_SIZE_MB = 128;
+
+export function daemonNodeHeapArgs(): string[] {
+  return [`--max-old-space-size=${DAEMON_MAX_OLD_SPACE_SIZE_MB}`];
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -139,10 +146,10 @@ export class DaemonClient {
 
     try {
       await fs.access(cliJs);
-      args = [cliJs, "daemon", "--port", String(this.port)];
+      args = [...daemonNodeHeapArgs(), cliJs, "daemon", "--port", String(this.port)];
     } catch {
       // Running from tsx / source during development
-      args = ["--import", "tsx", cliTs, "daemon", "--port", String(this.port)];
+      args = [...daemonNodeHeapArgs(), "--import", "tsx", cliTs, "daemon", "--port", String(this.port)];
     }
 
     const child = spawn(command, args, {

@@ -820,6 +820,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
     }
     let mut cmd = if let Some(cli) = cli_script.clone() {
         let mut c = Command::new(&node_bin);
+        c.arg("--max-old-space-size=128");
         c.arg(&cli).arg("daemon").arg("--port").arg(port.to_string());
         if let Some(parent) = cli.parent() {
             c.current_dir(parent);
@@ -832,6 +833,14 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
             .unwrap_or_else(|| PathBuf::from(if cfg!(target_os = "windows") { "asm-mcp.cmd" } else { "asm-mcp" }));
         let mut c = Command::new(bin);
         c.arg("daemon").arg("--port").arg(port.to_string());
+        let mut node_options = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        if !node_options.contains("max-old-space-size") {
+            if !node_options.is_empty() {
+                node_options.push(' ');
+            }
+            node_options.push_str("--max-old-space-size=128");
+            c.env("NODE_OPTIONS", node_options);
+        }
         c
     };
 

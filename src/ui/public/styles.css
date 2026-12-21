@@ -314,6 +314,13 @@ html, body {
 .kpi-red .kpi-value { color: var(--red); }
 .kpi-cyan .kpi-value { color: var(--cyan); font-size: 18px; }
 
+.kpi-sub {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
 /* Services Panel */
 .services-panel {
   flex: 1;

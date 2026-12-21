@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
-import { discoverServices } from "../src/discovery/scanner.js";
+import { discoverServices, findSpringBootMainClass } from "../src/discovery/scanner.js";
 import { resolvePlaceholder } from "../src/discovery/configParser.js";
 import { loadProjectConfig } from "../src/discovery/projectConfig.js";
 
@@ -251,5 +251,72 @@ class GatewayApp`
     const broken = 'services:\n  win-svc:\n    command: ["' + winNode + '", "' + winScript + '"]\n';
     await fs.writeFile(path.join(root, ".spring-mcp.yaml"), broken, "utf8");
     await expect(loadProjectConfig(root)).rejects.toThrow(/escape sequence/i);
+  });
+
+  it("findSpringBootMainClass prefers shallow *Application over deeper *Main and business sources", async () => {
+    const root = await makeTempDir("spring-mcp-mainclass-heuristic-");
+    await writeFixture(
+      root,
+      "src/main/java/com/example/order/web/OrderController.java",
+      `package com.example.order.web;
+@SpringBootApplication
+public class OrderController {}`
+    );
+    await writeFixture(
+      root,
+      "src/main/java/com/example/order/OrderMain.java",
+      `package com.example.order;
+@SpringBootApplication
+public class OrderMain {}`
+    );
+    await writeFixture(
+      root,
+      "src/main/java/OrderApplication.java",
+      `package com.example;
+@SpringBootApplication
+public class OrderApplication {}`
+    );
+
+    const found = await findSpringBootMainClass(root);
+    expect(found).toBe("com.example.OrderApplication");
+  });
+
+  it("skips source scan when IDEA Run Config already provides mainClass for the module", async () => {
+    const root = await makeTempDir("spring-mcp-skip-java-scan-");
+    await writeFixture(
+      root,
+      "pom.xml",
+      `<project>
+  <artifactId>order-service</artifactId>
+  <build><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build>
+</project>`
+    );
+    await writeFixture(
+      root,
+      "src/main/java/com/example/order/web/HiddenApplication.java",
+      `package com.example.order.web;
+@SpringBootApplication
+public class HiddenApplication {}`
+    );
+    await writeFixture(
+      root,
+      "src/main/resources/application.yml",
+      "spring:\n  application:\n    name: order-service\nserver:\n  port: 8081\n"
+    );
+    await writeFixture(
+      root,
+      ".idea/runConfigurations/OrderApp.xml",
+      `<component name="ProjectRunConfigurationManager">
+  <configuration name="OrderApp" type="SpringBootApplicationConfigurationType">
+    <module name="order-service" />
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.example.order.OfficialApplication" />
+  </configuration>
+</component>`
+    );
+
+    const res = await discoverServices(root);
+    expect(res.services).toHaveLength(1);
+    expect(res.services[0].mainClass).toBe("com.example.order.OfficialApplication");
+    expect(res.services[0].configSource).toBe("idea");
   });
 });

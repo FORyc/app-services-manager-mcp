@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Daemon 低内存占用优化**：
+  - Java 扫描剪枝：IDEA Run Config 已有 `mainClass` 时跳过源码扫描；否则 `findSpringBootMainClass()` 优先 `*Application` / `*Bootstrap` / `*Main` / `*Starter` 浅层查找。
+  - `.idea/workspace.xml` 仅截取 `<component name="RunManager">` 片段再解析。
+  - 桌面端与 CLI 拉起 Daemon 的 Node 进程增加 `--max-old-space-size=128`；UI 内存卡片 hover/副标题展示 `heapUsedMB`。
+
 ## [0.3.4] - 2026-12-20
 
 ### Added

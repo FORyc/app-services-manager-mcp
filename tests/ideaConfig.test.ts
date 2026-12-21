@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
 import {
+  extractRunManagerXmlFragment,
   loadIdeaRunConfigs,
   parseIdeaRunConfigsFromXml,
   tokenizeArgs,
@@ -358,5 +359,54 @@ server:
       "idea-workspace"
     );
     expect(fallback[0].shortenCommandLine).toBe("MANIFEST");
+  });
+
+  it("extracts only the RunManager component from a large workspace.xml", async () => {
+    const padding = `<component name="ChangeListManager">${"x".repeat(200_000)}</component>`;
+    const outside = `<configuration name="ShouldIgnore" type="SpringBootApplicationConfigurationType">
+      <option name="SPRING_BOOT_MAIN_CLASS" value="com.demo.Ignored" />
+    </configuration>`;
+    const xml = `<project version="4">
+  ${padding}
+  <component name="RunManager">
+    <configuration name="KeepMe" type="SpringBootApplicationConfigurationType">
+      <option name="SPRING_BOOT_MAIN_CLASS" value="com.demo.Keep" />
+    </configuration>
+  </component>
+  ${outside}
+  ${padding}
+</project>`;
+
+    const fragment = extractRunManagerXmlFragment(xml);
+    expect(fragment).toBeDefined();
+    expect(fragment).toContain('name="RunManager"');
+    expect(fragment).toContain("KeepMe");
+    expect(fragment).not.toContain("ChangeListManager");
+    expect(fragment).not.toContain("ShouldIgnore");
+
+    const parsed = parseIdeaRunConfigsFromXml(fragment!, "/proj", "idea-workspace");
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].name).toBe("KeepMe");
+    expect(parsed[0].mainClass).toBe("com.demo.Keep");
+
+    const rootDir = await makeTempDir("spring-mcp-workspace-slice-");
+    await writeFixture(rootDir, ".idea/workspace.xml", xml);
+    const loaded = await loadIdeaRunConfigs(rootDir);
+    expect(loaded.map((c) => c.name)).toEqual(["KeepMe"]);
+  });
+
+  it("does not parse workspace.xml when RunManager is absent", async () => {
+    const xml = `<project version="4">
+  <component name="ChangeListManager" />
+  <configuration name="Orphan" type="SpringBootApplicationConfigurationType">
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.demo.Orphan" />
+  </configuration>
+</project>`;
+    expect(extractRunManagerXmlFragment(xml)).toBeUndefined();
+
+    const rootDir = await makeTempDir("spring-mcp-workspace-none-");
+    await writeFixture(rootDir, ".idea/workspace.xml", xml);
+    const loaded = await loadIdeaRunConfigs(rootDir);
+    expect(loaded).toEqual([]);
   });
 });

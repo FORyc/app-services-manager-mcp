@@ -111,45 +111,169 @@ async function hasGradleSpringBoot(moduleDir: string): Promise<boolean> {
   return false;
 }
 
+const MAIN_CLASS_HEURISTIC_RANK: Array<{ suffix: string; rank: number }> = [
+  { suffix: "Application.java", rank: 0 },
+  { suffix: "Application.kt", rank: 0 },
+  { suffix: "Bootstrap.java", rank: 1 },
+  { suffix: "Bootstrap.kt", rank: 1 },
+  { suffix: "Main.java", rank: 2 },
+  { suffix: "Main.kt", rank: 2 },
+  { suffix: "Starter.java", rank: 3 },
+  { suffix: "Starter.kt", rank: 3 },
+];
+
+function mainClassHeuristicRank(fileName: string): number | undefined {
+  for (const { suffix, rank } of MAIN_CLASS_HEURISTIC_RANK) {
+    if (fileName.endsWith(suffix)) return rank;
+  }
+  return undefined;
+}
+
+function fqnFromSpringSource(content: string, fileName: string): string | undefined {
+  if (!content.includes("@SpringBootApplication")) return undefined;
+  const pkgMatch = /^\s*package\s+([a-zA-Z0-9_.]+)/m.exec(content);
+  const classMatch = /(?:class|object)\s+([A-Za-z0-9_]+)/.exec(content);
+  const className = classMatch?.[1] ?? path.basename(fileName, path.extname(fileName));
+  return pkgMatch?.[1] ? `${pkgMatch[1]}.${className}` : className;
+}
+
+interface SourceFileHit {
+  fullPath: string;
+  name: string;
+  depth: number;
+}
+
+function compareSourceHits(a: SourceFileHit, b: SourceFileHit): number {
+  if (a.depth !== b.depth) return a.depth - b.depth;
+  const ra = mainClassHeuristicRank(a.name) ?? 9;
+  const rb = mainClassHeuristicRank(b.name) ?? 9;
+  if (ra !== rb) return ra - rb;
+  return a.name.localeCompare(b.name);
+}
+
 /**
- * Recursively search src/main/java and src/main/kotlin for @SpringBootApplication
- * and extract the fully qualified class name.
+ * Search src/main/java and src/main/kotlin for @SpringBootApplication.
+ * Prefers conventional names (*Application / *Bootstrap / *Main / *Starter) and
+ * shallower paths so large business trees are not fully read.
  */
-async function findSpringBootMainClass(moduleDir: string): Promise<string | undefined> {
+export async function findSpringBootMainClass(moduleDir: string): Promise<string | undefined> {
   const sourceRoots = [
     path.join(moduleDir, "src", "main", "java"),
     path.join(moduleDir, "src", "main", "kotlin"),
   ];
 
-  async function walk(dir: string): Promise<string | undefined> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return undefined;
-    }
+  async function collect(srcRoot: string): Promise<{ heuristic: SourceFileHit[]; others: SourceFileHit[] }> {
+    const heuristic: SourceFileHit[] = [];
+    const others: SourceFileHit[] = [];
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: srcRoot, depth: 0 }];
 
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        const found = await walk(fullPath);
-        if (found) return found;
-      } else if (entry.isFile() && (entry.name.endsWith(".java") || entry.name.endsWith(".kt"))) {
-        const content = await fs.readFile(fullPath, "utf8").catch(() => "");
-        if (!content.includes("@SpringBootApplication")) continue;
-
-        const pkgMatch = /^\s*package\s+([a-zA-Z0-9_.]+)/m.exec(content);
-        const classMatch = /(?:class|object)\s+([A-Za-z0-9_]+)/.exec(content);
-        const className = classMatch?.[1] ?? path.basename(entry.name, path.extname(entry.name));
-        return pkgMatch?.[1] ? `${pkgMatch[1]}.${className}` : className;
+    while (queue.length > 0) {
+      const { dir, depth } = queue.shift()!;
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          queue.push({ dir: fullPath, depth: depth + 1 });
+        } else if (entry.isFile() && (entry.name.endsWith(".java") || entry.name.endsWith(".kt"))) {
+          const hit = { fullPath, name: entry.name, depth };
+          if (mainClassHeuristicRank(entry.name) !== undefined) heuristic.push(hit);
+          else others.push(hit);
+        }
       }
     }
-    return undefined;
+    return { heuristic, others };
+  }
+
+  async function readIfSpringBoot(hit: SourceFileHit): Promise<string | undefined> {
+    const content = await fs.readFile(hit.fullPath, "utf8").catch(() => "");
+    return fqnFromSpringSource(content, hit.name);
   }
 
   for (const srcRoot of sourceRoots) {
-    const found = await walk(srcRoot);
-    if (found) return found;
+    const { heuristic, others } = await collect(srcRoot);
+    heuristic.sort(compareSourceHits);
+    for (const hit of heuristic) {
+      const found = await readIfSpringBoot(hit);
+      if (found) return found;
+    }
+    others.sort(compareSourceHits);
+    for (const hit of others) {
+      const found = await readIfSpringBoot(hit);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function ideaConfigMatchesCandidate(
+  cfg: IdeaRunConfig,
+  candidate: CandidateModule,
+  projectRoot: string
+): boolean {
+  if (cfg.moduleName) {
+    const folder = path.basename(candidate.moduleDir);
+    const modulePath = toPosixRelative(projectRoot, candidate.moduleDir);
+    const mod = cfg.moduleName;
+    if (
+      folder === mod ||
+      candidate.artifactId === mod ||
+      modulePath === mod ||
+      mod.endsWith(`.${folder}`) ||
+      mod.endsWith(`/${folder}`)
+    ) {
+      return true;
+    }
+  }
+  if (cfg.workingDirectory && !cfg.workingDirectory.includes("$MODULE_DIR$")) {
+    const resolvedWd = path.resolve(cfg.workingDirectory);
+    if (resolvedWd === path.resolve(candidate.moduleDir)) return true;
+  }
+  return false;
+}
+
+async function ideaMainClassFileExists(
+  candidate: CandidateModule,
+  mainClass: string
+): Promise<boolean> {
+  const rel = mainClass.replace(/\./g, path.sep);
+  for (const src of [
+    path.join("src", "main", "java"),
+    path.join("src", "main", "kotlin"),
+  ]) {
+    for (const ext of [".java", ".kt"]) {
+      if (await fileExists(path.join(candidate.moduleDir, src, `${rel}${ext}`))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * If an IDEA Run Configuration already provides mainClass for this module,
+ * reuse it and skip walking / reading source files.
+ */
+async function pickIdeaMainClassForModule(
+  candidate: CandidateModule,
+  ideaConfigs: IdeaRunConfig[],
+  projectRoot: string
+): Promise<string | undefined> {
+  for (const cfg of ideaConfigs) {
+    if (!cfg.mainClass) continue;
+    if (ideaConfigMatchesCandidate(cfg, candidate, projectRoot)) {
+      return cfg.mainClass;
+    }
+  }
+  for (const cfg of ideaConfigs) {
+    if (!cfg.mainClass) continue;
+    if (await ideaMainClassFileExists(candidate, cfg.mainClass)) {
+      return cfg.mainClass;
+    }
   }
   return undefined;
 }
@@ -264,9 +388,12 @@ export async function discoverJavaServices(projectRootInput: string): Promise<Di
   const discoveredByKey = new Map<string, DiscoveredService>();
   const autoDiscoveredByModulePath = new Map<string, DiscoveredService>();
   const springConfigByModuleDir = new Map<string, ParsedSpringConfig>();
+  const ideaConfigs = await loadIdeaRunConfigs(projectRoot);
 
   for (const candidate of candidates) {
-    const mainClass = await findSpringBootMainClass(candidate.moduleDir);
+    const mainClass =
+      (await pickIdeaMainClassForModule(candidate, ideaConfigs, projectRoot)) ??
+      (await findSpringBootMainClass(candidate.moduleDir));
     const resourcesDir = path.join(candidate.moduleDir, "src", "main", "resources");
     const hasResources = await fileExists(resourcesDir);
 
@@ -331,7 +458,6 @@ export async function discoverJavaServices(projectRootInput: string): Promise<Di
 
   // Apply IntelliJ IDEA Run Configurations (.idea/runConfigurations/*.xml & .idea/workspace.xml)
   // IDEA run configs take priority over default application.yml/.properties values.
-  const ideaConfigs = await loadIdeaRunConfigs(projectRoot);
   if (ideaConfigs.length > 0) {
     const baseScanned = Array.from(discoveredByKey.values());
     const claimedBaseServices = new Set<DiscoveredService>();
