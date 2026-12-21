@@ -46,7 +46,7 @@ export function checkPortListening(
  */
 export async function waitForPortIdle(
   port: number,
-  timeoutMs = 4000,
+  timeoutMs = process.platform === "win32" ? 8000 : 4000,
   intervalMs = 50
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;

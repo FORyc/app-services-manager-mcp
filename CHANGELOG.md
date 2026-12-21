@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-21
+
+### Fixed
+- **java -cp 排除 test 依赖并拆掉冲突 logging 绑定**：`dependency:build-classpath` 改为 `-DincludeScope=runtime`；启动前从 classpath 去掉 junit/mockito 等测试 jar，以及 `slf4j-log4j12` 与 `log4j-over-slf4j` / `logback-classic` 并存导致的 SLF4J 委托环（进程会立刻退出）。
+- **Windows Release `npm test` restart / external_running**：就绪探测不再把旧进程占用端口的 health 算作新进程就绪；`running` 但 PID 已消失时回落到 stopped；Windows 上 `waitForPortIdle` 延长到 8s 并在端口未释放时再杀一次进程树。
+
 ## [0.3.5] - 2026-12-21
 
 ### Added

@@ -13,7 +13,9 @@ import {
   buildDirectJavaLaunchArgs,
   buildManifestMf,
   crc32,
+  jarArtifactId,
   resolveJavaExecutable,
+  sanitizeRuntimeClasspath,
   shouldUseDirectJavaLaunch,
   shouldUseManifestClasspath,
   splitClasspath,
@@ -369,6 +371,102 @@ describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
     const parts = splitClasspath(cp);
     expect(parts[0]).toBe(path.join(projectDir, "target", "classes"));
     expect(parts).toContain(depJar);
+  });
+
+  it("parses Maven artifact ids from jar filenames", () => {
+    expect(jarArtifactId("/repo/slf4j-log4j12-1.7.26.jar")).toBe("slf4j-log4j12");
+    expect(jarArtifactId("logback-classic-1.1.11.jar")).toBe("logback-classic");
+    expect(jarArtifactId("log4j-over-slf4j-1.7.26.jar")).toBe("log4j-over-slf4j");
+    expect(jarArtifactId("log4j-1.2.17.jar")).toBe("log4j");
+    expect(jarArtifactId("spring-boot-starter-logging-1.5.20.RELEASE.jar")).toBe(
+      "spring-boot-starter-logging"
+    );
+  });
+
+  it("strips test jars and SLF4J/log4j bridging loops from java -cp classpath", () => {
+    const sep = path.sep;
+    const repo = ["C:", "repo"].join(sep);
+    const jars = [
+      `${repo}${sep}target${sep}classes`,
+      `${repo}${sep}slf4j-api-1.7.26.jar`,
+      `${repo}${sep}slf4j-log4j12-1.7.26.jar`,
+      `${repo}${sep}logback-classic-1.1.11.jar`,
+      `${repo}${sep}logback-core-1.1.11.jar`,
+      `${repo}${sep}log4j-over-slf4j-1.7.26.jar`,
+      `${repo}${sep}log4j-1.2.17.jar`,
+      `${repo}${sep}spring-boot-starter-logging-1.5.20.RELEASE.jar`,
+      `${repo}${sep}junit-4.12.jar`,
+      `${repo}${sep}mockito-core-2.23.4.jar`,
+      `${repo}${sep}foo-1.0-tests.jar`,
+      `${repo}${sep}business-core-1.0.jar`,
+    ];
+    const { entries, dropped } = sanitizeRuntimeClasspath(jars);
+    const names = entries.map((e) => path.basename(e));
+    expect(names).toContain("classes");
+    expect(names).toContain("slf4j-api-1.7.26.jar");
+    expect(names).toContain("logback-classic-1.1.11.jar");
+    expect(names).toContain("logback-core-1.1.11.jar");
+    expect(names).toContain("log4j-over-slf4j-1.7.26.jar");
+    expect(names).toContain("spring-boot-starter-logging-1.5.20.RELEASE.jar");
+    expect(names).toContain("business-core-1.0.jar");
+    expect(names).not.toContain("slf4j-log4j12-1.7.26.jar");
+    expect(names).not.toContain("log4j-1.2.17.jar");
+    expect(names).not.toContain("junit-4.12.jar");
+    expect(names).not.toContain("mockito-core-2.23.4.jar");
+    expect(names).not.toContain("foo-1.0-tests.jar");
+    expect(dropped.some((d) => d.reason === "test-scoped")).toBe(true);
+    expect(dropped.some((d) => d.reason === "slf4j-binding-conflict" || d.reason === "log4j-over-slf4j-loop")).toBe(
+      true
+    );
+  });
+
+  it("drops slf4j-log4j12 when only log4j-over-slf4j is present (no logback)", () => {
+    const jars = [
+      "/repo/slf4j-log4j12-1.7.26.jar",
+      "/repo/log4j-over-slf4j-1.7.26.jar",
+      "/repo/slf4j-api-1.7.26.jar",
+    ];
+    const { entries } = sanitizeRuntimeClasspath(jars);
+    const names = entries.map((e) => path.basename(e));
+    expect(names).toEqual(["log4j-over-slf4j-1.7.26.jar", "slf4j-api-1.7.26.jar"]);
+  });
+
+  it("asks Maven dependency:build-classpath for runtime scope, not test", async () => {
+    const projectDir = await makeTempDir("asm-cp-scope-");
+    const stateDir = await makeTempDir("asm-cp-scope-state-");
+    await writeFixture(projectDir, "pom.xml", "<project><artifactId>demo</artifactId></project>");
+    const recorded: string[][] = [];
+    const compiler = new FastCompiler({
+      stateDir,
+      commandRunner: async (_cmd, args) => {
+        recorded.push([...args]);
+        const outArg = args.find((a) => a.startsWith("-Dmdep.outputFile="));
+        if (outArg) {
+          const outFile = outArg.slice("-Dmdep.outputFile=".length);
+          await fs.mkdir(path.dirname(outFile), { recursive: true });
+          await fs.writeFile(outFile, path.join(projectDir, "lib.jar"), "utf8");
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    const svc: DiscoveredService = {
+      name: "demo",
+      kind: "spring-boot",
+      projectRoot: projectDir,
+      modulePath: ".",
+      moduleDir: projectDir,
+      buildTool: "maven",
+      port: 8080,
+      actuatorBasePath: "/actuator",
+      profiles: [],
+    };
+    await compiler.resolveMavenRuntimeClasspath(svc);
+    const cpCall = recorded.find((a) => a.includes("dependency:build-classpath"));
+    expect(cpCall).toBeDefined();
+    expect(cpCall).toContain("-DincludeScope=runtime");
+    expect(cpCall?.some((a) => a.includes("includeScope=compile") || a.includes("includeScope=test"))).toBe(
+      false
+    );
   });
 });
 

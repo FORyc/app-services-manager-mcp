@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.3.5`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.3.6`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
@@ -30,7 +30,7 @@
 - **跨平台进程树清理**：停止服务时在 macOS/Linux 清理整棵进程组、在 Windows 使用 `taskkill /T /F`，避免残留僵尸 Java 进程。
 - **一键 Debug 模式**：支持携带 JDWP 远程调试端口启动服务。
 - **编译与健康检查**：支持启动前自动编译 Maven 上游依赖模块、监听启动就绪信号，并支持调用 Spring Boot Actuator `/health` 做健康检查。
-- **无 spring-boot-maven-plugin 时的 java 启动**：当模块及其父 POM 未声明 `spring-boot-maven-plugin`、但已解析到 `mainClass`（含 IDEA `SpringBootApplicationConfigurationType`）时，不再调用 `mvn spring-boot:run`，改为 `java <jvmArgs> -Dspring.profiles.active=<profile> -cp … <mainClass> <programArgs>`；复用 FastCompiler 的 Maven classpath 缓存（`dependency:build-classpath` + `target/classes`），并尊重项目级 `-s settings.xml` / `-Dmaven.repo.local`。Windows 或 IDEA `SHORTEN_COMMAND_LINE=MANIFEST` 时自动生成临时 Manifest classpath JAR，避免 Windows 8191 字符上限；若配置了 `ALTERNATIVE_JRE_PATH` 则优先使用该 JRE 的 `java`。
+- **无 spring-boot-maven-plugin 时的 java 启动**：当模块及其父 POM 未声明 `spring-boot-maven-plugin`、但已解析到 `mainClass`（含 IDEA `SpringBootApplicationConfigurationType`）时，不再调用 `mvn spring-boot:run`，改为 `java <jvmArgs> -Dspring.profiles.active=<profile> -cp … <mainClass> <programArgs>`；复用 FastCompiler 的 Maven classpath 缓存（`dependency:build-classpath -DincludeScope=runtime` + `target/classes`），并尊重项目级 `-s settings.xml` / `-Dmaven.repo.local`。启动前会排除 test 依赖，并拆掉冲突的 SLF4J / Log4j 绑定（如同时存在 `slf4j-log4j12`、`logback-classic`、`log4j-over-slf4j` 时丢弃 `slf4j-log4j12` 与原生 `log4j`，避免委托环导致进程立刻退出）。Windows 或 IDEA `SHORTEN_COMMAND_LINE=MANIFEST` 时自动生成临时 Manifest classpath JAR，避免 Windows 8191 字符上限；若配置了 `ALTERNATIVE_JRE_PATH` 则优先使用该 JRE 的 `java`。
 - **首次未编译自动补编译**：走 `java -cp` / Manifest 启动前检查 `target/classes` 与 `mainClass` 对应 `.class`；缺失则自动编译该模块（复用现有编译链路、尊重 `-s settings.xml` / `-Dmaven.repo.local`），成功后再启动，失败返回明确错误。
 
 ### 3. 日志管理与异常排查
