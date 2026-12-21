@@ -11,7 +11,7 @@
 ## 迭代路线图
 
 - [x] **v0.3.8**：本地内置暗色 Loading/失败诊断页 + 关闭重开竞态修复
-- [ ] **v0.4.0**：界面瘦身（顶栏收口进左侧设置、6 张 KPI 卡压成紧凑状态条、服务紧凑行 + 详情抽屉、状态筛选 + 多 Tab 可调高日志抽屉）+ 冷启动 3 步引导与 Cursor/Claude Code MCP 一键接入
+- [x] **v0.4.0**：界面瘦身（顶栏收口进左侧设置、6 张 KPI 卡压成紧凑状态条、服务紧凑行 + 详情抽屉、状态筛选 + 多 Tab 可调高日志抽屉）+ 冷启动 3 步引导与 Cursor/Claude Code MCP 一键接入
 - [ ] **v0.5.0**：服务级参数可视化覆盖、自定义启动组（Launch Groups）+ `dependsOn` 有序启动、端口冲突诊断与一键释放
 - [ ] **v0.6.0**：主界面 Agent 实时活动条 + Python（`uv` / `venv` / `poetry` + FastAPI / Uvicorn / Flask）与 Go（`go.mod` / `cmd/*`）适配器
 - [ ] **v0.7.0**：本地中间件状态感知（MySQL / Redis / Nacos / Docker Compose 在线探测与启动前提醒；不含局域网暴露）

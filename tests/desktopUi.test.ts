@@ -95,12 +95,42 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(html).toContain("id=\"verTokenInput\"");
       expect(html).toContain("id=\"updateBadge\"");
       expect(html).toContain("type=\"password\"");
+      expect(html).toContain("settings-tab");
+      expect(html).toContain("data-settings-tab=\"general\"");
+      expect(html).toContain("filter-capsule");
+      expect(html).toContain("id=\"detailDrawer\"");
+      expect(html).toContain("id=\"logResizeHandle\"");
+      expect(html).toContain("id=\"logServiceTabs\"");
+      expect(html).toContain("data-settings-tab=\"env\"");
+      expect(html).toContain("data-settings-tab=\"theme\"");
+      expect(html).toContain("data-settings-tab=\"plugins\"");
+      expect(html).toContain("data-settings-tab=\"version\"");
       expect(cssRes.status).toBe(200);
+      const css = await cssRes.text();
+      expect(css).toContain("--sidebar-width: 224px");
+      expect(css).toContain("--topbar-height: 44px");
+      expect(css).toContain("--statusbar-height: 36px");
+      expect(css).toContain("--drawer-width: 380px");
+      const cssWithoutTokens = css.replace(/:root\s*\{[\s\S]*?\n\}/, "");
+      expect(cssWithoutTokens).not.toMatch(/#[0-9a-fA-F]{3,8}/);
       expect(jsRes.status).toBe(200);
       const jsText = await jsRes.text();
       expect(jsText).toContain("/api/queue");
       expect(jsText).toContain("heapUsedMB");
       expect(jsText).toContain("kpiMemHeap");
+      expect(jsText).toContain("badge-must");
+      expect(jsText).toContain("/api/mcp/clients");
+      expect(jsText).toContain("MAX_LOG_SERVICE_TABS");
+      expect(jsText).toContain("data-log-svc-close");
+      expect(jsText).toContain("openLogServiceTabState");
+      expect(jsText).toContain('sessionStorage.setItem("asm_shell", "tauri")');
+      expect(jsText).toContain("三步开始本地服务联调");
+      const envStep = jsText.indexOf("<h4>检测运行环境</h4>");
+      const importStep = jsText.indexOf("<h4>导入首个项目</h4>");
+      const mcpStep = jsText.indexOf("<h4>一键接入 Cursor / Claude Code</h4>");
+      expect(envStep).toBeGreaterThan(-1);
+      expect(importStep).toBeGreaterThan(envStep);
+      expect(mcpStep).toBeGreaterThan(importStep);
       const queueRes = await fetch(`${base1}/api/queue`);
       expect(queueRes.status).toBe(200);
       const queueJson = (await queueRes.json()) as { config: { concurrency: number; queueMaxSize: number } };
@@ -205,5 +235,11 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
     } finally {
       await daemon2.stop();
     }
+
+    const repoRoot = path.resolve(__dirname, "..");
+    const rust = await fs.readFile(path.join(repoRoot, "desktop/src-tauri/src/main.rs"), "utf8");
+    const splash = await fs.readFile(path.join(repoRoot, "desktop/splash/index.html"), "utf8");
+    expect(rust).toContain("/?shell=tauri");
+    expect(splash).toContain("shell=tauri");
   });
 });

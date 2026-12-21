@@ -20,6 +20,10 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const DEFAULT_PORT: u16 = 47891;
 
+fn console_url(port: u16) -> String {
+    format!("http://127.0.0.1:{}/?shell=tauri", port)
+}
+
 /// Read APP_SERVICES_MCP_<suffix>, falling back to the legacy SPRING_MCP_<suffix>.
 fn app_env(suffix: &str) -> Option<String> {
     for prefix in ["APP_SERVICES_MCP_", "SPRING_MCP_"] {
@@ -119,7 +123,7 @@ impl BootstrapStatus {
         Self {
             phase: "loading".into(),
             stage: stage.into(),
-            target_url: format!("http://127.0.0.1:{}", port),
+            target_url: console_url(port),
             node_bin: String::new(),
             cli_script: String::new(),
             bootstrap_log: String::new(),
@@ -146,7 +150,7 @@ fn set_bootstrap_stage(port: u16, stage: &str) {
         let mut st = slot.take().unwrap_or_else(|| BootstrapStatus::loading(port, stage));
         st.phase = "loading".into();
         st.stage = stage.into();
-        st.target_url = format!("http://127.0.0.1:{}", port);
+        st.target_url = console_url(port);
         st.error = None;
         *slot = Some(st);
     }
@@ -167,7 +171,7 @@ fn set_bootstrap_ready(port: u16, res: &DaemonStartResult) {
         *slot = Some(BootstrapStatus {
             phase: "ready".into(),
             stage: "已就绪".into(),
-            target_url: format!("http://127.0.0.1:{}", port),
+            target_url: console_url(port),
             node_bin: res.node_bin.clone(),
             cli_script: res.cli_script.clone(),
             bootstrap_log: res.bootstrap_log.display().to_string(),
@@ -182,7 +186,7 @@ fn set_bootstrap_error(port: u16, res: &DaemonStartResult) {
         *slot = Some(BootstrapStatus {
             phase: "error".into(),
             stage: "启动失败".into(),
-            target_url: format!("http://127.0.0.1:{}", port),
+            target_url: console_url(port),
             node_bin: res.node_bin.clone(),
             cli_script: res.cli_script.clone(),
             bootstrap_log: res.bootstrap_log.display().to_string(),
@@ -1016,7 +1020,7 @@ fn apply_bootstrap_result(app: &AppHandle, port: u16, start_result: &DaemonStart
     if start_result.ok {
         set_bootstrap_ready(port, start_result);
         if let Some(win) = app.get_webview_window("main") {
-            if let Ok(url) = tauri::Url::parse(&format!("http://127.0.0.1:{}", port)) {
+            if let Ok(url) = tauri::Url::parse(&console_url(port)) {
                 let _ = win.navigate(url);
             }
             let _ = win.show();

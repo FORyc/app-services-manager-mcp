@@ -46,10 +46,18 @@ import {
   type AgentCallInput,
   type SystemLogInput,
 } from "../runtime/systemLogger.js";
+import {
+  McpConfigError,
+  installMcpClient,
+  probeMcpClients,
+  testMcpClient,
+  type McpClientId,
+  type McpStdioServer,
+} from "../runtime/mcpClientConfig.js";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.3.8";
+export const DAEMON_VERSION = "0.4.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -121,6 +129,10 @@ export interface DaemonServerOptions {
   persistSystemLogs?: boolean;
   /** Install uncaughtException/unhandledRejection hooks (default: only for real daemons that write daemon.json). */
   captureProcessErrors?: boolean;
+  /** Override home dir used to probe Cursor / Claude Code MCP configs (tests). */
+  mcpHomeDir?: string;
+  /** Override the stdio command written into MCP client configs (tests). */
+  mcpServeCommand?: McpStdioServer;
 }
 
 export class DaemonServer {
@@ -144,6 +156,8 @@ export class DaemonServer {
   private readonly stateDir: string;
   private readonly shouldWriteStateFile: boolean;
   private readonly captureProcessErrors: boolean;
+  private readonly mcpHomeDir?: string;
+  private readonly mcpServeCommand?: McpStdioServer;
   private readonly startedAt: number;
   private readonly sseClients = new Set<http.ServerResponse>();
   private readonly logStreams = new Map<string, Set<http.ServerResponse>>();
@@ -162,6 +176,8 @@ export class DaemonServer {
     this.actualPort = this.requestedPort;
     this.stateDir = options.stateDir ?? getDefaultStateDir();
     this.shouldWriteStateFile = options.writeStateFile ?? true;
+    this.mcpHomeDir = options.mcpHomeDir;
+    this.mcpServeCommand = options.mcpServeCommand;
     const persistProjects = options.persistProjects ?? options.writeStateFile ?? true;
 
     this.registry = new ProjectRegistry({
@@ -990,6 +1006,63 @@ export class DaemonServer {
       if (pathname.startsWith("/api/system-logs")) {
         const handled = await this.handleSystemLogRoute(method, pathname, reqUrl, req, res);
         if (handled) return;
+      }
+
+      // Cursor / Claude Code MCP one-click install (probe, backup, incremental merge)
+      if (method === "GET" && pathname === "/api/mcp/clients") {
+        const snapshot = await probeMcpClients({
+          homeDir: this.mcpHomeDir,
+          serveCommand: this.mcpServeCommand,
+        });
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/mcp/clients/install") {
+        const body = await readJsonBody<{ client?: string }>(req);
+        const client = body.client === "cursor" || body.client === "claude-code" ? (body.client as McpClientId) : null;
+        if (!client) {
+          sendJson(res, 400, { error: "client 必须是 cursor 或 claude-code" });
+          return;
+        }
+        try {
+          const result = await installMcpClient(client, {
+            homeDir: this.mcpHomeDir,
+            serveCommand: this.mcpServeCommand,
+          });
+          this.systemLogger.info(
+            "daemon",
+            "mcp.client_install",
+            `MCP ${client} ${result.action} -> ${result.configPath}`,
+            { client, action: result.action, backupPath: result.backupPath }
+          );
+          sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          const code = err instanceof McpConfigError ? err.code : "WRITE_FAILED";
+          const message = err instanceof Error ? err.message : String(err);
+          this.systemLogger.warn("daemon", "mcp.client_install_failed", message, { client, code });
+          sendJson(res, code === "JSON_INVALID" || code === "EACCES" ? 409 : 500, {
+            ok: false,
+            error: message,
+            code,
+          });
+        }
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/mcp/clients/test") {
+        const raw = reqUrl.searchParams.get("client");
+        const client = raw === "cursor" || raw === "claude-code" ? (raw as McpClientId) : null;
+        if (!client) {
+          sendJson(res, 400, { error: "client 必须是 cursor 或 claude-code" });
+          return;
+        }
+        const result = await testMcpClient(client, {
+          homeDir: this.mcpHomeDir,
+          serveCommand: this.mcpServeCommand,
+        });
+        sendJson(res, 200, result);
+        return;
       }
 
       // Persistent Project Management APIs

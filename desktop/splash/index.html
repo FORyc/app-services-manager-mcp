@@ -266,12 +266,25 @@
       diagTail.textContent = status.stderrTail || "（无启动输出，可能是未找到 Node.js 或进程被拦截）";
     }
 
+    function withTauriShell(url) {
+      try {
+        const u = new URL(url, window.location.href);
+        if (u.searchParams.get("shell") !== "tauri") {
+          u.searchParams.set("shell", "tauri");
+        }
+        return u.toString();
+      } catch {
+        return url + (url.indexOf("?") >= 0 ? "&" : "?") + "shell=tauri";
+      }
+    }
+
     function goToConsole(url) {
       if (!url) return;
+      const next = withTauriShell(url);
       try {
-        window.location.replace(url);
+        window.location.replace(next);
       } catch {
-        window.location.href = url;
+        window.location.href = next;
       }
     }
 

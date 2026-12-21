@@ -4,7 +4,9 @@ const state = {
   selectedProject: null, // null = all projects
   stats: null,
   activeLogService: null, // { projectRoot, serviceName }
-  activeLogTab: "live", // "live" | "errors"
+  logServiceTabs: [],
+  activeLogServiceKey: null,
+  activeLogTab: "live", // "live" | "errors" | "system" | "agent"
   logAutoScroll: true,
   logEventSource: null,
   logTimer: null,
@@ -14,6 +16,11 @@ const state = {
   busyKeys: new Set(),
   collapsedProjects: new Set(),
   queue: null,
+  statusFilter: "",
+  listFilter: "all",
+  selectedServiceKey: null,
+  settingsTab: "theme",
+  mcpClients: null,
 };
 
 const STATUS_LABELS = {
@@ -121,6 +128,7 @@ async function refreshAll() {
   renderSidebar();
   renderStats();
   renderServices();
+  renderDetailDrawer();
 }
 
 function renderStats() {
@@ -204,10 +212,40 @@ function renderSidebar() {
       ? state.projects.length + " 个项目已接入 MCP"
       : "点击左侧「导入项目」开始";
   }
+  const startAll = document.getElementById("btnStartAll");
+  const stopAll = document.getElementById("btnStopAll");
+  const inProject = Boolean(state.selectedProject);
+  if (startAll) {
+    startAll.classList.toggle("hidden", !inProject);
+    if (inProject) startAll.setAttribute("data-root", state.selectedProject);
+  }
+  if (stopAll) {
+    stopAll.classList.toggle("hidden", !inProject);
+    if (inProject) stopAll.setAttribute("data-root", state.selectedProject);
+  }
+}
+
+function serviceKey(svc) {
+  return svc.projectRoot + "::" + svc.name;
+}
+
+function findServiceByKey(key) {
+  return state.services.find((s) => serviceKey(s) === key) || null;
+}
+
+function warnAndQueueBadges(svc) {
+  const warnBadges = (svc.envWarnings || [])
+    .map((w) => `<span class="badge badge-warn badge-must" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
+    .join("");
+  const qt = findQueueTaskForService(svc.projectRoot, svc.name);
+  const queueBadge = qt
+    ? `<span class="badge badge-queue badge-must">${qt.status === "running" ? "执行中" : "排队中"} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`
+    : "";
+  return warnBadges + queueBadge;
 }
 
 function renderServiceCard(svc) {
-      const key = svc.projectRoot + "::" + svc.name;
+      const key = serviceKey(svc);
       const busy = state.busyKeys.has(key);
       const isRunning = svc.status === "running";
       const isStarting = svc.status === "starting";
@@ -251,9 +289,7 @@ function renderServiceCard(svc) {
         : !isFrontend && svc.requiredJavaVersion
           ? `<span class="badge mono">Java ${escapeHtml(svc.requiredJavaVersion)}</span>`
           : "";
-      const warnBadges = (svc.envWarnings || [])
-        .map((w) => `<span class="badge badge-warn" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
-        .join("");
+      const mustBadges = warnAndQueueBadges(svc);
 
       const paramChips = [];
       if (svc.jvmArgs && svc.jvmArgs.length > 0) {
@@ -277,80 +313,117 @@ function renderServiceCard(svc) {
           ? `<a class="port-link mono" href="http://127.0.0.1:${svc.port}" target="_blank">:${svc.port}</a>`
           : `<span class="mono">:${svc.port}</span>`;
 
+      const active = state.selectedServiceKey === key ? " active" : "";
       return `
-        <div class="service-card" data-key="${escapeHtml(key)}">
+        <div class="service-card service-row${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
           <div class="service-top">
             <div class="service-id">
+              <span class="status-pill status-${svc.status}">
+                <span class="dot ${isRunning ? "dot-online" : svc.status === "failed" ? "dot-offline" : "dot-idle"}"></span>
+                ${statusLabel}
+              </span>
               <span class="service-name">${escapeHtml(svc.name)}</span>
-              <span class="service-id-chip mono" title="serviceId（MCP 中可用此 ID 精确定位）">${escapeHtml(svc.serviceId || svc.name)}</span>
               ${feBadge}
               <span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>
               ${ideaBadge}
               ${envReqBadge}
-              ${warnBadges}
-              ${
-                (() => {
-                  const qt = findQueueTaskForService(svc.projectRoot, svc.name);
-                  if (!qt) return "";
-                  const label = qt.status === "running" ? "执行中" : "排队中";
-                  return `<span class="badge badge-queue">${label} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`;
-                })()
-              }
-              <span class="badge mono">${escapeHtml(svc.modulePath)}</span>
-            </div>
-            <span class="status-pill status-${svc.status}">
-              <span class="dot ${isRunning ? "dot-online" : svc.status === "failed" ? "dot-offline" : "dot-idle"}"></span>
-              ${statusLabel}
-            </span>
-          </div>
-
-          ${paramChips.length ? `<div class="idea-params-row">${paramChips.join("")}</div>` : ""}
-
-          <div class="service-meta-row">
-            <div class="service-specs">
-              <span class="spec-item">端口: <strong>${portHtml}</strong></span>
-              <span class="spec-item">PID: <strong class="mono">${svc.pid ?? svc.externalProcess?.pid ?? "-"}</strong></span>
-              ${svc.debugPort ? `<span class="spec-item">JDWP: <strong class="mono">:${svc.debugPort}</strong></span>` : ""}
-              ${svc.arthasAttached ? `<span class="badge badge-arthas" title="Arthas MCP 调试已附着（空闲自动断开）">Arthas :${svc.arthasHttpPort || ""}</span>` : ""}
-              <span class="spec-item">运行时长: <strong class="mono">${formatUptime(svc.uptimeSeconds)}</strong></span>
-            </div>
-
-            <div class="service-actions">
-              <select class="select select-sm" data-profile-for="${escapeHtml(key)}">
-                ${profileOptions}
-              </select>
-              ${
-                !isRunning && !isStarting && !isExternal
-                  ? `<button class="btn btn-sm btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>` +
-                    (isFrontend
-                      ? ""
-                      : ` <button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="debug" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">Debug</button>`)
-                  : ""
-              }
-              ${
-                isRunning
-                  ? `<button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">重启</button>
-                     <button class="btn btn-sm btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
-                  : ""
-              }
-${
-                !isFrontend
-                  ? `<button class="btn btn-sm btn-ghost" ${busy ? "disabled" : ""} data-action="compile" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="快速增量编译（javac-fast / mvnd / mvn / Gradle）">增量编译</button>` +
-                    (isRunning
-                      ? ` <button class="btn btn-sm btn-accent" ${busy ? "disabled" : ""} data-action="hot-reload" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="增量编译并热发布（JDWP RedefineClasses / Arthas retransform）">热发布</button>`
-                      : "") +
-                    (svc.arthasAttached
-                      ? ` <button class="btn btn-sm btn-ghost danger-text" ${busy ? "disabled" : ""} data-action="debug-detach" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}" title="断开 Arthas Debug 附着释放内存">断开 Debug</button>`
-                      : "")
-                  : ""
-              }
-              <button class="btn btn-sm btn-ghost" data-action="health" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">健康检查</button>
-              <button class="btn btn-sm btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
+              <span class="service-badges">${mustBadges}</span>
             </div>
           </div>
+          <span class="spec-item">端口 <strong>${portHtml}</strong></span>
+          <div class="service-actions">
+            ${
+              !isRunning && !isStarting && !isExternal
+                ? `<button class="btn btn-xs btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>`
+                : ""
+            }
+            ${
+              isRunning
+                ? `<button class="btn btn-xs btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
+                : ""
+            }
+            <button class="btn btn-xs btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
+          </div>
+          <select class="hidden" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
         </div>
       `;
     }
+
+function renderDetailDrawer() {
+  const drawer = document.getElementById("detailDrawer");
+  const body = document.getElementById("detailBody");
+  if (!drawer || !body) return;
+  const svc = state.selectedServiceKey ? findServiceByKey(state.selectedServiceKey) : null;
+  if (!svc) {
+    drawer.classList.add("hidden");
+    return;
+  }
+  drawer.classList.remove("hidden");
+  const key = serviceKey(svc);
+  const busy = state.busyKeys.has(key);
+  const isFrontend = svc.kind === "frontend";
+  const isRunning = svc.status === "running";
+  const isStarting = svc.status === "starting";
+  const isExternal = svc.status === "external_running";
+  document.getElementById("detailTitle").textContent = svc.name;
+  document.getElementById("detailSubtitle").textContent = svc.serviceId || key;
+  const profiles = Array.from(
+    new Set(
+      isFrontend
+        ? [...(svc.scripts || []), ...(svc.activeScript ? [svc.activeScript] : []), ...(svc.defaultScript ? [svc.defaultScript] : [])]
+        : [...(svc.profiles || []), ...(svc.activeProfile ? [svc.activeProfile] : [])]
+    )
+  );
+  const selectedVal = isFrontend ? (svc.activeScript || svc.defaultScript || "") : (svc.activeProfile || "");
+  const profileOptions = [
+    isFrontend ? '<option value="">默认脚本</option>' : '<option value="">默认 Profile</option>',
+    ...profiles.map((pr) => `<option value="${escapeHtml(pr)}" ${pr === selectedVal ? "selected" : ""}>${escapeHtml(pr)}</option>`),
+  ].join("");
+  const portHtml =
+    isRunning || isExternal
+      ? `<a class="port-link mono" href="http://127.0.0.1:${svc.port}" target="_blank">:${svc.port}</a>`
+      : `<span class="mono">:${svc.port}</span>`;
+  body.innerHTML = `
+    <div class="service-badges">${warnAndQueueBadges(svc)}</div>
+    <div class="service-specs">
+      <span class="spec-item">端口: <strong>${portHtml}</strong></span>
+      <span class="spec-item">PID: <strong class="mono">${svc.pid ?? svc.externalProcess?.pid ?? "-"}</strong></span>
+      ${svc.debugPort ? `<span class="spec-item">JDWP: <strong class="mono">:${svc.debugPort}</strong></span>` : ""}
+      ${svc.arthasAttached ? `<span class="badge badge-arthas">Arthas :${svc.arthasHttpPort || ""}</span>` : ""}
+      <span class="spec-item">运行时长: <strong class="mono">${formatUptime(svc.uptimeSeconds)}</strong></span>
+      <span class="spec-item">模块: <strong class="mono">${escapeHtml(svc.modulePath)}</strong></span>
+    </div>
+    ${paramChipsFor(svc)}
+    <select class="select select-sm" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
+    <div class="service-actions" style="flex-wrap:wrap">
+      ${
+        !isRunning && !isStarting && !isExternal
+          ? `<button class="btn btn-sm btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>` +
+            (isFrontend ? "" : ` <button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="debug" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">Debug</button>`)
+          : ""
+      }
+      ${
+        isRunning
+          ? `<button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">重启</button>
+             <button class="btn btn-sm btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
+          : ""
+      }
+      ${
+        !isFrontend
+          ? `<button class="btn btn-sm btn-ghost" ${busy ? "disabled" : ""} data-action="compile" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">增量编译</button>` +
+            (isRunning
+              ? ` <button class="btn btn-sm btn-accent" ${busy ? "disabled" : ""} data-action="hot-reload" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">热发布</button>`
+              : "") +
+            (svc.arthasAttached
+              ? ` <button class="btn btn-sm btn-ghost danger-text" ${busy ? "disabled" : ""} data-action="debug-detach" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">断开 Debug</button>`
+              : "")
+          : ""
+      }
+      <button class="btn btn-sm btn-ghost" data-action="health" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">健康检查</button>
+      <button class="btn btn-sm btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
+    </div>
+  `;
+}
 
 function projectLabel(projectRoot) {
   const p = state.projects.find((x) => x.path === projectRoot);
@@ -388,10 +461,31 @@ function renderProjectGroup(project, services) {
   `;
 }
 
+function paramChipsFor(svc) {
+  const chips = [];
+  if (svc.jvmArgs && svc.jvmArgs.length > 0) {
+    chips.push(`<span class="param-chip mono" title="${escapeHtml(svc.jvmArgs.join(" "))}">VM: ${escapeHtml(svc.jvmArgs.slice(0, 2).join(" "))}${svc.jvmArgs.length > 2 ? " +" + (svc.jvmArgs.length - 2) : ""}</span>`);
+  }
+  if (svc.programArgs && svc.programArgs.length > 0) {
+    chips.push(`<span class="param-chip mono" title="${escapeHtml(svc.programArgs.join(" "))}">Args: ${escapeHtml(svc.programArgs.slice(0, 2).join(" "))}</span>`);
+  }
+  if (svc.envKeys && svc.envKeys.length > 0) {
+    chips.push(`<span class="param-chip mono" title="${escapeHtml(svc.envKeys.join(", "))}">Env: ${svc.envKeys.length} 项</span>`);
+  }
+  return chips.length ? `<div class="idea-params-row">${chips.join("")}</div>` : "";
+}
+
 function renderServices() {
+  renderLogServiceTabs();
   const container = document.getElementById("servicesContainer");
   const query = (document.getElementById("serviceSearch").value || "").trim().toLowerCase();
   const filtered = state.services.filter((s) => {
+    const lf = state.listFilter || "all";
+    if (lf === "running" && s.status !== "running") return false;
+    if (lf === "failed" && s.status !== "failed") return false;
+    if (lf === "backend" && s.kind === "frontend") return false;
+    if (lf === "frontend" && s.kind !== "frontend") return false;
+    if (state.statusFilter && s.status !== state.statusFilter) return false;
     if (!query) return true;
     return (
       s.name.toLowerCase().includes(query) ||
@@ -408,9 +502,34 @@ function renderServices() {
   if (state.projects.length === 0) {
     container.innerHTML = `
       <div class="empty-state">
-        <h3>尚未导入任何项目</h3>
-        <p>导入本地项目后，将优先读取 IntelliJ IDEA 运行配置，并实时同步给 Cursor / Claude Code MCP。不同项目会按项目分组展示，同名服务互不干扰。</p>
-        <button class="btn btn-primary" onclick="openImportModal()">+ 立即导入项目</button>
+        <h3>三步开始本地服务联调</h3>
+        <p>先检测运行环境，再导入首个项目，最后一键接入 Cursor / Claude Code。</p>
+        <div class="empty-guide">
+          <div class="empty-guide-step">
+            <div class="empty-guide-num">1</div>
+            <div>
+              <h4>检测运行环境</h4>
+              <p>先确认本机 JDK / Maven / Node 是否齐全，避免导入后才发现无法启动。</p>
+              <button class="btn btn-primary" onclick="openSettings('env')">打开运行环境</button>
+            </div>
+          </div>
+          <div class="empty-guide-step">
+            <div class="empty-guide-num">2</div>
+            <div>
+              <h4>导入首个项目</h4>
+              <p>优先读取 IntelliJ IDEA 运行配置，按项目分组隔离同名服务。</p>
+              <button class="btn btn-secondary" onclick="openImportModal()">+ 导入项目</button>
+            </div>
+          </div>
+          <div class="empty-guide-step">
+            <div class="empty-guide-num">3</div>
+            <div>
+              <h4>一键接入 Cursor / Claude Code</h4>
+              <p>探测现有 MCP 配置，备份后增量合并，不覆盖其他服务。</p>
+              <button class="btn btn-ghost" onclick="openMcpModal()">打开 MCP 接入</button>
+            </div>
+          </div>
+        </div>
       </div>
     `;
     return;
@@ -524,6 +643,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
 
   state.busyKeys.add(key);
   renderServices();
+  renderDetailDrawer();
   try {
     if (action === "start" || action === "debug") {
       showToast(`正在启动 ${serviceName}...`);
@@ -605,13 +725,214 @@ function formatBytes(bytes) {
   return (bytes / (1024 * 1024)).toFixed(2) + " MB";
 }
 
+const MAX_LOG_SERVICE_TABS = 5;
+
+function makeLogServiceKey(projectRoot, serviceName) {
+  return projectRoot + "::" + serviceName;
+}
+
+function defaultLogServiceTab(projectRoot, serviceName, now) {
+  return {
+    key: makeLogServiceKey(projectRoot, serviceName),
+    projectRoot,
+    serviceName,
+    lastActiveAt: now,
+    view: "live",
+    level: "",
+    keyword: "",
+    startupOnly: false,
+    autoScroll: true,
+  };
+}
+
+function openLogServiceTabState(tabs, projectRoot, serviceName, now) {
+  const key = makeLogServiceKey(projectRoot, serviceName);
+  const existing = tabs.find((t) => t.key === key);
+  if (existing) {
+    return {
+      tabs: tabs.map((t) => (t.key === key ? { ...t, lastActiveAt: now } : t)),
+      activeKey: key,
+      evicted: null,
+    };
+  }
+  const next = tabs.slice();
+  let evicted = null;
+  if (next.length >= MAX_LOG_SERVICE_TABS) {
+    let lruIndex = 0;
+    for (let i = 1; i < next.length; i++) {
+      if (next[i].lastActiveAt < next[lruIndex].lastActiveAt) lruIndex = i;
+    }
+    evicted = next[lruIndex];
+    next.splice(lruIndex, 1);
+  }
+  next.push(defaultLogServiceTab(projectRoot, serviceName, now));
+  return { tabs: next, activeKey: key, evicted };
+}
+
+function closeLogServiceTabState(tabs, key, activeKey) {
+  const index = tabs.findIndex((t) => t.key === key);
+  if (index < 0) return { tabs, activeKey };
+  const next = tabs.filter((t) => t.key !== key);
+  if (next.length === 0) return { tabs: next, activeKey: null };
+  if (activeKey !== key) return { tabs: next, activeKey };
+  const neighbor = next[Math.min(index, next.length - 1)];
+  return { tabs: next, activeKey: neighbor.key };
+}
+
+function activateLogServiceTabState(tabs, key, now) {
+  if (!tabs.some((t) => t.key === key)) return null;
+  return {
+    tabs: tabs.map((t) => (t.key === key ? { ...t, lastActiveAt: now } : t)),
+    activeKey: key,
+  };
+}
+
+function persistActiveLogFilters() {
+  const key = state.activeLogServiceKey;
+  if (!key) return;
+  const view =
+    state.activeLogTab === "errors" ? "errors" : state.activeLogTab === "live" ? "live" : null;
+  const levelEl = document.getElementById("logLevelFilter");
+  const keywordEl = document.getElementById("logKeywordFilter");
+  const startupEl = document.getElementById("logStartupOnly");
+  state.logServiceTabs = state.logServiceTabs.map((t) => {
+    if (t.key !== key) return t;
+    return {
+      ...t,
+      ...(view ? { view } : {}),
+      level: levelEl ? levelEl.value : t.level,
+      keyword: keywordEl ? keywordEl.value : t.keyword,
+      startupOnly: startupEl ? startupEl.checked : t.startupOnly,
+      autoScroll: state.logAutoScroll,
+    };
+  });
+}
+
+function logTabStatusDot(tab) {
+  const svc = findServiceByKey(tab.key);
+  const st = svc ? svc.status : "stopped";
+  if (st === "running" || st === "external_running") return "dot-online";
+  if (st === "failed") return "dot-offline";
+  return "dot-idle";
+}
+
+function renderLogServiceTabs() {
+  const el = document.getElementById("logServiceTabs");
+  if (!el) return;
+  if (!state.logServiceTabs.length) {
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = state.logServiceTabs
+    .map((tab) => {
+      const active = tab.key === state.activeLogServiceKey ? " active" : "";
+      return (
+        '<button type="button" class="log-svc-tab' +
+        active +
+        '" data-log-svc-key="' +
+        escapeHtml(tab.key) +
+        '" title="' +
+        escapeHtml(tab.projectRoot + " / " + tab.serviceName) +
+        '">' +
+        '<span class="dot ' +
+        logTabStatusDot(tab) +
+        '"></span>' +
+        '<span class="log-svc-tab-name">' +
+        escapeHtml(tab.serviceName) +
+        "</span>" +
+        '<span class="log-svc-tab-close" data-log-svc-close="' +
+        escapeHtml(tab.key) +
+        '" title="关闭" role="button">×</span>' +
+        "</button>"
+      );
+    })
+    .join("");
+}
+
+function ensureLogPoller() {
+  clearInterval(state.logTimer);
+  state.logTimer = setInterval(() => {
+    if (state.activeLogTab === "live") void fetchLogs();
+    else if (state.activeLogTab === "errors") void fetchLogErrors();
+  }, 4000);
+}
+
+function applyActiveLogService(key) {
+  const tab = state.logServiceTabs.find((t) => t.key === key);
+  if (!tab) {
+    closeLogDrawer();
+    return;
+  }
+  state.activeLogServiceKey = key;
+  state.activeLogService = { projectRoot: tab.projectRoot, serviceName: tab.serviceName };
+  state.logAutoScroll = tab.autoScroll;
+  const scrollBtn = document.getElementById("btnToggleScroll");
+  if (scrollBtn) scrollBtn.textContent = state.logAutoScroll ? "暂停滚动" : "继续滚动";
+  const levelEl = document.getElementById("logLevelFilter");
+  const keywordEl = document.getElementById("logKeywordFilter");
+  const startupEl = document.getElementById("logStartupOnly");
+  if (levelEl) levelEl.value = tab.level;
+  if (keywordEl) keywordEl.value = tab.keyword;
+  if (startupEl) startupEl.checked = tab.startupOnly;
+  const nameEl = document.getElementById("logServiceName");
+  if (nameEl) {
+    nameEl.textContent = projectLabel(tab.projectRoot) + " / " + tab.serviceName;
+    nameEl.title = tab.projectRoot;
+  }
+  document.getElementById("logDrawer").classList.remove("hidden");
+  setLogTab(tab.view);
+  void fetchLogs();
+  void fetchLogErrors();
+  connectLogStream(tab.projectRoot, tab.serviceName);
+  ensureLogPoller();
+  renderLogServiceTabs();
+}
+
+function switchLogServiceTab(key) {
+  persistActiveLogFilters();
+  const activated = activateLogServiceTabState(state.logServiceTabs, key, Date.now());
+  if (!activated) return;
+  state.logServiceTabs = activated.tabs;
+  applyActiveLogService(activated.activeKey);
+}
+
+function closeOneLogServiceTab(key) {
+  persistActiveLogFilters();
+  const closed = closeLogServiceTabState(state.logServiceTabs, key, state.activeLogServiceKey);
+  state.logServiceTabs = closed.tabs;
+  if (!closed.activeKey) {
+    closeLogDrawer();
+    return;
+  }
+  applyActiveLogService(closed.activeKey);
+}
+
 function setLogTab(tab) {
   state.activeLogTab = tab;
-  document.getElementById("tabLogsLive").classList.toggle("active", tab === "live");
-  document.getElementById("tabLogsErrors").classList.toggle("active", tab === "errors");
-  document.getElementById("logBody").classList.toggle("hidden", tab !== "live");
-  document.getElementById("errorGroupsBody").classList.toggle("hidden", tab !== "errors");
-  if (tab === "errors") void fetchLogErrors();
+  if (tab === "live" || tab === "errors") persistActiveLogFilters();
+  const live = tab === "live";
+  const errors = tab === "errors";
+  const system = tab === "system";
+  const agent = tab === "agent";
+  document.getElementById("tabLogsLive").classList.toggle("active", live);
+  document.getElementById("tabLogsErrors").classList.toggle("active", errors);
+  const tabSys = document.getElementById("tabLogsSystem");
+  const tabAgent = document.getElementById("tabLogsAgent");
+  if (tabSys) tabSys.classList.toggle("active", system);
+  if (tabAgent) tabAgent.classList.toggle("active", agent);
+  document.getElementById("logBody").classList.toggle("hidden", !live);
+  document.getElementById("errorGroupsBody").classList.toggle("hidden", !errors);
+  const embed = document.getElementById("sysLogsEmbed");
+  if (embed) embed.classList.toggle("hidden", !system && !agent);
+  const controls = document.getElementById("logControlsLive");
+  if (controls) controls.classList.toggle("hidden", system || agent);
+  if (system || agent) {
+    if (typeof setSysTab === "function") setSysTab(agent ? "agent" : "system");
+    else {
+      if (typeof fetchSystemLogs === "function") void fetchSystemLogs();
+      if (typeof fetchAgentCalls === "function") void fetchAgentCalls();
+    }
+  } else if (errors) void fetchLogErrors();
   else void fetchLogs();
 }
 
@@ -642,28 +963,23 @@ function connectLogStream(projectRoot, serviceName) {
 }
 
 function openLogDrawer(projectRoot, serviceName, initialTab = "live") {
-  state.activeLogService = { projectRoot, serviceName };
-  state.logAutoScroll = true;
-  document.getElementById("btnToggleScroll").textContent = "暂停滚动";
-  document.getElementById("logServiceName").textContent =
-    projectLabel(projectRoot) + " / " + serviceName;
-  document.getElementById("logServiceName").title = projectRoot;
-  document.getElementById("logDrawer").classList.remove("hidden");
-  setLogTab(initialTab);
-  void fetchLogs();
-  void fetchLogErrors();
-  connectLogStream(projectRoot, serviceName);
-  clearInterval(state.logTimer);
-  state.logTimer = setInterval(() => {
-    if (state.activeLogTab === "live") void fetchLogs();
-    else void fetchLogErrors();
-  }, 4000);
+  persistActiveLogFilters();
+  const opened = openLogServiceTabState(state.logServiceTabs, projectRoot, serviceName, Date.now());
+  state.logServiceTabs = opened.tabs;
+  const tab = state.logServiceTabs.find((t) => t.key === opened.activeKey);
+  if (tab && (initialTab === "live" || initialTab === "errors")) {
+    tab.view = initialTab === "errors" ? "errors" : "live";
+  }
+  applyActiveLogService(opened.activeKey);
 }
 
 function closeLogDrawer() {
   state.activeLogService = null;
+  state.activeLogServiceKey = null;
+  state.logServiceTabs = [];
   clearInterval(state.logTimer);
   closeLogStream();
+  renderLogServiceTabs();
   document.getElementById("logDrawer").classList.add("hidden");
 }
 
@@ -1081,12 +1397,20 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
     return;
   }
   const btn = e.target.closest("[data-action]");
-  if (!btn) return;
-  handleServiceAction(
-    btn.getAttribute("data-action"),
-    btn.getAttribute("data-root"),
-    btn.getAttribute("data-name")
-  );
+  if (btn) {
+    handleServiceAction(
+      btn.getAttribute("data-action"),
+      btn.getAttribute("data-root"),
+      btn.getAttribute("data-name")
+    );
+    return;
+  }
+  const row = e.target.closest("[data-select-service]");
+  if (row) {
+    state.selectedServiceKey = row.getAttribute("data-select-service");
+    renderServices();
+    renderDetailDrawer();
+  }
 });
 
 document.getElementById("btnNativePick").addEventListener("click", async () => {
@@ -1132,14 +1456,42 @@ document.getElementById("browseRoots").addEventListener("click", (e) => {
 });
 
 document.getElementById("btnCloseLogs").addEventListener("click", closeLogDrawer);
-document.getElementById("logLevelFilter").addEventListener("change", fetchLogs);
-document.getElementById("logKeywordFilter").addEventListener("input", fetchLogs);
-document.getElementById("logStartupOnly").addEventListener("change", fetchLogs);
+document.getElementById("logLevelFilter").addEventListener("change", () => {
+  persistActiveLogFilters();
+  void fetchLogs();
+});
+document.getElementById("logKeywordFilter").addEventListener("input", () => {
+  persistActiveLogFilters();
+  void fetchLogs();
+});
+document.getElementById("logStartupOnly").addEventListener("change", () => {
+  persistActiveLogFilters();
+  void fetchLogs();
+});
+const logServiceTabsEl = document.getElementById("logServiceTabs");
+if (logServiceTabsEl) {
+  logServiceTabsEl.addEventListener("click", (e) => {
+    const closeBtn = e.target.closest("[data-log-svc-close]");
+    if (closeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeOneLogServiceTab(closeBtn.getAttribute("data-log-svc-close"));
+      return;
+    }
+    const tabBtn = e.target.closest("[data-log-svc-key]");
+    if (tabBtn) switchLogServiceTab(tabBtn.getAttribute("data-log-svc-key"));
+  });
+}
 document.getElementById("tabLogsLive").addEventListener("click", () => setLogTab("live"));
 document.getElementById("tabLogsErrors").addEventListener("click", () => setLogTab("errors"));
+const tabLogsSystem = document.getElementById("tabLogsSystem");
+const tabLogsAgent = document.getElementById("tabLogsAgent");
+if (tabLogsSystem) tabLogsSystem.addEventListener("click", () => openSysLogsModal("system"));
+if (tabLogsAgent) tabLogsAgent.addEventListener("click", () => openSysLogsModal("agent"));
 document.getElementById("btnToggleScroll").addEventListener("click", () => {
   state.logAutoScroll = !state.logAutoScroll;
   document.getElementById("btnToggleScroll").textContent = state.logAutoScroll ? "暂停滚动" : "继续滚动";
+  persistActiveLogFilters();
 });
 document.getElementById("btnDownloadLogs").addEventListener("click", () => {
   if (!state.activeLogService) return;
@@ -1169,11 +1521,11 @@ document.getElementById("btnCopyLogs").addEventListener("click", async () => {
 
 // Version modal listeners
 document.getElementById("btnOpenVersion").addEventListener("click", () => {
-  document.getElementById("versionModal").classList.remove("hidden");
+  openSettings("version");
   void loadVersionInfo(false);
 });
 document.getElementById("btnCloseVersion").addEventListener("click", () => {
-  document.getElementById("versionModal").classList.add("hidden");
+  closeSettings();
 });
 document.getElementById("btnCheckUpdate").addEventListener("click", async () => {
   const btn = document.getElementById("btnCheckUpdate");
@@ -1469,8 +1821,9 @@ function connectSysLogStream() {
 }
 
 function openSysLogsModal(tab) {
-  document.getElementById("sysLogsModal").classList.remove("hidden");
-  setSysTab(tab === "agent" ? "agent" : "system");
+  const drawer = document.getElementById("logDrawer");
+  if (drawer) drawer.classList.remove("hidden");
+  setLogTab(tab === "agent" ? "agent" : "system");
   void fetchSystemLogs();
   void fetchAgentCalls();
   connectSysLogStream();
@@ -2118,12 +2471,12 @@ async function loadEnvInventory(refresh = false) {
 }
 
 function openEnvModal() {
-  document.getElementById("envModal").classList.remove("hidden");
+  openSettings("env");
   void loadEnvInventory(false);
 }
 
 function closeEnvModal() {
-  document.getElementById("envModal").classList.add("hidden");
+  closeSettings();
 }
 
 async function triggerEnvInstall(kind, version) {
@@ -2352,6 +2705,7 @@ if (window.__INITIAL_STATE__) {
   renderSidebar();
   renderStats();
   renderServices();
+  renderDetailDrawer();
 } else {
   refreshAll();
 }
@@ -2378,14 +2732,334 @@ if (!new URLSearchParams(location.search).has("nosse")) {
   window.addEventListener("load", () => setTimeout(connectSse, 80));
 }
 
+function switchSettingsTab(tab) {
+  state.settingsTab = tab || "general";
+  document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-settings-tab") === state.settingsTab);
+  });
+  document.querySelectorAll("[data-settings-panel]").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.getAttribute("data-settings-panel") !== state.settingsTab);
+  });
+  if (state.settingsTab === "env") void loadEnvInventory(false);
+  if (state.settingsTab === "version") void loadVersionInfo(false);
+  if (state.settingsTab === "plugins" && typeof window.__loadPlugins === "function") {
+    void window.__loadPlugins();
+  }
+}
+
+function openSettings(tab) {
+  const modal = document.getElementById("settingsModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  switchSettingsTab(tab || "theme");
+}
+
+function openMcpModal() {
+  const modal = document.getElementById("mcpModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  void loadMcpClients();
+}
+window.openMcpModal = openMcpModal;
+
+function closeMcpModal() {
+  const modal = document.getElementById("mcpModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function closeSettings() {
+  const modal = document.getElementById("settingsModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+window.openSettings = openSettings;
+window.openImportModal = openImportModal;
+
+async function loadMcpClients() {
+  const box = document.getElementById("mcpClientsBox");
+  if (!box) return;
+  try {
+    const data = await api("/api/mcp/clients");
+    state.mcpClients = data;
+    const clients = data.clients || [];
+    const cmd = data.serveCommand || {};
+    box.innerHTML =
+      '<div class="mcp-client-hint mono">将写入 command: ' +
+      escapeHtml(cmd.command || "node") +
+      " " +
+      escapeHtml((cmd.args || []).join(" ")) +
+      "</div>" +
+      clients
+        .map((c) => {
+          const status = c.alreadyConfigured
+            ? '<span class="badge badge-fe">已接入</span>'
+            : c.stale
+              ? '<span class="badge badge-warn">路径失效</span>'
+              : '<span class="badge">未接入</span>';
+          const others = (c.otherServers || []).length
+            ? "其他服务: " + c.otherServers.map(escapeHtml).join(", ")
+            : "尚无其他 MCP 服务";
+          const action = c.alreadyConfigured ? "重新写入" : "备份并接入";
+          const installDisabled = c.jsonInvalid ? " disabled" : "";
+          return (
+            '<div class="mcp-client-card">' +
+            '<div class="mcp-client-head"><strong>' +
+            escapeHtml(c.name) +
+            "</strong>" +
+            status +
+            "</div>" +
+            '<div class="mcp-client-path mono">' +
+            escapeHtml(c.configPath) +
+            "</div>" +
+            '<div class="mcp-client-hint">' +
+            escapeHtml(c.detectedHint) +
+            " · " +
+            others +
+            "</div>" +
+            '<div class="mcp-client-actions">' +
+            '<button class="btn btn-sm btn-primary" data-mcp-install="' +
+            escapeHtml(c.id) +
+            '"' +
+            installDisabled +
+            ">" +
+            action +
+            "</button>" +
+            '<button class="btn btn-sm btn-secondary" data-mcp-test="' +
+            escapeHtml(c.id) +
+            '">测试连通性</button>' +
+            '<button class="btn btn-sm btn-ghost" data-mcp-copy="' +
+            escapeHtml(c.id) +
+            '">手动复制 JSON</button>' +
+            "</div></div>"
+          );
+        })
+        .join("");
+  } catch (e) {
+    box.textContent = "探测失败: " + (e && e.message ? e.message : e);
+  }
+}
+
+async function copyMcpSnippet() {
+  const cmd = (state.mcpClients && state.mcpClients.serveCommand) || {};
+  const snippet = JSON.stringify(
+    { mcpServers: { "app-services-manager": { command: cmd.command, args: cmd.args || [] } } },
+    null,
+    2
+  );
+  try {
+    await navigator.clipboard.writeText(snippet);
+    showToast("已复制 MCP JSON", 3000);
+  } catch {
+    showToast("复制失败，请手动选择文本", 3500);
+  }
+}
+
+async function testMcpClientFromUi(client) {
+  try {
+    const data = await api("/api/mcp/clients/test?client=" + encodeURIComponent(client));
+    const failed = (data.checks || []).filter((c) => !c.ok);
+    if (data.ok) showToast("连通性正常：" + client, 3500);
+    else showToast("连通性失败：" + failed.map((c) => c.name + " " + c.detail).join("；"), 5000);
+  } catch (e) {
+    showToast("连通性测试失败: " + e.message, 4000);
+  }
+}
+
+async function installMcpClientFromUi(client) {
+  try {
+    const res = await api("/api/mcp/clients/install", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client }),
+    });
+    const r = res.result || {};
+    const actionLabel = r.action === "created" ? "已创建配置" : r.action === "merged" ? "已增量合并" : "已是最新，无需改写";
+    showToast(actionLabel + (r.backupPath ? "（已备份）" : ""), 4000);
+    void loadMcpClients();
+  } catch (e) {
+    showToast("接入失败: " + e.message + "（可手动复制 JSON）", 5000);
+    try {
+      const snippet = JSON.stringify(
+        { mcpServers: { "app-services-manager": (state.mcpClients && state.mcpClients.serveCommand) || {} } },
+        null,
+        2
+      );
+      await navigator.clipboard.writeText(snippet);
+      showToast("已复制 MCP JSON，可手动粘贴到客户端配置", 4000);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+(function initSettingsShell() {
+  const modal = document.getElementById("settingsModal");
+  const btnOpen = document.getElementById("btnOpenSettings");
+  const btnClose = document.getElementById("btnCloseSettings");
+  if (btnOpen) btnOpen.addEventListener("click", () => openSettings("theme"));
+  if (btnClose) btnClose.addEventListener("click", closeSettings);
+  if (modal) {
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeSettings();
+    });
+  }
+  document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchSettingsTab(btn.getAttribute("data-settings-tab")));
+  });
+  const mcpBox = document.getElementById("mcpClientsBox");
+  if (mcpBox) {
+    mcpBox.addEventListener("click", (e) => {
+      const installBtn = e.target.closest("[data-mcp-install]");
+      if (installBtn) void installMcpClientFromUi(installBtn.getAttribute("data-mcp-install"));
+      const testBtn = e.target.closest("[data-mcp-test]");
+      if (testBtn) void testMcpClientFromUi(testBtn.getAttribute("data-mcp-test"));
+      const copyBtn = e.target.closest("[data-mcp-copy]");
+      if (copyBtn) void copyMcpSnippet();
+    });
+  }
+  const btnMcp = document.getElementById("btnOpenMcp");
+  const btnCloseMcp = document.getElementById("btnCloseMcp");
+  const mcpModal = document.getElementById("mcpModal");
+  if (btnMcp) btnMcp.addEventListener("click", () => openMcpModal());
+  if (btnCloseMcp) btnCloseMcp.addEventListener("click", closeMcpModal);
+  if (mcpModal) {
+    mcpModal.addEventListener("click", (e) => {
+      if (e.target === mcpModal) closeMcpModal();
+    });
+  }
+  const startAll = document.getElementById("btnStartAll");
+  const stopAll = document.getElementById("btnStopAll");
+  if (startAll) {
+    startAll.addEventListener("click", () => {
+      const root = startAll.getAttribute("data-root");
+      if (root) void handleProjectBatchAction("start-all", root);
+    });
+  }
+  if (stopAll) {
+    stopAll.addEventListener("click", () => {
+      const root = stopAll.getAttribute("data-root");
+      if (root) void handleProjectBatchAction("stop-all", root);
+    });
+  }
+  const failedWrap = document.getElementById("kpiFailedWrap");
+  if (failedWrap) {
+    failedWrap.addEventListener("click", () => {
+      state.listFilter = "failed";
+      document.querySelectorAll("[data-list-filter]").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-list-filter") === "failed");
+      });
+      renderServices();
+    });
+  }
+})();
+
+(function initFilterCapsules() {
+  const bar = document.getElementById("filterCapsules");
+  if (!bar) return;
+  bar.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-list-filter]");
+    if (!btn) return;
+    state.listFilter = btn.getAttribute("data-list-filter") || "all";
+    state.statusFilter = "";
+    bar.querySelectorAll(".filter-capsule").forEach((el) => {
+      el.classList.toggle("active", el === btn);
+    });
+    renderServices();
+  });
+})();
+
+(function initDetailDrawer() {
+  const btn = document.getElementById("btnCloseDetail");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      state.selectedServiceKey = null;
+      renderServices();
+      renderDetailDrawer();
+    });
+  }
+  const body = document.getElementById("detailBody");
+  if (body) {
+    body.addEventListener("click", (e) => {
+      const actionBtn = e.target.closest("[data-action]");
+      if (!actionBtn) return;
+      handleServiceAction(
+        actionBtn.getAttribute("data-action"),
+        actionBtn.getAttribute("data-root"),
+        actionBtn.getAttribute("data-name")
+      );
+    });
+  }
+})();
+
+(function initLogResize() {
+  const handle = document.getElementById("logResizeHandle");
+  const drawer = document.getElementById("logDrawer");
+  if (!handle || !drawer) return;
+  const clampH = (h) => Math.max(160, Math.min(window.innerHeight * 0.65, h));
+  const stored = Number(localStorage.getItem("asm_log_drawer_h") || 0);
+  if (stored >= 160) drawer.style.height = clampH(stored) + "px";
+  const persist = (h) => {
+    try {
+      localStorage.setItem("asm_log_drawer_h", String(Math.round(h)));
+    } catch {}
+  };
+  const minBtn = document.getElementById("btnLogMin");
+  const restoreBtn = document.getElementById("btnLogRestore");
+  const maxBtn = document.getElementById("btnLogMax");
+  if (minBtn) minBtn.addEventListener("click", () => {
+    drawer.style.height = "36px";
+    persist(36);
+  });
+  if (restoreBtn) restoreBtn.addEventListener("click", () => {
+    drawer.style.height = "220px";
+    persist(220);
+  });
+  if (maxBtn) maxBtn.addEventListener("click", () => {
+    const h = window.innerHeight * 0.65;
+    drawer.style.height = h + "px";
+    persist(h);
+  });
+  let dragging = false;
+  let startY = 0;
+  let startH = 0;
+  handle.addEventListener("mousedown", (e) => {
+    dragging = true;
+    startY = e.clientY;
+    startH = drawer.getBoundingClientRect().height;
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    drawer.style.height = clampH(startH + (startY - e.clientY)) + "px";
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    persist(drawer.getBoundingClientRect().height);
+  });
+})();
+
 // ---------------------------------------------------------------------------
 // Setting: stop the MCP / Daemon service when the desktop UI is closed
 // ---------------------------------------------------------------------------
 const uiCloseSetting = { stopDaemonOnUiClose: false, loaded: false };
 
 function isTauriShell() {
+  try {
+    if (new URLSearchParams(location.search).get("shell") === "tauri") {
+      sessionStorage.setItem("asm_shell", "tauri");
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (sessionStorage.getItem("asm_shell") === "tauri") return true;
+  } catch {
+    // ignore
+  }
   return Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
 }
+isTauriShell();
 
 function renderStopDaemonToggle() {
   const input = document.getElementById("toggleStopDaemonOnUiClose");
@@ -2927,14 +3601,12 @@ async function loadQueueSnapshot() {
     }
   }
 
+  window.__loadPlugins = loadPlugins;
   btnOpen.addEventListener("click", () => {
-    modal.classList.remove("hidden");
+    openSettings("plugins");
     void loadPlugins();
   });
-  if (btnClose) btnClose.addEventListener("click", () => modal.classList.add("hidden"));
-  modal.addEventListener("click", (e) => {
-    if (e.target === modal) modal.classList.add("hidden");
-  });
+  if (btnClose) btnClose.addEventListener("click", closeSettings);
   if (btnReload) {
     btnReload.addEventListener("click", async () => {
       btnReload.disabled = true;
@@ -3355,16 +4027,11 @@ async function loadQueueSnapshot() {
 
   if (btnOpen && modal) {
     btnOpen.addEventListener("click", () => {
-      modal.classList.remove("hidden");
+      openSettings("theme");
       void loadThemeFromDaemon();
     });
   }
-  if (btnClose) btnClose.addEventListener("click", closeModal);
-  if (modal) {
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal) closeModal();
-    });
-  }
+  if (btnClose) btnClose.addEventListener("click", closeSettings);
 
   // Initial load on page startup
   void loadThemeFromDaemon();

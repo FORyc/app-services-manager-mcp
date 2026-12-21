@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **界面瘦身与冷启动引导**：侧栏固定 224px；顶栏 44px 收口（外观/插件/环境/版本进入左侧「设置」5 Tab：通用、运行环境、外观、插件、版本）；原 6 张 KPI 卡压成 36px 状态条；服务行高度 52–58px，`envWarnings` 与任务队列徽标必显，不随紧凑布局隐藏；右侧 380px 服务详情抽屉承载完整操作；日志抽屉可拖高，支持最多 5 个服务 Tab（LRU 淘汰、独立筛选与实时流），并增加系统日志 / Agent 调用 Tab；空项目展示 3 步引导（检测运行环境 → 导入首个项目 → 一键接入 Cursor / Claude Code）。
+- **MCP 一键无损接入 Cursor 与 Claude Code**：`GET /api/mcp/clients` 探测 `~/.cursor/mcp.json` 与 `~/.claude.json`；`POST /api/mcp/clients/install` 写入前备份（`*.bak.<时间戳毫秒>`，同名追加序号），并增量合并 `app-services-manager` 条目（保留 `env` 等额外字段），不覆盖其他 MCP 服务。配置根节点非对象时拒绝写入。新增 `src/runtime/mcpClientConfig.ts` 与 `tests/mcpClientConfig.test.ts`。
+- **主题色全量走 CSS 变量**：组件样式禁止写死暗色 hex，衍生色使用 `color-mix` 跟随当前皮肤。
+
+### Fixed
+- **Tauri splash 跳转控制台后 F5 误停 Daemon**：从 `desktop/splash` 切入 `http://127.0.0.1:<port>/?shell=tauri`；`isTauriShell()` 识别 query / `sessionStorage.asm_shell` / `__TAURI__`，桌面端不再注册 `pagehide` `sendBeacon`。
+- **多服务日志 Tab 未实现**：`#logServiceTabs` 现由前端维护（最多 5 个，超出淘汰最久未激活；点击切换流与筛选；`×` 关闭单个 Tab）。
+- **MCP 一键写入边界**：解析结果不是纯对象时不覆盖原文件；增量更新保留用户额外字段；备份文件名含毫秒，同秒连续写入追加序号。
+
 ## [0.3.8] - 2026-12-21
 
 ### Added
