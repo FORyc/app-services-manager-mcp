@@ -31,15 +31,26 @@ function parseToolText(result: Awaited<ReturnType<Client["callTool"]>>): any {
   return JSON.parse(text);
 }
 
+async function rmDir(dir: string): Promise<void> {
+  await fs.rm(dir, {
+    recursive: true,
+    force: true,
+    maxRetries: process.platform === "win32" ? 10 : 0,
+    retryDelay: 100,
+  });
+}
+
 describe("MCP Server End-to-End", () => {
   let daemon: DaemonServer;
   let mcpClient: Client;
   let projectDir: string;
+  let stateDir: string;
   let servicePort: number;
 
   beforeAll(async () => {
     servicePort = await getFreePort();
     projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "spring-mcp-e2e-"));
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "spring-mcp-e2e-state-"));
 
     await fs.writeFile(
       path.join(projectDir, ".spring-mcp.yaml"),
@@ -57,10 +68,11 @@ describe("MCP Server End-to-End", () => {
 
     daemon = new DaemonServer({
       port: 0,
+      stateDir,
       writeStateFile: false,
     });
     const state = await daemon.start();
-    const daemonClient = new DaemonClient({ port: state.port, autoStart: false });
+    const daemonClient = new DaemonClient({ port: state.port, autoStart: false, stateDir });
 
     const mcpServer = createSpringMcpServer({
       client: daemonClient,
@@ -77,9 +89,13 @@ describe("MCP Server End-to-End", () => {
   });
 
   afterAll(async () => {
-    await mcpClient.close();
-    await daemon.stop();
-    await fs.rm(projectDir, { recursive: true, force: true });
+    try {
+      await mcpClient.close();
+    } finally {
+      await daemon.stop();
+      await rmDir(projectDir);
+      await rmDir(stateDir);
+    }
   });
 
   it("lists all 15 concise MCP tools", async () => {
@@ -151,7 +167,10 @@ describe("MCP Server End-to-End", () => {
         arguments: { serviceName: "billing-service", timeoutMs: 10000 },
       })
     );
-    expect(restartRes.ready).toBe(true);
+    expect(
+      restartRes.ready,
+      `restart_service ready=false message=${String(restartRes.message)}\nrecentErrorLogs=${JSON.stringify(restartRes.recentErrorLogs ?? [])}`
+    ).toBe(true);
     expect(restartRes.service.status).toBe("running");
 
     // 6. stop_service

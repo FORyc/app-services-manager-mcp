@@ -35,7 +35,14 @@ function getFreePort(): Promise<number> {
 
 afterEach(async () => {
   while (daemons.length) await daemons.pop()!.stop();
-  while (tempDirs.length) await fs.rm(tempDirs.pop()!, { recursive: true, force: true });
+  while (tempDirs.length) {
+    await fs.rm(tempDirs.pop()!, {
+      recursive: true,
+      force: true,
+      maxRetries: process.platform === "win32" ? 10 : 0,
+      retryDelay: 100,
+    });
+  }
 });
 
 function sampleService(over: Partial<DiscoveredService> = {}): DiscoveredService {
@@ -149,7 +156,14 @@ describe("Service parameter overrides", () => {
     await expect(fs.access(ideaXml)).rejects.toThrow();
     const rawFile = await fs.readFile(path.join(stateDir, "service-overrides.json"), "utf8");
     expect(rawFile).toContain("SECRET_TOKEN");
-    expect(rawFile).toContain(path.resolve(projectDir));
+    // JSON.stringify escapes Windows `\` as `\\`; compare the parsed path, not a raw substring.
+    const persisted = JSON.parse(rawFile) as {
+      overrides: Array<{ projectRoot: string; serviceName: string; env?: Record<string, string> }>;
+    };
+    expect(persisted.overrides).toHaveLength(1);
+    expect(persisted.overrides[0].projectRoot).toBe(path.resolve(projectDir));
+    expect(persisted.overrides[0].serviceName).toBe("demo-service");
+    expect(persisted.overrides[0].env?.SECRET_TOKEN).toBe("never-log-me");
 
     const logs = (await (await fetch(`${base}/api/system-logs`)).json()) as {
       entries: Array<{ event: string; meta?: Record<string, unknown> }>;
