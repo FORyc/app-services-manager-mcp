@@ -1,4 +1,4 @@
-﻿import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { QueueTaskKind, ResolvedTarget } from "../types.js";
 import { redactSecrets } from "./redactSecrets.js";
 
@@ -57,7 +57,10 @@ export class OperationHistory {
     if (!failed) return;
     const stage = op.action === "install" ? "install" : ["full_build", "incremental_build", "compile"].includes(op.action) ? "build"
       : ["start", "restart"].includes(op.action) ? "start" : "unknown";
-    const detail = [op.firstFatalError, error instanceof Error ? redactSecrets(error.message) : ""].join(" ");
+    const message = error && typeof error === "object" && "message" in error && typeof error.message === "string"
+      ? redactSecrets(error.message).trim() : "";
+    if (op.firstFatalError === null && message) op.firstFatalError = message.replace(/\s+/g, " ").slice(0, 300);
+    const detail = [op.firstFatalError, message].join(" ");
     const suggestion = /EADDRINUSE|address already in use/i.test(detail) ? "检查端口占用进程"
       : /EACCES|permission denied/i.test(detail) ? "检查当前用户的访问权限" : null;
     const exitCode = error && typeof error === "object" && "exitCode" in error && typeof error.exitCode === "number" ? error.exitCode : null;

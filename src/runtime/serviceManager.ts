@@ -216,9 +216,10 @@ export async function probeRuntime(service: Pick<DiscoveredService, "readiness" 
       if (owned === false) return { ...base, listenerPid, ownershipSuspect: true, readinessState: "ownership_suspect", readinessEvidence: "pid_mismatch", readinessDetail: `受管 PID ${managedPid} 与监听 PID ${listenerPid} 归属不符` };
       if (!owned) return { ...base, listenerPid, readinessState: "unknown", readinessEvidence: "unknown", readinessDetail: "无法验证进程归属" };
       if (!url) return { ...base, listenerPid, readinessState: "port_listening", readinessEvidence: "port_listening", readinessDetail: `已监听 TCP 127.0.0.1:${port}` };
-      const res = await fetchLocalHealth(url.href, 800);
-      await res.body?.cancel();
-      if (res.ok && (await listeningProcess(port, host))?.pid === listenerPid) return { ...base, listenerPid, readinessState: "ready", readinessEvidence: "health_endpoint", readinessDetail: `HTTP ${url.pathname} ${res.status}` };
+      const res = await fetchLocalHealth(url.href, 800).catch(() => undefined);
+      await res?.body?.cancel().catch(() => {});
+      if (!res?.ok && !service.readiness?.healthUrl) return { ...base, listenerPid, readinessState: "port_listening", readinessEvidence: "port_listening", readinessDetail: `受管进程已监听 TCP ${host}:${port}，未检测到可用的健康端点` };
+      if (res?.ok && (await listeningProcess(port, host))?.pid === listenerPid) return { ...base, listenerPid, readinessState: "ready", readinessEvidence: "health_endpoint", readinessDetail: `HTTP ${url.pathname} ${res.status}` };
     }
   } catch { /* 暂无健康响应。 */ }
   return { ...base, readinessState: "pending", readinessEvidence: "none", readinessDetail: "尚无就绪证据" };

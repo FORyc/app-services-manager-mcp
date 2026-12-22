@@ -46,6 +46,25 @@ it("分页隔离操作，限制行数和字节数，后续成功清除失败摘�
   expect(history.page("成功")).toBeUndefined();
 });
 
+it("受管 Spring Boot 服务遇到 404 时仅推断的健康端点降级为端口监听", async () => {
+  const service = { kind: "spring-boot" as const, port: 18080, actuatorBasePath: "/actuator" };
+  vi.spyOn(ports, "listeningProcess").mockResolvedValue({ pid: 2 });
+  vi.spyOn(ports, "listenerBelongsTo").mockResolvedValue(true);
+  const fetch = vi.fn(async () => new Response(null, { status: 404 }));
+  vi.stubGlobal("fetch", fetch);
+  const healthUrl = "http://127.0.0.1:18080/actuator/health";
+  expect(await probeRuntime(service, "starting", 1)).toMatchObject({ readinessState: "port_listening", readinessEvidence: "port_listening" });
+  expect(fetch).toHaveBeenCalledWith(new URL(healthUrl), expect.anything());
+  expect(await probeRuntime({ ...service, readiness: { healthUrl } }, "starting", 1)).toMatchObject({ readinessState: "pending", readinessEvidence: "none" });
+});
+
+it("从异常消息提取脱敏且限长的单行失败原因", () => {
+  const history = new OperationHistory();
+  const op = history.begin("操作", { targetId: "甲", projectId: "乙", serviceId: "丙" }, "start");
+  history.finish(op, true, new Error("  启动失败\npassword=abcdef " + "甲".repeat(300)));
+  expect(history.snapshot("甲").lastFailure?.firstFatalError).toBe(("启动失败 password=[REDACTED] " + "甲".repeat(300)).slice(0, 300));
+});
+
 it.each(["Basic abc", "token=abc", "passwd=abc", "secret=abc", "api_key=abc", "apikey=abc",
   "GITHUB_TOKEN=abc", "ghp_abc", "sk-abc", "jdbc:mysql://user:abc@host", "jdbc:oracle:thin:user/abc@host"])("遮盖凭据 %s", value => {
   expect(redactSecrets(value)).not.toContain("abc");

@@ -1,4 +1,4 @@
-﻿export function redactSecrets(text: string): string {
+export function redactSecrets(text: string): string {
   return text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[REDACTED]")
     .replace(/(\b(?:Bearer|Basic)\s+)[^\s,;"']+/gi, "$1[REDACTED]")
