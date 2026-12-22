@@ -48,6 +48,54 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+/** Split JVM args by line then whitespace, keeping single/double quoted segments. */
+function parseJvmArgsText(input) {
+  if (input == null || String(input).trim() === "") return [];
+  const tokens = [];
+  const lines = String(input).split(/\r?\n/);
+  for (const line of lines) {
+    let current = "";
+    let quote = null;
+    let escaping = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (escaping) {
+        current += ch;
+        escaping = false;
+        continue;
+      }
+      if (ch === "\\" && quote !== "'") {
+        const next = line[i + 1];
+        if (next === '"' || next === "'" || next === "\\") {
+          escaping = true;
+          continue;
+        }
+        current += ch;
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) quote = null;
+        else current += ch;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        if (current.length > 0) {
+          tokens.push(current);
+          current = "";
+        }
+        continue;
+      }
+      current += ch;
+    }
+    if (current.length > 0) tokens.push(current);
+  }
+  return tokens;
+}
+
 function showToast(msg, duration = 2800) {
   const el = document.getElementById("toast");
   el.textContent = msg;
@@ -316,6 +364,8 @@ function renderServiceCard(svc) {
       const statusLabel = STATUS_LABELS[svc.status] || svc.status;
 
       const isFrontend = svc.kind === "frontend";
+      const isPython = svc.kind === "python";
+      const isGo = svc.kind === "go";
       const profiles = Array.from(
         new Set(
           isFrontend
@@ -339,14 +389,24 @@ function renderServiceCard(svc) {
 
       const buildBadgeCls = isFrontend
         ? "badge-pm"
-        : svc.buildTool === "maven"
-          ? "badge-maven"
-          : svc.buildTool === "gradle"
-            ? "badge-gradle"
-            : "";
+        : isPython
+          ? svc.pythonRuntime === "uv" || svc.buildTool === "uv"
+            ? "badge-uv"
+            : "badge-python"
+          : isGo
+            ? "badge-go"
+            : svc.buildTool === "maven"
+              ? "badge-maven"
+              : svc.buildTool === "gradle"
+                ? "badge-gradle"
+                : "";
       const feBadge = isFrontend
         ? `<span class="badge badge-fe">${escapeHtml((svc.framework || "frontend").toUpperCase())}</span>`
-        : "";
+        : isPython
+          ? `<span class="badge badge-python">${escapeHtml((svc.pythonRuntime === "uv" ? "UV" : "PYTHON") + (svc.pythonFramework ? " · " + String(svc.pythonFramework).toUpperCase() : ""))}</span>`
+          : isGo
+            ? `<span class="badge badge-go">GO</span>`
+            : "";
       const envReqBadge = isFrontend && svc.requiredNodeVersion
         ? `<span class="badge mono">Node ${escapeHtml(svc.requiredNodeVersion)}</span>`
         : !isFrontend && svc.requiredJavaVersion
@@ -387,7 +447,7 @@ function renderServiceCard(svc) {
               </span>
               <span class="service-name">${escapeHtml(svc.name)}</span>
               ${feBadge}
-              <span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>
+              ${isPython || isGo ? "" : `<span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>`}
               ${ideaBadge}
               ${envReqBadge}
               <span class="service-badges">${mustBadges}</span>
@@ -622,7 +682,7 @@ function renderOverrideForm(svc) {
     <div class="ov-field"><label>环境变量</label>${envRows}
       <button type="button" class="btn btn-xs btn-ghost" id="ovEnvAdd">+ 添加</button>
     </div>
-    <div class="ov-field"><label>JVM 参数</label><textarea class="input ov-jvm" id="ovJvmArgs">${escapeHtml(ov.jvmArgs || "")}</textarea></div>
+    <div class="ov-field"><label>JVM 参数</label><textarea class="input ov-jvm" id="ovJvmArgs" placeholder="按空白拆分，支持单双引号；也可一行一个。例：-Xmx512m -Dfoo=&quot;bar baz&quot;">${escapeHtml(ov.jvmArgs || "")}</textarea></div>
     ${svc.pendingRestart ? '<div class="ov-hint">服务正在运行，保存后需重启生效</div>' : ""}
     <div class="ov-actions">
       <button type="button" class="btn btn-primary" id="ovSave">保存覆盖</button>
@@ -715,7 +775,7 @@ function renderServices() {
             <div class="empty-guide-num">1</div>
             <div>
               <h4>检测运行环境</h4>
-              <p>先确认本机 JDK / Maven / Node 是否齐全，避免导入后才发现无法启动。</p>
+              <p>先确认本机 JDK / Maven / Node / Python（uv / venv / poetry）/ Go 是否齐全，避免导入后才发现无法启动。</p>
               <button class="btn btn-primary" onclick="openSettings('env')">打开运行环境</button>
             </div>
           </div>
@@ -1598,6 +1658,159 @@ async function importProjectPath(targetPath) {
   }
 }
 
+const agentActivityState = {
+  recent: [],
+  latest: null,
+  dismissed: false,
+  popoverOpen: false,
+  pollTimer: null,
+};
+
+function agentActivityVisible() {
+  if (agentActivityState.dismissed) return false;
+  const latest = agentActivityState.latest;
+  if (!latest) return false;
+  if (latest.status === "running") return true;
+  return true;
+}
+
+function formatAgentActivityLine(ev) {
+  if (!ev) return "Agent 空闲";
+  const status =
+    ev.status === "running" ? "进行中" : ev.status === "error" ? "失败" : "完成";
+  const dur = typeof ev.durationMs === "number" ? " · " + ev.durationMs + "ms" : "";
+  const extra = ev.status === "error" ? " · " + (ev.error || ev.resultSummary || "") : ev.resultSummary ? " · " + ev.resultSummary : "";
+  return (ev.client || "mcp") + " · " + (ev.tool || "") + " · " + status + dur + extra;
+}
+
+function renderAgentActivityBar() {
+  const bar = document.getElementById("agentActivityBar");
+  if (!bar) return;
+  const show = agentActivityVisible();
+  bar.hidden = !show;
+  bar.classList.toggle("is-idle", !show);
+  const latest = agentActivityState.latest;
+  bar.classList.toggle("status-running", latest && latest.status === "running");
+  bar.classList.toggle("status-ok", latest && latest.status === "ok");
+  bar.classList.toggle("status-error", latest && latest.status === "error");
+  const summary = document.getElementById("agentActivitySummary");
+  if (summary) {
+    const text = formatAgentActivityLine(latest);
+    summary.textContent = text;
+    summary.title = text;
+  }
+  const pop = document.getElementById("agentActivityPopover");
+  if (pop) pop.classList.toggle("hidden", !agentActivityState.popoverOpen);
+  const list = document.getElementById("agentActivityRecent");
+  if (list) {
+    const rows = (agentActivityState.recent || []).slice(-10).reverse();
+    list.innerHTML = rows
+      .map((ev) => {
+        const st = ev.status === "running" ? "进行中" : ev.status === "error" ? "失败" : "成功";
+        return (
+          '<div class="agent-activity-recent-row">' +
+          '<span class="mono">' +
+          escapeHtml(fmtTime(ev.timestamp)) +
+          "</span><span>" +
+          escapeHtml(ev.tool || "") +
+          "</span><span>" +
+          escapeHtml(st) +
+          "</span></div>"
+        );
+      })
+      .join("");
+  }
+}
+
+function applyAgentActivityPayload(data) {
+  if (!data) return;
+  const prevId = agentActivityState.latest && agentActivityState.latest.id;
+  const prevStatus = agentActivityState.latest && agentActivityState.latest.status;
+  if (Array.isArray(data.recent)) agentActivityState.recent = data.recent;
+  else if (Array.isArray(data.activities)) agentActivityState.recent = data.activities;
+  if (data.activity) agentActivityState.latest = data.activity;
+  else if (data.latest) agentActivityState.latest = data.latest;
+  else if (agentActivityState.recent.length) {
+    agentActivityState.latest = agentActivityState.recent[agentActivityState.recent.length - 1];
+  }
+  const next = agentActivityState.latest;
+  if (
+    next &&
+    (next.id !== prevId || (next.status === "running" && prevStatus !== "running"))
+  ) {
+    agentActivityState.dismissed = false;
+  }
+  renderAgentActivityBar();
+}
+
+async function fetchAgentActivity() {
+  try {
+    const res = await api("/api/agent-activity?limit=50");
+    applyAgentActivityPayload(res);
+  } catch {
+    // ignore
+  }
+}
+
+function initAgentActivityBar() {
+  const btnLogs = document.getElementById("btnAgentViewLogs");
+  const btnErr = document.getElementById("btnAgentViewErrors");
+  const btnRecent = document.getElementById("btnAgentRecent");
+  const btnDismiss = document.getElementById("btnAgentDismiss");
+  const btnAudit = document.getElementById("btnAgentFullAudit");
+  if (btnLogs) {
+    btnLogs.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const svc = findServiceByKey(state.selectedServiceKey);
+      if (svc) openLogDrawer(svc.projectRoot, svc.name, "live");
+      else openSysLogsModal("system");
+    });
+  }
+  if (btnErr) {
+    btnErr.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const svc = findServiceByKey(state.selectedServiceKey);
+      if (svc) openLogDrawer(svc.projectRoot, svc.name, "errors");
+      else {
+        const drawer = document.getElementById("logDrawer");
+        if (drawer) drawer.classList.remove("hidden");
+        setLogTab("errors");
+      }
+    });
+  }
+  if (btnRecent) {
+    btnRecent.addEventListener("click", (e) => {
+      e.stopPropagation();
+      agentActivityState.popoverOpen = !agentActivityState.popoverOpen;
+      renderAgentActivityBar();
+    });
+  }
+  if (btnDismiss) {
+    btnDismiss.addEventListener("click", (e) => {
+      e.stopPropagation();
+      agentActivityState.dismissed = true;
+      agentActivityState.popoverOpen = false;
+      renderAgentActivityBar();
+    });
+  }
+  if (btnAudit) {
+    btnAudit.addEventListener("click", (e) => {
+      e.stopPropagation();
+      agentActivityState.popoverOpen = false;
+      renderAgentActivityBar();
+      openSysLogsModal("agent");
+    });
+  }
+  document.addEventListener("click", () => {
+    if (!agentActivityState.popoverOpen) return;
+    agentActivityState.popoverOpen = false;
+    renderAgentActivityBar();
+  });
+  void fetchAgentActivity();
+  clearInterval(agentActivityState.pollTimer);
+  agentActivityState.pollTimer = setInterval(() => void fetchAgentActivity(), 2500);
+}
+
 // SSE Real-time connection
 function connectSse() {
   const es = new EventSource("/api/events");
@@ -1644,6 +1857,12 @@ function connectSse() {
   });
   es.addEventListener("projects_changed", () => {
     void refreshAll();
+  });
+  es.addEventListener("agent_activity", (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      applyAgentActivityPayload(data);
+    } catch {}
   });
 }
 
@@ -2592,6 +2811,37 @@ function renderEnvModal() {
     )
     .join(" ");
 
+  const pythonsHtml = (inv.pythons || []).length
+    ? inv.pythons
+        .map(
+          (p) =>
+            '<div class="env-rt-item"><span class="badge badge-python">' +
+            escapeHtml((p.kind || "python").toUpperCase()) +
+            '</span> <span class="mono">' +
+            escapeHtml(p.version || "") +
+            '</span> <span class="env-src-tag">' +
+            escapeHtml(p.source || "") +
+            '</span><div class="env-rt-path mono">' +
+            escapeHtml(p.bin || "") +
+            "</div></div>"
+        )
+        .join("")
+    : '<div class="env-rt-empty">未检测到 Python / uv / poetry</div>';
+  const gosHtml = (inv.gos || []).length
+    ? inv.gos
+        .map(
+          (g) =>
+            '<div class="env-rt-item"><span class="badge badge-go">Go</span> <span class="mono">' +
+            escapeHtml(g.version || "") +
+            '</span> <span class="env-src-tag">' +
+            escapeHtml(g.source || "") +
+            '</span><div class="env-rt-path mono">' +
+            escapeHtml(g.bin || "") +
+            "</div></div>"
+        )
+        .join("")
+    : '<div class="env-rt-empty">未检测到 Go 工具链</div>';
+
   rtGrid.innerHTML =
     '<div class="env-card"><div class="env-card-title">Java JDK (' +
     (inv.jdks || []).length +
@@ -2608,7 +2858,17 @@ function renderEnvModal() {
     "</div>" +
     '<div class="env-card"><div class="env-card-title">前端包管理器</div><div class="env-pm-wrap">' +
     pmHtml +
-    "</div></div>";
+    "</div></div>" +
+    '<div class="env-card"><div class="env-card-title">Python (uv / venv / poetry) (' +
+    (inv.pythons || []).length +
+    ")</div>" +
+    pythonsHtml +
+    "</div>" +
+    '<div class="env-card"><div class="env-card-title">Go (' +
+    (inv.gos || []).length +
+    ")</div>" +
+    gosHtml +
+    "</div>";
 
   // Per-project diagnostics, build tool version overrides & custom dependency config files
   const projEl = document.getElementById("envProjectsList");
@@ -2980,7 +3240,7 @@ document.getElementById("envModal").addEventListener("click", (ev) => {
   if (ev.target.id === "envModal") closeEnvModal();
 });
 document.getElementById("btnRefreshEnv").addEventListener("click", () => {
-  showToast("正在重新扫描本机 JDK / Maven / Node...");
+  showToast("正在重新扫描本机 JDK / Maven / Node / Python / Go...");
   void loadEnvInventory(true);
 });
 document.getElementById("btnSaveMirror").addEventListener("click", async () => {
@@ -3209,6 +3469,7 @@ if (!qsInit.has("nosse")) {
 if (!new URLSearchParams(location.search).has("nosse")) {
   window.addEventListener("load", () => setTimeout(connectSse, 80));
 }
+window.addEventListener("load", () => setTimeout(initAgentActivityBar, 90));
 
 function switchSettingsTab(tab) {
   state.settingsTab = tab || "general";
@@ -3590,10 +3851,7 @@ async function saveOverrideFromForm() {
     programArgs: String(state.overrideDraft.programArgs || "")
       .split(/\s+/)
       .filter(Boolean),
-    jvmArgs: String(state.overrideDraft.jvmArgs || "")
-      .split(/\n/)
-      .map((s) => s.trim())
-      .filter(Boolean),
+    jvmArgs: parseJvmArgsText(String(state.overrideDraft.jvmArgs || "")),
     env,
   };
   try {
@@ -3832,28 +4090,10 @@ async function saveStopDaemonOnUiClose(checked) {
   void loadAppSettings();
   void loadQueueSnapshot();
 
-  // Browser / "asm-mcp ui" mode only. Inside Tauri, pagehide fires on webview
-  // reload/navigate and must NOT stop the Daemon; window close is handled by
-  // the native shell (handle_ui_close).
-  if (!isTauriShell()) {
-    window.addEventListener("pagehide", (event) => {
-      if (event.persisted) return;
-      if (!uiCloseSetting.stopDaemonOnUiClose) return;
-      try {
-        if (navigator.sendBeacon) {
-          const blob = new Blob(["{}"], { type: "text/plain" });
-          if (navigator.sendBeacon("/api/shutdown", blob)) return;
-        }
-      } catch {
-        // fall through to keepalive fetch
-      }
-      try {
-        void fetch("/api/shutdown", { method: "POST", keepalive: true }).catch(() => undefined);
-      } catch {
-        // ignore
-      }
-    });
-  }
+  // Only the native desktop shell (Tauri / ?shell=tauri) may stop the Daemon on
+  // window close via handle_ui_close. Regular browser refresh or closing a tab
+  // must never send /api/shutdown — pagehide fires for both and would false-stop.
+  void isTauriShell();
 })();
 
 async function loadQueueSnapshot() {

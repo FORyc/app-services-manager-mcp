@@ -13,7 +13,7 @@
 - [x] **v0.3.8**：本地内置暗色 Loading/失败诊断页 + 关闭重开竞态修复
 - [x] **v0.4.0**：界面瘦身（顶栏收口进左侧设置、6 张 KPI 卡压成紧凑状态条、服务紧凑行 + 详情抽屉、状态筛选 + 多 Tab 可调高日志抽屉）+ 冷启动 3 步引导与 Cursor/Claude Code MCP 一键接入
 - [x] **v0.5.0**：服务级参数可视化覆盖、自定义启动组（Launch Groups）+ `dependsOn` 有序启动、端口冲突诊断与一键释放
-- [ ] **v0.6.0**：主界面 Agent 实时活动条 + Python（`uv` / `venv` / `poetry` + FastAPI / Uvicorn / Flask）与 Go（`go.mod` / `cmd/*`）适配器
+- [x] **v0.6.0**：主界面 Agent 实时活动条 + Python（`uv` / `venv` / `poetry` + FastAPI / Uvicorn / Flask / Django）与 Go（`go.mod` / `cmd/*`）适配器
 - [ ] **v0.7.0**：本地中间件状态感知（MySQL / Redis / Nacos / Docker Compose 在线探测与启动前提醒；不含局域网暴露）
 
 ## 规划中的功能
@@ -25,7 +25,7 @@
 - [x] **系统日志查看入口**：在桌面端增加「系统日志 / 调用记录」视图，支持筛选、导出与一键反馈排查。
 
 ### 2. 项目运行环境依赖管理
-- [x] **本地环境自动探测**：导入项目或启动前自动检测本机 JDK（及版本匹配）、Maven、Gradle、Node.js 等依赖是否齐全。
+- [x] **本地环境自动探测**：导入项目或启动前自动检测本机 JDK（及版本匹配）、Maven、Gradle、Node.js、Python（uv / venv / poetry）与 Go 等依赖是否齐全。
 - [x] **多版本 JDK / 构建工具管理**：支持按项目或按服务指定不同 JDK 版本（如 JDK 8 / 11 / 17 / 21）与 Maven/Gradle 路径。
 - [x] **缺失依赖引导与一键安装**：在缺少 JDK / Maven 等运行环境的机器上，提供清晰缺失提示，并支持自动下载/托管安装（如 Adoptium/Temurin JDK、Maven Wrapper/二进制包等）或引导配置镜像源。
 
@@ -44,8 +44,8 @@
 - [x] **界面手动指定具体依赖配置文件**：在桌面端支持按项目通过文件选择器或路径手动指定专属依赖配置文件（如不同 Maven 项目加载各自的 `settings.xml`、自定义本地仓库路径、Gradle `init.gradle`、前端 `.npmrc` 等），并在编译与启动时自动生效。
 
 ### 6. 多语言项目接入（Python、Go 等）
-- [ ] **Python 项目支持**：支持自动识别与纳管 Python 服务（如 FastAPI / Flask / Django、虚拟环境 `venv` / `uv` / `poetry` / `conda`、`pyproject.toml` / `requirements.txt`）。
-- [ ] **Go 项目支持**：支持自动识别与纳管 Go 服务（`go.mod`、`cmd/*` 入口、多版本 Go 运行时与构建/运行参数）。
+- [x] **Python 项目支持**：支持自动识别与纳管 Python 服务（如 FastAPI / Flask / Django、虚拟环境 `venv` / `uv` / `poetry`、`pyproject.toml` / `requirements.txt`）。
+- [x] **Go 项目支持**：支持自动识别与纳管 Go 服务（`go.mod`、`cmd/*` 入口、根 `main.go` 与 `go run`）。
 - [ ] **更多语言扩展**：逐步覆盖 Rust、.NET、PHP 等常见后端服务形态，与现有项目分组、日志排查及 MCP 能力统一联动。
 
 ### 7. 项目 Logo 与品牌视觉

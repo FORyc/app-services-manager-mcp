@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { DiscoveredService, ServiceOverrideRecord, ServiceParamOverride } from "../types.js";
+import { parseJvmArgs } from "./jvmArgs.js";
 
 export const SERVICE_OVERRIDES_FILENAME = "service-overrides.json";
 
@@ -31,8 +32,13 @@ export function sanitizeOverride(input: ServiceParamOverride | undefined | null)
   }
   if (typeof input.profile === "string" && input.profile.trim()) out.profile = input.profile.trim();
   if (typeof input.script === "string" && input.script.trim()) out.script = input.script.trim();
-  if (Array.isArray(input.jvmArgs)) {
-    out.jvmArgs = input.jvmArgs.map((a) => String(a)).filter((a) => a.length > 0);
+  const rawJvm = (input as { jvmArgs?: unknown }).jvmArgs;
+  if (typeof rawJvm === "string") {
+    const parsed = parseJvmArgs(rawJvm);
+    if (parsed.length > 0) out.jvmArgs = parsed;
+  } else if (Array.isArray(rawJvm)) {
+    const parsed = parseJvmArgs(input.jvmArgs);
+    if (parsed.length > 0) out.jvmArgs = parsed;
   }
   if (Array.isArray(input.programArgs)) {
     out.programArgs = input.programArgs.map((a) => String(a)).filter((a) => a.length > 0);

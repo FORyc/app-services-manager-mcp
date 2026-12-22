@@ -1,6 +1,20 @@
-export type BuildTool = "maven" | "gradle" | "custom" | "npm" | "pnpm" | "yarn" | "bun";
+export type BuildTool =
+  | "maven"
+  | "gradle"
+  | "custom"
+  | "npm"
+  | "pnpm"
+  | "yarn"
+  | "bun"
+  | "uv"
+  | "poetry"
+  | "pip"
+  | "go";
 
-export type ServiceKind = "spring-boot" | "frontend";
+export type ServiceKind = "spring-boot" | "frontend" | "python" | "go";
+
+export type PythonFramework = "fastapi" | "flask" | "django" | "python";
+export type PythonRuntime = "uv" | "venv" | "poetry" | "system";
 
 export type FrontendFramework =
   | "vite"
@@ -74,7 +88,7 @@ export interface ProjectConfigFile {
 export interface DiscoveredService {
   /** Logical service name (unique within projectRoot) */
   name: string;
-  /** Service kind: Spring Boot backend or Frontend dev app (default: "spring-boot") */
+  /** Service kind: Spring Boot, frontend, Python, or Go (default: "spring-boot") */
   kind?: ServiceKind;
   /** Absolute normalized path to project root */
   projectRoot: string;
@@ -111,6 +125,8 @@ export interface DiscoveredService {
   nodeHome?: string;
   /** IDEA SHORTEN_COMMAND_LINE (MANIFEST / NONE / CLASSPATH_FILE / ARGS_FILE). */
   shortenCommandLine?: string;
+  pythonFramework?: PythonFramework;
+  pythonRuntime?: PythonRuntime;
 }
 
 export interface ExternalProcessInfo {
@@ -158,6 +174,8 @@ export interface ServiceRuntimeInfo {
   hasNodeModules?: boolean;
   requiredJavaVersion?: string;
   requiredNodeVersion?: string;
+  pythonFramework?: PythonFramework;
+  pythonRuntime?: PythonRuntime;
   envWarnings?: string[];
   arthasAttached?: boolean;
   arthasHttpPort?: number;
@@ -427,6 +445,19 @@ export interface DetectedPackageManager {
   available: boolean;
 }
 
+export interface DetectedPython {
+  version: string;
+  bin: string;
+  kind: PythonRuntime;
+  source: RuntimeSource | "uv" | "poetry" | "venv";
+}
+
+export interface DetectedGo {
+  version: string;
+  bin: string;
+  source: RuntimeSource;
+}
+
 export interface EnvMirrorConfig {
   preset?: "official" | "china" | "custom";
   adoptiumBaseUrl?: string;
@@ -494,6 +525,8 @@ export interface ProjectEnvDiagnostic {
   status: EnvHealthStatus;
   hasJavaServices: boolean;
   hasFrontendServices: boolean;
+  hasPythonServices?: boolean;
+  hasGoServices?: boolean;
   requiredJavaVersion?: string;
   requiredNodeVersion?: string;
   requiredBuildTool?: "maven" | "gradle";
@@ -509,7 +542,7 @@ export interface ProjectEnvDiagnostic {
   effectiveConfig?: EffectiveProjectConfigSummary;
   issues: Array<{
     severity: "missing" | "warning";
-    kind: "jdk" | "maven" | "gradle" | "node" | "packageManager" | "node_modules" | "config";
+    kind: "jdk" | "maven" | "gradle" | "node" | "packageManager" | "node_modules" | "config" | "python" | "uv" | "go";
     message: string;
     hint: string;
     installable?: { kind: "jdk" | "maven" | "node"; version: string };
@@ -538,6 +571,8 @@ export interface EnvInventory {
   gradles: DetectedBuildTool[];
   nodes: DetectedNode[];
   packageManagers: DetectedPackageManager[];
+  pythons: DetectedPython[];
+  gos: DetectedGo[];
   config: EnvConfigFile;
   projects: ProjectEnvDiagnostic[];
   installJobs: EnvInstallJob[];
@@ -623,7 +658,42 @@ export type DaemonEvent =
     }
   | { type: "daemon_stats"; timestamp: string; stats: DaemonStats }
   | { type: "env_install_job"; timestamp: string; job: EnvInstallJob }
-  | { type: "queue_update"; timestamp: string; queue: TaskQueuePublicSnapshot };
+  | { type: "queue_update"; timestamp: string; queue: TaskQueuePublicSnapshot }
+  | {
+      type: "agent_activity";
+      timestamp: string;
+      activity: AgentActivityEvent;
+      recent: AgentActivityEvent[];
+    };
+
+export type AgentActivityStatus = "running" | "ok" | "error";
+
+export interface AgentActivityEvent {
+  id: string;
+  timestamp: string;
+  finishedAt?: string;
+  tool: string;
+  client: string;
+  args: unknown;
+  status: AgentActivityStatus;
+  durationMs?: number;
+  resultSummary?: string;
+  error?: string;
+}
+
+export interface AgentActivityInput {
+  id?: string;
+  timestamp?: string;
+  finishedAt?: string;
+  tool?: string;
+  client?: string;
+  args?: unknown;
+  status?: AgentActivityStatus | string;
+  durationMs?: number;
+  resultSummary?: string;
+  error?: string;
+  ok?: boolean;
+}
 
 export interface ProjectIdentity {
   projectRoot: string;

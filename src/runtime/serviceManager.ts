@@ -839,6 +839,8 @@ export class ServiceManager {
       hasNodeModules: service.hasNodeModules,
       requiredJavaVersion: service.requiredJavaVersion,
       requiredNodeVersion: service.requiredNodeVersion,
+      pythonFramework: service.pythonFramework,
+      pythonRuntime: service.pythonRuntime,
       envWarnings: envWarnings.length > 0 ? envWarnings : undefined,
       arthasAttached: this.arthasManager.isAttached(service.projectRoot, service.name).attached || undefined,
       arthasHttpPort: this.arthasManager.isAttached(service.projectRoot, service.name).httpPort,
@@ -1142,7 +1144,7 @@ export class ServiceManager {
     service: DiscoveredService,
     inst: ManagedInstance
   ): Promise<void> {
-    if (service.command || service.kind === "frontend") return;
+    if (service.command || service.kind === "frontend" || service.kind === "python" || service.kind === "go") return;
     const hasPlugin = await moduleOrParentHasSpringBootMavenPlugin(
       service.moduleDir,
       service.projectRoot
@@ -1422,7 +1424,10 @@ export class ServiceManager {
     const launchSpec = await this.buildLaunchSpec(service, {
       profile: activeProfile,
       script: service.kind === "frontend" ? activeProfile : options.script,
-      debugPort: service.kind === "frontend" ? undefined : debugPort,
+      debugPort:
+        service.kind === "frontend" || service.kind === "python" || service.kind === "go"
+          ? undefined
+          : debugPort,
       jvmArgs: options.jvmArgs,
       env: options.env,
       effectiveEnv,
@@ -1560,8 +1565,8 @@ export class ServiceManager {
 
     const healthUrl =
       service.readiness?.healthUrl ??
-      (service.kind === "frontend"
-        ? `http://127.0.0.1:${service.port}/`
+      (service.kind === "frontend" || service.kind === "python" || service.kind === "go"
+        ? `http://127.0.0.1:${service.port}${this.languageRegistry.findForService(service)?.getDefaultHealthCheck(service).path || "/"}`
         : `http://127.0.0.1:${service.managementPort ?? service.port}${service.actuatorBasePath}/health`);
 
     const pollInterval = setInterval(async () => {
@@ -1569,7 +1574,11 @@ export class ServiceManager {
       if (!inst.pid || !isProcessAlive(inst.pid)) return;
       try {
         const res = await fetch(healthUrl, { signal: AbortSignal.timeout(800) });
-        if (service.kind === "frontend" ? res.status < 500 : res.ok) {
+        if (
+          service.kind === "frontend" || service.kind === "python" || service.kind === "go"
+            ? res.status < 500
+            : res.ok
+        ) {
           inst.status = "running";
           inst.logBuffer.setPhase("runtime");
           this.emitStatus(inst);
@@ -1875,8 +1884,8 @@ export class ServiceManager {
       : `/${service.actuatorBasePath}`;
     const actuatorUrl =
       service.readiness?.healthUrl ??
-      (service.kind === "frontend"
-        ? `http://127.0.0.1:${service.port}/`
+      (service.kind === "frontend" || service.kind === "python" || service.kind === "go"
+        ? `http://127.0.0.1:${service.port}${this.languageRegistry.findForService(service)?.getDefaultHealthCheck(service).path || "/"}`
         : `http://127.0.0.1:${actuatorPort}${basePath}/health`);
 
     let actuatorReachable = false;
@@ -1896,7 +1905,12 @@ export class ServiceManager {
       } else {
         const text = await res.text();
         actuatorBody = text.slice(0, 500);
-        actuatorStatus = (service.kind === "frontend" ? res.status < 500 : res.ok) ? "UP" : `HTTP_${res.status}`;
+        actuatorStatus =
+          (service.kind === "frontend" || service.kind === "python" || service.kind === "go"
+            ? res.status < 500
+            : res.ok)
+            ? "UP"
+            : `HTTP_${res.status}`;
       }
     } catch {
       actuatorReachable = false;
@@ -1938,13 +1952,13 @@ export class ServiceManager {
     const service = await this.resolveService(req.projectRoot, req.serviceName);
     const runtime = await this.buildRuntimeInfo(service);
 
-    if (service.kind === "frontend") {
+    if (service.kind === "frontend" || service.kind === "python" || service.kind === "go") {
       return {
         ok: false,
         action: req.action,
         serviceId: runtime.serviceId,
         durationMs: 0,
-        message: `Service "${runtime.serviceId}" is a frontend service; debug_java_service is only for Java services.`,
+        message: `Service "${runtime.serviceId}" is a ${service.kind} service; debug_java_service is only for Java services.`,
         error: "UNSUPPORTED_SERVICE_KIND",
       };
     }

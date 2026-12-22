@@ -1,4 +1,5 @@
 import { spawn, execFile, type ChildProcess, type SpawnOptions } from "node:child_process";
+import fs from "node:fs/promises";
 
 export function isWindows(): boolean {
   return process.platform === "win32";
@@ -75,9 +76,74 @@ function runTaskkill(pid: number): Promise<boolean> {
   });
 }
 
+function pgrepChildren(pid: number): Promise<number[]> {
+  return new Promise((resolve) => {
+    execFile("pgrep", ["-P", String(pid)], { windowsHide: true, timeout: 1500 }, (err, stdout) => {
+      if (err || !stdout) {
+        resolve([]);
+        return;
+      }
+      resolve(
+        stdout
+          .split(/\r?\n/)
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      );
+    });
+  });
+}
+
+async function listDirectChildren(pid: number): Promise<number[]> {
+  if (isWindows() || !pid || pid <= 0) return [];
+  if (process.platform === "linux") {
+    try {
+      const raw = await fs.readFile(`/proc/${pid}/task/${pid}/children`, "utf8");
+      const fromProc = raw
+        .trim()
+        .split(/\s+/)
+        .map((s) => Number.parseInt(s, 10))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      if (fromProc.length > 0) return fromProc;
+    } catch {
+      // fall through to pgrep
+    }
+  }
+  return pgrepChildren(pid);
+}
+
+/** Snapshot of descendant PIDs (not including the root). Used as a POSIX fallback after group kill. */
+export async function collectDescendantPids(rootPid: number, maxNodes = 64): Promise<number[]> {
+  if (!rootPid || rootPid <= 0 || isWindows()) return [];
+  const out: number[] = [];
+  const seen = new Set<number>([rootPid]);
+  const queue = [rootPid];
+  while (queue.length && out.length < maxNodes) {
+    const pid = queue.shift()!;
+    const kids = await listDirectChildren(pid);
+    for (const k of kids) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(k);
+      queue.push(k);
+      if (out.length >= maxNodes) break;
+    }
+  }
+  return out;
+}
+
+function sendPidSignal(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // already exited or no permission
+  }
+}
+
 /**
  * Terminate a managed process and all its child processes.
  * Never kills by port — strictly operates on the managed PID / process group.
+ * POSIX: process-group SIGTERM/SIGKILL, then remaining descendants.
+ * Windows: `taskkill /PID <pid> /T /F`.
  */
 export async function killProcessTree(pid: number, graceMs = 4000): Promise<boolean> {
   if (!isProcessAlive(pid)) return true;
@@ -91,34 +157,32 @@ export async function killProcessTree(pid: number, graceMs = 4000): Promise<bool
     return !isProcessAlive(pid);
   }
 
+  const descendants = await collectDescendantPids(pid);
+
   // POSIX: try process group kill first (-pid), fallback to direct pid
   const sendSignal = (signal: NodeJS.Signals): void => {
     try {
       process.kill(-pid, signal);
     } catch {
-      try {
-        process.kill(pid, signal);
-      } catch {
-        // already exited
-      }
+      sendPidSignal(pid, signal);
     }
+    for (const childPid of descendants) sendPidSignal(childPid, signal);
   };
 
   sendSignal("SIGTERM");
 
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
-    if (!isProcessAlive(pid)) return true;
+    if (!isProcessAlive(pid) && descendants.every((p) => !isProcessAlive(p))) return true;
     await sleep(100);
   }
 
-  // Escalate to SIGKILL if still alive
   sendSignal("SIGKILL");
   const killDeadline = Date.now() + 1500;
   while (Date.now() < killDeadline) {
-    if (!isProcessAlive(pid)) return true;
+    if (!isProcessAlive(pid) && descendants.every((p) => !isProcessAlive(p))) return true;
     await sleep(50);
   }
 
-  return !isProcessAlive(pid);
+  return !isProcessAlive(pid) && descendants.every((p) => !isProcessAlive(p));
 }

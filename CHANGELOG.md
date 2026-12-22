@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- **Agent 实时活动条**：Daemon 保留最近 50 条 MCP 事件环形缓冲；`GET /api/agent-activity?limit=50` + SSE `agent_activity` + 轮询。UI 位于状态条与筛选栏之间：空闲且无近期未关闭活动时 0px 隐藏，有活动时 34px 单行（圆角 8px、`var(--bg-card)`、边框、左侧 3px 状态色）。左摘要 12px 省略；右「查看日志 / 报错」切日志 Tab，近期 10 条 +「查看完整审计」，`×` 手动收起。4 套皮肤使用 `--agent-bar-*` CSS 变量。入参与摘要脱敏，不暴露 env / token / 密码。
+- **Python 语言适配器**：识别 `pyproject.toml` / `requirements.txt` / `manage.py` 与 FastAPI / Flask / Django；运行时探测 `uv.lock`+`uv` > `.venv`/`venv` > poetry > `python3`/`python`。接入端口、日志、健康检查、参数覆盖与启动组。服务行 PYTHON / UV 琥珀浅底徽标。
+- **Go 语言适配器**：识别 `go.mod`、`cmd/*` 各服务与根 `main.go`，使用 `go run`。服务行 GO 青蓝浅底徽标。
+- **设置 / 冷启动探测卡片**：补充 Python（uv / venv / poetry）与 Go 工具链探测。
+- **JVM 参数按空白安全拆分**：支持单双引号与按行；覆盖表单 placeholder 提示；含单元测试。Windows 路径在引号内保持完整。
+
+### Changed
+- **停止必须清整棵进程树**：POSIX 先杀进程组再兜底子孙 PID；Windows 仍用 `taskkill /T /F`。补测真实父子树清理与端口释放。
+- **仅桌面壳退出才 `daemon.stop`**：`isTauriShell()`（`?shell=tauri` / Tauri）窗口关闭由壳层处理；普通浏览器刷新或关标签不再 `pagehide` `sendBeacon("/api/shutdown")`。
+
+### Fixed
+- Java / Node 启动、编译与热发布路径保持零回归（Python / Go 跳过 JVM 编译与 JDWP）。
+
 ## [0.5.1] - 2026-12-22
 
 v0.5.1 是承接 v0.5.0 全部新特性的**首个正式全平台安装包版本**（v0.5.0 因 Windows 打包测试未通过而未发 Release）。

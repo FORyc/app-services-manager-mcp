@@ -98,14 +98,14 @@ export class HotSwapManager {
     const startedAt = Date.now();
     const serviceId = runtimeInfo.serviceId;
 
-    if (service.kind === "frontend") {
+    if (service.kind === "frontend" || service.kind === "python" || service.kind === "go") {
       return {
         ok: false,
         serviceId,
         method: "none",
         reloadedClasses: [],
         durationMs: Date.now() - startedAt,
-        message: `Service "${serviceId}" is a frontend service (frontend dev servers already support HMR; hot_reload_service is for Java services).`,
+        message: `Service "${serviceId}" is a ${service.kind} service; hot_reload_service is for Java services.`,
       };
     }
 

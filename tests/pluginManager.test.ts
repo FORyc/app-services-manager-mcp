@@ -31,30 +31,28 @@ afterEach(async () => {
 
 function createMockGoAdapter(): LanguageAdapter {
   return {
-    id: "go",
-    metadata: {
-      id: "go",
-      displayName: "Go",
-      description: "Mock Go language adapter",
-      version: "0.1.0",
-      serviceKinds: ["go"],
-      buildTools: ["go"],
-      capabilities: {
-        discovery: true,
-        envDetection: false,
-        dependencyConfig: false,
-        lifecycle: true,
-        healthCheck: true,
-        logErrorParsing: false,
-        debug: false,
-        fastCompile: false,
-        hotReload: false,
-      },
+    id: "go-mock",
+    displayName: "Go Mock",
+    kind: "go",
+    priority: 90,
+    supportedBuildTools: ["go"],
+    capabilities: {
+      debug: false,
+      fastCompile: false,
+      hotReload: false,
+      upstreamBuild: false,
+      managedRuntimeInstall: false,
     },
+    dependencyConfigFields: [],
     matchesService: (s) => (s.kind as string) === "go",
     discover: async () => [],
-    detectStartupReady: (line) => ({ ready: /listening on/i.test(line) }),
-    getDefaultHealthUrl: (s) => (s.port ? `http://127.0.0.1:${s.port}/healthz` : undefined),
+    detectReadiness: (_svc, line) => ({ ready: /listening on/i.test(line) }),
+    getDefaultHealthCheck: (s) => ({
+      type: "http",
+      path: s.port ? "/healthz" : "/",
+      expectedStatuses: [200],
+    }),
+    extractLogErrors: () => [],
   };
 }
 
@@ -70,6 +68,8 @@ describe("Plugin Architecture (PluginManager & Built-in Plugins)", () => {
 
     expect(Boolean(languageRegistry.get("java"))).toBe(true);
     expect(Boolean(languageRegistry.get("frontend"))).toBe(true);
+    expect(Boolean(languageRegistry.get("python"))).toBe(true);
+    expect(Boolean(languageRegistry.get("go"))).toBe(true);
     expect(pm.getDebugProviders().some((d) => d.id === "java-arthas-jdwp")).toBe(true);
     const rootPkg = JSON.parse(
       await fsp.readFile(path.resolve(__dirname, "..", "package.json"), "utf8")
@@ -149,7 +149,7 @@ describe("Plugin Architecture (PluginManager & Built-in Plugins)", () => {
     expect(summary.counts.logParsers).toBe(1);
     expect(summary.counts.mcpTools).toBe(1);
 
-    expect(Boolean(languageRegistry.get("go"))).toBe(true);
+    expect(Boolean(languageRegistry.get("go-mock"))).toBe(true);
     expect(pm.getLogParsers()).toHaveLength(1);
     expect(pm.getMcpTools().map((t) => t.name)).toContain("go_suite_ping");
 
@@ -163,7 +163,7 @@ describe("Plugin Architecture (PluginManager & Built-in Plugins)", () => {
     // Disable -> all registrations disposed cleanly
     await pm.disable("custom-go-suite");
     expect(teardownCalled).toBe(true);
-    expect(Boolean(languageRegistry.get("go"))).toBe(false);
+    expect(Boolean(languageRegistry.get("go-mock"))).toBe(false);
     expect(pm.getLogParsers()).toHaveLength(0);
     expect(pm.getMcpTools()).toHaveLength(0);
 
@@ -298,7 +298,13 @@ describe("Plugin Architecture (PluginManager & Built-in Plugins)", () => {
       };
       expect(listJson.pluginsDir).toBe(path.join(stateDir, "plugins"));
       expect(listJson.plugins.map((p) => p.id)).toEqual(
-        expect.arrayContaining(["builtin-java", "builtin-frontend", "builtin-java-devtools"])
+        expect.arrayContaining([
+          "builtin-java",
+          "builtin-frontend",
+          "builtin-java-devtools",
+          "builtin-python",
+          "builtin-go",
+        ])
       );
 
       // 2. POST /api/plugins/builtin-frontend/toggle -> false

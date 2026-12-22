@@ -6,7 +6,7 @@
 
 面向 AI Agent 的多语言本地应用服务管理 MCP Server + 低内存跨平台桌面控制台。
 
-本软件是一个**面向 AI Agent 的多语言本地应用服务管理器**，通过 Agent 友好的 MCP 工具统一管理、启动、停止、查看日志和检查本地应用服务。**Java/Spring Boot 与前端（Vite / Next.js 等）是首批内置的两类服务适配器**，Python、Go 等更多语言适配器在后续规划中。它同时提供运行环境依赖管理、日志与异常排查能力，适合 AI Coding Agent（Cursor、Claude Code 等）进行本地多服务开发联调。
+本软件是一个**面向 AI Agent 的多语言本地应用服务管理器**，通过 Agent 友好的 MCP 工具统一管理、启动、停止、查看日志和检查本地应用服务。内置 **Java/Spring Boot、前端（Vite / Next.js 等）、Python（uv / venv / poetry + FastAPI / Flask / Django）与 Go（go.mod / cmd/*）** 四类服务适配器。它同时提供运行环境依赖管理、日志与异常排查能力，适合 AI Coding Agent（Cursor、Claude Code 等）进行本地多服务开发联调。
 
 采用 **「常驻 Daemon + 极简 MCP 层 + 零框架桌面端 / Tauri v2 跨平台原生壳」** 架构，专为本地多微服务开发联调设计，全面支持 **macOS (Apple Silicon / Intel)、Windows 与 Linux**（`.deb` / `.rpm` / `.AppImage`）。
 
@@ -14,10 +14,10 @@
 
 ## 功能列表
 
-> 当前版本：`v0.5.1`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.6.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
-- **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
+- **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符；同时扫描 Python（`pyproject.toml` / `requirements.txt` / `manage.py`）与 Go（`go.mod` / `cmd/*` / 根 `main.go`）。
 - **Java 扫描剪枝**：IDEA Run Config 已提供 `mainClass` 时跳过源码扫描；否则优先按 `*Application` / `*Bootstrap` / `*Main` / `*Starter`（含 `.java` / `.kt`）浅层优先查找启动类，避免整文件读取大量业务源码。
 - **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.run/*.run.xml` / `.run/*.xml`（项目共享运行配置，最高优先级）、`.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`（仅截取 `<component name="RunManager">` 片段再解析，避免把数 MB 的 workspace 建成完整对象树），复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量、工作目录、`ALTERNATIVE_JRE_PATH` 与 `SHORTEN_COMMAND_LINE`（优先级：`.app-services-mcp.yaml` > IDEA 配置 > 配置文件）。
 - **多项目严格隔离**：支持同时导入多个项目并自定义项目别名，不同项目中的同名服务以 `项目名/服务名` 严格区分，互不串扰。
@@ -27,7 +27,7 @@
 ### 2. 服务生命周期与调试控制
 - **启停与重启**：支持单个服务的启动、停止、重启，并可在启动时切换 Spring Profile。
 - **外部进程识别**：通过端口探测与 `jps` 自动识别已在 IDEA 或命令行手动启动的服务，防止重复启动与误杀外部进程。
-- **跨平台进程树清理**：停止服务时在 macOS/Linux 清理整棵进程组、在 Windows 使用 `taskkill /T /F`，避免残留僵尸 Java 进程。
+- **跨平台进程树清理**：停止服务时在 macOS/Linux 先杀进程组再兜底清理子孙 PID、在 Windows 使用 `taskkill /T /F`，避免残留僵尸进程并释放监听端口。
 - **一键 Debug 模式**：支持携带 JDWP 远程调试端口启动服务。
 - **编译与健康检查**：支持启动前自动编译 Maven 上游依赖模块、监听启动就绪信号，并支持调用 Spring Boot Actuator `/health` 做健康检查。
 - **无 spring-boot-maven-plugin 时的 java 启动**：当模块及其父 POM 未声明 `spring-boot-maven-plugin`、但已解析到 `mainClass`（含 IDEA `SpringBootApplicationConfigurationType`）时，不再调用 `mvn spring-boot:run`，改为 `java <jvmArgs> -Dspring.profiles.active=<profile> -cp … <mainClass> <programArgs>`；复用 FastCompiler 的 Maven classpath 缓存（`dependency:build-classpath -DincludeScope=runtime` + `target/classes`），并尊重项目级 `-s settings.xml` / `-Dmaven.repo.local`。启动前会排除 test 依赖，并拆掉冲突的 SLF4J / Log4j 绑定（如同时存在 `slf4j-log4j12`、`logback-classic`、`log4j-over-slf4j` 时丢弃 `slf4j-log4j12` 与原生 `log4j`，避免委托环导致进程立刻退出）。Windows 或 IDEA `SHORTEN_COMMAND_LINE=MANIFEST` 时自动生成临时 Manifest classpath JAR，避免 Windows 8191 字符上限；若配置了 `ALTERNATIVE_JRE_PATH` 则优先使用该 JRE 的 `java`。
@@ -53,7 +53,7 @@
 - **内存透明展示**：36px 状态条「内存」项显示 Daemon RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控。
 - **v0.4.0 界面瘦身**：侧栏 224px；设置 5 Tab（外观与皮肤 / 插件管理 / 运行环境 / 版本与更新 / 关闭行为）；顶栏 44px + MCP 接入；36px 状态条；筛选胶囊「全部 / 运行中 / 失败 / 后端 / 前端」；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高，支持最多 5 个服务日志 Tab。
-- **冷启动 3 步引导**：未导入项目时展示「检测运行环境（JDK / Maven / Node）→ 导入首个项目 → 一键接入 Cursor / Claude Code」。
+- **冷启动 3 步引导**：未导入项目时展示「检测运行环境（JDK / Maven / Node / Python（uv / venv / poetry）/ Go）→ 导入首个项目 → 一键接入 Cursor / Claude Code」。
 
 ### 6. 版本与更新管理
 - **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP、Tauri 桌面端以及内置插件（跟 `package.json` 主版本，不再硬编码 `0.2.0`）的版本号。
@@ -68,7 +68,7 @@
 - **系统日志查看入口**：状态条「系统日志」芯片（有 ERROR 时显示红色计数角标）切入底部日志抽屉的「系统日志 / Agent 调用记录」Tab，含来源/级别/关键词筛选、展开堆栈与 Meta、实时更新，以及 Agent 调用记录（工具/状态筛选、耗时与统计），支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
 
 ### 8. 项目运行环境依赖管理
-- **本地环境自动探测**：自动扫描本机 JDK（`JAVA_HOME`、`PATH`、SDKMAN、macOS/Linux/Windows 标准安装目录与托管目录）、Maven、Gradle、Node.js（`PATH`、nvm、fnm、Volta 与托管目录）以及 `npm`/`pnpm`/`yarn`/`bun`；自动提取 `pom.xml`/`build.gradle` 要求的 Java 版本与 `.nvmrc`/`package.json` 要求的 Node 版本和包管理器。
+- **本地环境自动探测**：自动扫描本机 JDK（`JAVA_HOME`、`PATH`、SDKMAN、macOS/Linux/Windows 标准安装目录与托管目录）、Maven、Gradle、Node.js（`PATH`、nvm、fnm、Volta 与托管目录）、`npm`/`pnpm`/`yarn`/`bun`，以及 Python（`uv` / `poetry` / `python3`/`python`）与 Go 工具链；自动提取 `pom.xml`/`build.gradle` 要求的 Java 版本与 `.nvmrc`/`package.json` 要求的 Node 版本和包管理器。
 - **多版本按项目/服务切换与启动预检**：支持在桌面端或 `~/.app-services-manager-mcp/env-config.json` 为全局、单个项目或单个服务指定 JDK / Maven / Gradle / Node 版本（优先级：服务覆盖 > 项目覆盖 > `.app-services-mcp.yaml` > 自动匹配 > 全局默认 > 系统 PATH）；启动前执行预检，缺失依赖时给出明确安装引导。
 - **镜像源配置与一键托管安装**：内置官方源与国内镜像源（清华 / 阿里云 / npmmirror）预设，支持一键下载安装托管版 Adoptium Temurin JDK（17 / 21 等）、Apache Maven 与 Node.js LTS 至 `~/.app-services-manager-mcp/runtimes/`，并通过 SSE 实时推送安装进度。
 
@@ -79,7 +79,7 @@
 ### 10. 关闭界面时停止服务开关
 - **侧边栏开关「关闭界面时停止服务」**：位于侧边栏底部版本号上方，用于控制关闭桌面 UI 后 MCP / Daemon 后台服务是否跟随一起关闭；设置持久化到 `<stateDir>/settings.json` 的 `stopDaemonOnUiClose` 字段（默认 `false`，即关闭界面后 Daemon / MCP 服务继续在后台常驻，AI 会话可继续使用）。
 - **Tauri 原生窗口关闭**：开启后，Tauri 桌面壳在窗口/应用退出时读取该设置，向 `POST /api/shutdown` 发送优雅关闭请求（停止所有受管服务并退出 Daemon），并等待端口真正释放；超时则强杀托管进程。失败时仅终止由本窗口拉起的 Daemon 进程，并将处理结果写入系统日志。
-- **浏览器 / `asm-mcp ui` 模式**：开启后，页面关闭（`pagehide`）时通过 `navigator.sendBeacon("/api/shutdown")` 通知 Daemon 关闭。**Tauri 桌面端**从 splash 跳到 `/?shell=tauri` 并写入 `sessionStorage.asm_shell`，`isTauriShell()` 为真时不注册 `pagehide` / `sendBeacon`（F5 刷新不会停 Daemon）；窗口关闭一律由原生壳 `handle_ui_close` 处理。
+- **仅桌面壳退出可停 Daemon**：`isTauriShell()` 识别 `?shell=tauri`、`sessionStorage.asm_shell` 与 `__TAURI__`。**只有** Tauri 原生壳窗口关闭（`handle_ui_close`）在开关开启时才会 `POST /api/shutdown`。普通浏览器刷新或关闭标签**不得**误停 Daemon，前端不再注册 `pagehide` / `sendBeacon("/api/shutdown")`。
 - **设置 API**：`GET /api/settings` / `POST /api/settings` 读写设置，合并写入时保留 `settings.json` 中的其他字段（如 `updateRepo`、`queueConcurrency`、`queueMaxSize`）。
 
 ### 11. Agent 友好的 Java Debug、混合快速增量编译与标准 HotSwap 热发布
@@ -95,13 +95,13 @@
 - **桌面端本地文件/目录选择器**：Daemon 提供 `GET /api/fs/browse?path=...&mode=file|dir&ext=...`，在 Tauri 桌面端与 Web 控制台的「运行环境」弹窗中均可直接浏览选择 `settings.xml`、`init.gradle`、`.npmrc` 或本地仓库目录，并实时展示文件存在状态徽标。
 
 ### 13. 标准化语言适配器体系与脚手架接入流程
-- **统一 `LanguageAdapter` 接口与注册表**（`src/languages/`）：抽象项目发现、运行环境探测、依赖配置注入、生命周期启动与就绪判断、默认健康检查与日志异常聚合六大标准能力，内置 `JavaLanguageAdapter` 与 `FrontendLanguageAdapter`，并通过 `GET /api/languages` 动态暴露语言元数据与能力声明。
+- **统一 `LanguageAdapter` 接口与注册表**（`src/languages/`）：抽象项目发现、运行环境探测、依赖配置注入、生命周期启动与就绪判断、默认健康检查与日志异常聚合六大标准能力，内置 `JavaLanguageAdapter`、`FrontendLanguageAdapter`、`PythonLanguageAdapter` 与 `GoLanguageAdapter`，并通过 `GET /api/languages` 动态暴露语言元数据与能力声明。
 - **标准化接入指南与脚手架模板**：提供中文接入文档（`docs/LANGUAGE_ADAPTER_GUIDE.md`）、适配器与测试模板（`templates/language-adapter/`）以及一键脚手架命令 `npm run scaffold:language -- <id> --name "<Name>"`，新语言只需实现适配器并注册即可自动联动桌面端、Daemon 与 MCP 工具。
 
 
 ### 14. 轻量级功能插件化架构与第三方插件加载
 - **零依赖插件核心与自动清理机制**（`src/plugins/`）：定义 `AppPlugin` 与 `PluginContext`，支持插件注册语言适配器、自定义日志解析器、调试能力、环境安装器、生命周期钩子（`beforeServiceStart` / `afterServiceStart` / `serviceReady` / `serviceStop` / `logError`）以及动态 MCP 工具；禁用插件时自动调用 disposer 彻底释放全部已注册资源。
-- **内置模块化插件**：将现有核心能力封装为 `builtin-java`（Java/Spring Boot 语言适配器）、`builtin-frontend`（Frontend/Node.js 语言适配器）与 `builtin-java-devtools`（Arthas Debug / 快速编译 / HotSwap 调试能力及可配置项），支持独立启停且 100% 向后兼容；内置插件版本统一跟随 `package.json` 主版本。
+- **内置模块化插件**：将现有核心能力封装为 `builtin-java`（Java/Spring Boot）、`builtin-frontend`（Frontend/Node.js）、`builtin-python`（uv / venv / poetry）、`builtin-go`（`go run`）与 `builtin-java-devtools`（Arthas Debug / 快速编译 / HotSwap），支持独立启停且 100% 向后兼容；内置插件版本统一跟随 `package.json` 主版本。
 - **外部插件目录与错误隔离**：自动扫描 `~/.app-services-manager-mcp/plugins/` 下的 `.mjs` / `.js` 文件与插件子目录，跨平台采用 `pathToFileURL` 动态导入并进行完整错误隔离（坏插件仅标记为加载失败，绝不拖垮 Daemon），启停状态与配置持久化至 `<stateDir>/plugins.json`。
 - **桌面端「插件管理」面板与 API**：提供 `GET /api/plugins`、`POST /api/plugins/:id/toggle`、`POST /api/plugins/:id/config` 与 `POST /api/plugins/reload`，桌面端顶栏新增「插件」管理弹窗支持启停开关、配置表单保存与一键重新扫描，配套中文开发指南（`docs/PLUGIN_GUIDE.md`）。配置表单输入框 100% 宽度、数字框约 104px，保存按钮右边缘与启用开关齐平。
 
@@ -120,13 +120,13 @@
 - **Agent 可观测**：MCP 新增 `list_task_queue` 与 `cancel_queued_task`，AI 在批量启停前可查看队列并取消等待项。
 
 ### 17. 冷启动引导与 MCP 一键无损接入
-- **3 步空状态**：未导入任何项目时，主区按固定顺序展示：1 检测运行环境（JDK / Maven / Node）→ 2 导入首个项目 → 3 一键接入 Cursor / Claude Code。
+- **3 步空状态**：未导入任何项目时，主区按固定顺序展示：1 检测运行环境（JDK / Maven / Node / Python / Go）→ 2 导入首个项目 → 3 一键接入 Cursor / Claude Code。
 - **探测 / 备份 / 增量合并**：桌面端「设置 → 通用」探测 `~/.cursor/mcp.json` 与 `~/.claude.json`；写入前复制 `*.bak.<时间戳毫秒>` 备份（同名冲突追加序号）；只合并 `mcpServers.app-services-manager`（command 为当前 Node + `dist/cli.js serve`），保留该条目上用户已加的额外字段（如 `env`），并保留其他 MCP 服务与 Claude Code 的其余字段。配置文件根节点若不是 JSON 对象（数组 / null / 原始值）则拒绝覆盖，前端降级复制 JSON。
 - **API**：`GET /api/mcp/clients` 返回探测结果与将要写入的 serve 命令；`POST /api/mcp/clients/install`（`{ "client": "cursor" | "claude-code" }`）执行创建 / 合并 / 已是最新三种动作。
 
 ### 18. 单服务可视化参数覆盖
 - **隔离存储**：覆盖项持久化到 `~/.app-services-manager-mcp/service-overrides.json`，按 `projectRoot + serviceName` 隔离；**绝不改写**用户仓库内的 `.idea` / `.run` XML 或源码。
-- **覆盖字段与优先级**：端口、Profile / 前端 script、JVM 参数、Program 参数、环境变量（键值对）。生效优先级：**界面覆盖 > `.app-services-mcp.yaml` > IDEA Run Configuration > 默认配置**。
+- **覆盖字段与优先级**：端口、Profile / 前端 script、JVM 参数（按空白安全拆分，支持单双引号与按行）、Program 参数、环境变量（键值对）。生效优先级：**界面覆盖 > `.app-services-mcp.yaml` > IDEA Run Configuration > 默认配置**。
 - **不静默重启**：服务正在运行时保存覆盖不自动重启，返回 `pendingRestart`；抽屉展示「重启后生效」并提供「立即重启」。
 - **桌面端**：右侧详情抽屉拆「概览 / 参数覆盖」两 Tab；有自定义覆盖时服务行与抽屉顶部显示轻量蓝底「已覆盖」徽标。底部「保存覆盖」（主蓝）+「恢复默认」（页面内两步确认，不用 `window.confirm`）。
 
@@ -142,6 +142,16 @@
 - **白名单**：严禁杀死 Daemon 自身、桌面壳父进程、系统关键进程（PID 0/1/4、systemd/init/launchd/System/csrss.exe/wininit.exe/services.exe/lsass.exe 等）以及非当前用户进程。
 - **不静默杀外部进程**：释放接口校验目标 pid 与 `confirm=true`；终止后轮询直到端口真正释放。MCP `start_service` 遇端口冲突默认不杀非托管进程，返回结构化 `portConflict`；仅当显式传 `killOccupant` + `confirmPid` 且仍受白名单保护时才释放。
 - **桌面端**：`external_running` 或端口冲突时服务行端口旁琥珀色「端口被占」徽标；抽屉顶部冲突诊断条。「释放端口」与「释放并启动」红色描边 + 页面内两步点击确认（第一次变为「确认终止 PID xxxx?」）；`canKill:false` 时禁用并显示原因。
+
+### 21. Agent 实时活动条
+- **Daemon 环形缓冲**：最近 50 条 MCP 工具调用活动（start/finish 同 id 更新），`GET /api/agent-activity?limit=50`；SSE `agent_activity` 推送，前端 2.5s 轮询兜底。
+- **脱敏**：入参走 `sanitizeForLog`，摘要/错误再抹 env、token、password、Bearer，严禁明文进入活动条或 API。
+- **桌面端位置与尺寸**：位于 36px 状态条与筛选栏之间。空闲且无近期未关闭活动时高度 **0px 隐藏**；有活动时 **34px** 单行，圆角 8px、`var(--bg-card)`、边框、左侧 3px 状态色。左摘要 12px 省略；右侧「查看日志 / 报错」切入日志 Tab，「近期」弹出最近 10 条 +「查看完整审计」，`×` 手动收起。配色走 4 套皮肤 CSS 变量（`--agent-bar-*`）。
+
+### 22. Python 与 Go 语言适配器
+- **Python**：识别 `pyproject.toml` / `requirements.txt` / `manage.py` 与 FastAPI / Flask / Django；运行时优先级 `uv.lock`+`uv` > `.venv`/`venv` > poetry > `python3`/`python`。接入端口、日志、健康检查、参数覆盖与启动组。服务行 **PYTHON / UV** 琥珀浅底徽标。
+- **Go**：识别 `go.mod`、`cmd/*` 各服务与根 `main.go`，使用 `go run`。服务行 **GO** 青蓝浅底徽标。
+- **停止清整棵进程树**：POSIX 进程组 + 子孙 PID 兜底，Windows `taskkill /T /F`；设置页与冷启动探测卡片补充 Python（uv / venv / poetry）与 Go。Java / Node 启动路径零回归。
 ---
 
 ## 核心特性

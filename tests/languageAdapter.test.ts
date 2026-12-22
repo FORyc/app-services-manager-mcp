@@ -36,7 +36,7 @@ afterEach(async () => {
 describe("Standardized Language Adapter Contract & Registry", () => {
   it("exposes built-in java and frontend adapters with full metadata & capabilities", () => {
     const meta = defaultLanguageRegistry.listMetadata();
-    expect(meta.map((m) => m.id)).toEqual(["java", "frontend"]);
+    expect(meta.map((m) => m.id)).toEqual(["java", "frontend", "python", "go"]);
 
     const javaMeta = meta.find((m) => m.id === "java")!;
     expect(javaMeta.capabilities).toEqual({
@@ -138,7 +138,7 @@ describe("Standardized Language Adapter Contract & Registry", () => {
         }
         return [
           {
-            name: "fastapi-demo",
+            name: "fastapi-demo-mock",
             kind: "python-mock" as unknown as DiscoveredService["kind"],
             projectRoot,
             modulePath: ".",
@@ -170,13 +170,15 @@ describe("Standardized Language Adapter Contract & Registry", () => {
         if (!hit) return [];
         return [
           {
-            key: "ValueError",
+            id: "py-mock-1",
+            timestamp: hit.timestamp,
             exceptionType: "ValueError",
             message: hit.message,
             count: 1,
             firstSeen: hit.timestamp,
             lastSeen: hit.timestamp,
-            sampleStack: [hit.message],
+            lines: [hit.message],
+            lineIndex: 0,
           },
         ];
       },
@@ -184,9 +186,9 @@ describe("Standardized Language Adapter Contract & Registry", () => {
 
     const customRegistry: LanguageAdapterRegistry = createDefaultLanguageRegistry().register(pythonMockAdapter);
     const disc = await discoverServices(projDir, { registry: customRegistry });
-    expect(disc.services.map((s) => s.name)).toContain("fastapi-demo");
+    expect(disc.services.map((s) => s.name)).toContain("fastapi-demo-mock");
 
-    const pySvc = disc.services.find((s) => s.name === "fastapi-demo")!;
+    const pySvc = disc.services.find((s) => s.name === "fastapi-demo-mock")!;
     expect(customRegistry.findForService(pySvc)?.id).toBe("python-mock");
     expect(customRegistry.detectReadiness(pySvc, "INFO: Uvicorn running on http://127.0.0.1:8000")).toEqual({
       ready: true,
@@ -219,7 +221,7 @@ describe("Standardized Language Adapter Contract & Registry", () => {
     const res = await fetch(`http://127.0.0.1:${st.port}/api/languages`);
     expect(res.status).toBe(200);
     const json = (await res.json()) as { languages: Array<{ id: string; displayName: string }> };
-    expect(json.languages.map((l) => l.id)).toEqual(["java", "frontend", "python-mock"]);
+    expect(json.languages.map((l) => l.id)).toEqual(["java", "frontend", "python", "python-mock", "go"]);
   });
 
   it("scaffolds a new language adapter and test file cleanly via scripts/scaffold-language.mjs", async () => {

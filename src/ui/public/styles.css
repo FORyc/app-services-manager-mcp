@@ -58,6 +58,18 @@
   --maven: var(--warning);
   --gradle: var(--cyan);
   --violet: color-mix(in srgb, var(--accent) 50%, var(--idea) 50%);
+  --python: var(--warning);
+  --python-bg: color-mix(in srgb, var(--warning) 16%, transparent);
+  --go-color: color-mix(in srgb, var(--accent) 55%, var(--cyan) 45%);
+  --go-bg: color-mix(in srgb, var(--go-color) 16%, transparent);
+  --agent-bar-height: 34px;
+  --agent-bar-radius: 8px;
+  --agent-bar-bg: var(--bg-card);
+  --agent-bar-border: var(--border);
+  --agent-bar-accent-running: var(--accent);
+  --agent-bar-accent-ok: var(--success);
+  --agent-bar-accent-error: var(--danger);
+  --agent-bar-summary-size: 12px;
 }
 
 :root[data-color-scheme="light"] {
@@ -458,6 +470,86 @@ html, body {
   font-size: 12px;
   flex-shrink: 0;
 }
+.agent-activity-bar {
+  position: relative;
+  height: var(--agent-bar-height);
+  min-height: var(--agent-bar-height);
+  margin: 6px 12px 0;
+  padding: 0 10px 0 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--agent-bar-border);
+  border-radius: var(--agent-bar-radius);
+  background: var(--agent-bar-bg);
+  flex-shrink: 0;
+  overflow: visible;
+}
+.agent-activity-bar.is-idle,
+.agent-activity-bar[hidden] {
+  height: 0;
+  min-height: 0;
+  margin: 0 12px;
+  padding: 0;
+  border-width: 0;
+  overflow: hidden;
+}
+.agent-activity-accent {
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--agent-bar-accent-running);
+}
+.agent-activity-bar.status-ok .agent-activity-accent { background: var(--agent-bar-accent-ok); }
+.agent-activity-bar.status-error .agent-activity-accent { background: var(--agent-bar-accent-error); }
+.agent-activity-bar.status-running .agent-activity-accent { background: var(--agent-bar-accent-running); }
+.agent-activity-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--agent-bar-summary-size);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-activity-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.agent-activity-dismiss { font-size: 14px; line-height: 1; }
+.agent-activity-popover {
+  position: absolute;
+  right: 8px;
+  top: calc(100% + 4px);
+  z-index: 30;
+  width: min(420px, calc(100% - 16px));
+  max-height: 280px;
+  overflow: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px var(--shadow);
+  padding: 8px;
+}
+.agent-activity-popover-title {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+.agent-activity-recent-row {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+  padding: 4px 2px;
+  border-bottom: 1px solid var(--border);
+}
+.agent-activity-recent-row:last-child { border-bottom: 0; }
+
 .list-toolbar {
   display: flex;
   align-items: center;
@@ -1245,6 +1337,16 @@ select option, .select option {
 
 /* Frontend & Runtime Environment Badges + Modal */
 .badge-fe { background: var(--green-bg); color: var(--green); border: 1px solid color-mix(in srgb, var(--success) 35%, transparent); }
+.badge-python, .badge-uv {
+  background: var(--python-bg);
+  color: var(--python);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+}
+.badge-go {
+  background: var(--go-bg);
+  color: var(--go-color);
+  border: 1px solid color-mix(in srgb, var(--go-color) 35%, transparent);
+}
 .badge-pm { background: color-mix(in srgb, var(--violet) 16%, transparent); color: var(--violet); border: 1px solid color-mix(in srgb, var(--violet) 35%, transparent); }
 .badge-warn { background: var(--amber-bg); color: var(--amber); border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); }
 .badge-dim { background: var(--bg-elev); color: var(--text-muted); border: 1px solid var(--border); }

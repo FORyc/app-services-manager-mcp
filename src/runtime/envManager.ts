@@ -7,8 +7,10 @@ import { promisify } from "node:util";
 import type {
   DetectedBuildTool,
   DetectedJdk,
+  DetectedGo,
   DetectedNode,
   DetectedPackageManager,
+  DetectedPython,
   DiscoveredService,
   EffectiveProjectConfigSummary,
   EnvConfigFile,
@@ -374,6 +376,10 @@ export interface EffectiveServiceEnv {
   gradleInitScript?: string;
   gradleUserHome?: string;
   npmrcPath?: string;
+  pythonBin?: string;
+  uvBin?: string;
+  poetryBin?: string;
+  goBin?: string;
   preflightErrors: string[];
   warnings: string[];
 }
@@ -394,6 +400,8 @@ export class EnvManager {
     gradles: DetectedBuildTool[];
     nodes: DetectedNode[];
     packageManagers: DetectedPackageManager[];
+    pythons: DetectedPython[];
+    gos: DetectedGo[];
   };
   private readonly installJobs = new Map<string, EnvInstallJob>();
 
@@ -794,13 +802,69 @@ export class EnvManager {
     return results;
   }
 
+  public async detectPythons(): Promise<DetectedPython[]> {
+    const results: DetectedPython[] = [];
+    const seen = new Set<string>();
+
+    const push = async (
+      bin: string,
+      kind: DetectedPython["kind"],
+      source: DetectedPython["source"],
+      verArgs: string[]
+    ) => {
+      const real = await safeRealpath(bin);
+      if (seen.has(real)) return;
+      const probe = await execCapture(bin, verArgs);
+      const text = (probe.stdout || probe.stderr).trim();
+      const verMatch = /(\d+\.\d+(?:\.\d+)?)/.exec(text);
+      if (!verMatch && kind !== "uv" && kind !== "poetry") return;
+      seen.add(real);
+      results.push({
+        version: verMatch?.[1] ?? text.split(/\s+/)[1] ?? "",
+        bin: real,
+        kind,
+        source,
+      });
+    };
+
+    const uvBins = await findOnPath(isWin() ? ["uv.exe", "uv.cmd", "uv"] : ["uv"]);
+    for (const b of uvBins.slice(0, 3)) await push(b, "uv", "uv", ["--version"]);
+
+    const poetryBins = await findOnPath(isWin() ? ["poetry.exe", "poetry.cmd", "poetry"] : ["poetry"]);
+    for (const b of poetryBins.slice(0, 3)) await push(b, "poetry", "poetry", ["--version"]);
+
+    const pyBins = await findOnPath(isWin() ? ["python.exe", "python"] : ["python3", "python"]);
+    for (const b of pyBins.slice(0, 6)) await push(b, "system", "system", ["--version"]);
+
+    return results;
+  }
+
+  public async detectGos(): Promise<DetectedGo[]> {
+    const results: DetectedGo[] = [];
+    const seen = new Set<string>();
+    const bins = await findOnPath(isWin() ? ["go.exe", "go"] : ["go"]);
+    for (const bin of bins.slice(0, 4)) {
+      const real = await safeRealpath(bin);
+      if (seen.has(real)) continue;
+      const probe = await execCapture(bin, ["version"]);
+      const text = (probe.stdout || probe.stderr).trim();
+      const ver = /go(\d+\.\d+(?:\.\d+)?)/i.exec(text)?.[1] ?? "";
+      if (!ver && !probe.ok) continue;
+      seen.add(real);
+      results.push({ version: ver, bin: real, source: "system" });
+    }
+    return results;
+  }
+
   public async ensureDetected(forceRefresh = false): Promise<NonNullable<EnvManager["cachedDetection"]>> {
     if (this.cachedDetection && !forceRefresh) return this.cachedDetection;
-    const [jdks, { mavens, gradles }, nodes, packageManagers] = await Promise.all([
+    const [jdks, { mavens, gradles }, nodes, packageManagers, pythons, gos] = await Promise.all([
       this.detectJdks(),
       this.detectBuildTools(),
       this.detectNodes(),
       this.detectPackageManagers(),
+      this.detectPythons(),
+      this.detectGos(),
     ]);
     this.cachedDetection = {
       detectedAt: new Date().toISOString(),
@@ -809,6 +873,8 @@ export class EnvManager {
       gradles,
       nodes,
       packageManagers,
+      pythons,
+      gos,
     };
     return this.cachedDetection;
   }
@@ -825,8 +891,12 @@ export class EnvManager {
 
     const javaServices = services.filter((s) => (s.kind ?? "spring-boot") === "spring-boot");
     const feServices = services.filter((s) => s.kind === "frontend");
+    const pyServices = services.filter((s) => s.kind === "python");
+    const goServices = services.filter((s) => s.kind === "go");
     const hasJavaServices = javaServices.length > 0;
     const hasFrontendServices = feServices.length > 0;
+    const hasPythonServices = pyServices.length > 0;
+    const hasGoServices = goServices.length > 0;
 
     const issues: ProjectEnvDiagnostic["issues"] = [];
     let requiredJavaVersion: string | undefined;
@@ -933,6 +1003,36 @@ export class EnvManager {
           hint: `请在项目目录运行 ${requiredPackageManager ?? "npm"} install`,
         });
       }
+    }
+
+    if (hasPythonServices) {
+      const wantsUv = pyServices.some((s) => s.pythonRuntime === "uv" || s.buildTool === "uv");
+      const hasUv = detected.pythons.some((p) => p.kind === "uv");
+      const hasPy = detected.pythons.some((p) => p.kind === "system" || p.kind === "venv");
+      if (wantsUv && !hasUv && !hasPy) {
+        issues.push({
+          severity: "missing",
+          kind: "uv",
+          message: "未检测到 uv 或 Python，无法启动 Python 服务",
+          hint: "请安装 uv（https://docs.astral.sh/uv/）或 Python 3，并确保已在 PATH 中",
+        });
+      } else if (!hasUv && !hasPy && detected.pythons.length === 0) {
+        issues.push({
+          severity: "missing",
+          kind: "python",
+          message: "未检测到 Python / uv / poetry，无法启动 Python 服务",
+          hint: "请安装 Python 3，或使用 uv / poetry / 项目内 .venv",
+        });
+      }
+    }
+
+    if (hasGoServices && detected.gos.length === 0) {
+      issues.push({
+        severity: "missing",
+        kind: "go",
+        message: "未检测到 Go 工具链，无法启动 Go 服务",
+        hint: "请安装 Go（https://go.dev/dl/）并确保 go 在 PATH 中",
+      });
     }
 
     // Validate per-project version overrides & custom dependency configuration files
@@ -1103,6 +1203,8 @@ export class EnvManager {
       status,
       hasJavaServices,
       hasFrontendServices,
+      hasPythonServices,
+      hasGoServices,
       requiredJavaVersion,
       requiredNodeVersion,
       requiredBuildTool,
@@ -1142,6 +1244,10 @@ export class EnvManager {
     let nodeBin: string | undefined;
     let packageManager: PackageManager | undefined;
     let packageManagerBin: string | undefined;
+    let pythonBin: string | undefined;
+    let uvBin: string | undefined;
+    let poetryBin: string | undefined;
+    let goBin: string | undefined;
 
     const mavenSettingsPath = resolveConfigPath(
       svcOverride.mavenSettingsPath ?? projOverride.mavenSettingsPath ?? defaults.mavenSettingsPath,
@@ -1435,6 +1541,34 @@ export class EnvManager {
       }
     }
 
+    if (kind === "python") {
+      uvBin = detected.pythons.find((p) => p.kind === "uv")?.bin;
+      poetryBin = detected.pythons.find((p) => p.kind === "poetry")?.bin;
+      pythonBin = detected.pythons.find((p) => p.kind === "venv" || p.kind === "system")?.bin;
+      for (const bin of [uvBin, poetryBin, pythonBin]) {
+        if (bin) prependBins.push(path.dirname(bin));
+      }
+      if (service.pythonRuntime === "uv" && !uvBin && !pythonBin) {
+        preflightErrors.push(
+          `未检测到 uv 或 Python，无法启动 ${service.name}。请安装 uv 或 Python 3。`,
+        );
+      } else if (!uvBin && !poetryBin && !pythonBin) {
+        preflightErrors.push(
+          `未检测到 Python / uv / poetry，无法启动 ${service.name}。`,
+        );
+      }
+    }
+
+    if (kind === "go") {
+      goBin = detected.gos[0]?.bin;
+      if (!goBin && !service.command) {
+        preflightErrors.push(`未检测到 Go 工具链，无法启动 ${service.name}。请安装 Go 并加入 PATH。`);
+      }
+      if (goBin) {
+        prependBins.push(path.dirname(goBin));
+      }
+    }
+
     if (prependBins.length > 0) {
       const pathKey = isWin() ? (env.Path !== undefined ? "Path" : "PATH") : "PATH";
       const existingPath = env[pathKey] ?? "";
@@ -1456,6 +1590,10 @@ export class EnvManager {
       gradleInitScript,
       gradleUserHome,
       npmrcPath,
+      pythonBin,
+      uvBin,
+      poetryBin,
+      goBin,
       preflightErrors,
       warnings,
     };
@@ -1479,6 +1617,8 @@ export class EnvManager {
       gradles: detected.gradles,
       nodes: detected.nodes,
       packageManagers: detected.packageManagers,
+      pythons: detected.pythons,
+      gos: detected.gos,
       config: this.config,
       projects,
       installJobs: this.getInstallJobs(),

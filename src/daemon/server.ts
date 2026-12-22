@@ -18,6 +18,8 @@ import type {
   ArthasDebugAction,
   ArthasDebugRequest,
   TaskQueuePublicSnapshot,
+  AgentActivityEvent,
+  AgentActivityInput,
 } from "../types.js";
 import { ServiceManager } from "../runtime/serviceManager.js";
 import { ProjectRegistry } from "../runtime/projectRegistry.js";
@@ -40,7 +42,14 @@ import { EnvManager } from "../runtime/envManager.js";
 import { ThemeManager } from "../runtime/themeManager.js";
 import { createDefaultLanguageRegistry, LanguageAdapterRegistry } from "../languages/registry.js";
 import { PluginManager } from "../plugins/pluginManager.js";
-import { javaBuiltinPlugin, frontendBuiltinPlugin, javaDevtoolsBuiltinPlugin } from "../plugins/builtins/index.js";
+import {
+  javaBuiltinPlugin,
+  frontendBuiltinPlugin,
+  javaDevtoolsBuiltinPlugin,
+  pythonBuiltinPlugin,
+  goBuiltinPlugin,
+} from "../plugins/builtins/index.js";
+import { AgentActivityBuffer } from "../runtime/agentActivity.js";
 import { browseDirectory, pickNativeFolder } from "../runtime/fsBrowser.js";
 import {
   SystemLogger,
@@ -62,7 +71,7 @@ import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.5.1";
+export const DAEMON_VERSION = "0.6.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -170,6 +179,7 @@ export class DaemonServer {
   private uiPublicDir?: string;
   private server?: http.Server;
   private shuttingDown = false;
+  public readonly agentActivity = new AgentActivityBuffer();
 
   constructor(options: DaemonServerOptions = {}) {
     this.host = options.host ?? DEFAULT_DAEMON_HOST;
@@ -408,6 +418,17 @@ export class DaemonServer {
     }
   }
 
+  private recordAgentActivity(input: AgentActivityInput): AgentActivityEvent {
+    const activity = this.agentActivity.upsert(input);
+    this.broadcastEvent({
+      type: "agent_activity",
+      timestamp: new Date().toISOString(),
+      activity,
+      recent: this.agentActivity.list(50),
+    });
+    return activity;
+  }
+
   private broadcastEvent(event: DaemonEvent): void {
     if (this.sseClients.size === 0) return;
     const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
@@ -556,6 +577,16 @@ export class DaemonServer {
           queue: this.getPublicQueueSnapshot(),
         };
         res.write(`event: queue_update\ndata: ${JSON.stringify(queueEvent)}\n\n`);
+        const recentActivity = this.agentActivity.list(50);
+        if (recentActivity.length > 0) {
+          const activityEvent: DaemonEvent = {
+            type: "agent_activity",
+            timestamp: new Date().toISOString(),
+            activity: recentActivity[recentActivity.length - 1],
+            recent: recentActivity,
+          };
+          res.write(`event: agent_activity\ndata: ${JSON.stringify(activityEvent)}\n\n`);
+        }
         req.once("close", () => {
           this.sseClients.delete(res);
         });
@@ -1007,8 +1038,8 @@ export class DaemonServer {
         return;
       }
 
-      // Software System Logs & Agent Call Audit APIs
-      if (pathname.startsWith("/api/system-logs")) {
+      // Software System Logs, Agent Call Audit, and live Agent activity APIs
+      if (pathname.startsWith("/api/system-logs") || pathname === "/api/agent-activity") {
         const handled = await this.handleSystemLogRoute(method, pathname, reqUrl, req, res);
         if (handled) return;
       }
@@ -1698,6 +1729,29 @@ export class DaemonServer {
     const limitParam = reqUrl.searchParams.get("limit");
     const limit = limitParam ? Number.parseInt(limitParam, 10) : undefined;
 
+    if (method === "GET" && pathname === "/api/agent-activity") {
+      const rawLimit = reqUrl.searchParams.get("limit");
+      const parsed = rawLimit ? Number.parseInt(rawLimit, 10) : 50;
+      const cap = Number.isFinite(parsed) ? parsed : 50;
+      sendJson(res, 200, {
+        activities: this.agentActivity.list(cap),
+        hasRunning: this.agentActivity.hasRunning(),
+        latest: this.agentActivity.latest() ?? null,
+      });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/agent-activity") {
+      const body = await readJsonBody<AgentActivityInput>(req);
+      if (!body.tool && !body.id) {
+        sendJson(res, 400, { error: "tool or id is required" });
+        return true;
+      }
+      const activity = this.recordAgentActivity(body);
+      sendJson(res, 200, { ok: true, activity });
+      return true;
+    }
+
     if (method === "GET" && pathname === "/api/system-logs") {
       const result = logger.querySystem({
         source: reqUrl.searchParams.get("source") || undefined,
@@ -1819,9 +1873,13 @@ export class DaemonServer {
       await this.pluginManager.loadState();
       this.languageRegistry.unregister("java");
       this.languageRegistry.unregister("frontend");
+      this.languageRegistry.unregister("python");
+      this.languageRegistry.unregister("go");
       await this.pluginManager.register(javaBuiltinPlugin, { source: "builtin" });
       await this.pluginManager.register(frontendBuiltinPlugin, { source: "builtin" });
       await this.pluginManager.register(javaDevtoolsBuiltinPlugin, { source: "builtin" });
+      await this.pluginManager.register(pythonBuiltinPlugin, { source: "builtin" });
+      await this.pluginManager.register(goBuiltinPlugin, { source: "builtin" });
       await this.pluginManager.loadExternalPlugins();
       this.systemLogger.info(
         "daemon",
