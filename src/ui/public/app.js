@@ -981,7 +981,7 @@ function renderLaunchGroupEditor(group) {
   </div>`;
 }
 
-async function handleProjectBatchAction(action, projectRoot) {
+async function handleProjectBatchAction(action, projectRoot, opts) {
   const svcs = projectRoot
     ? state.services.filter((s) => s.projectRoot === projectRoot)
     : state.services;
@@ -1025,7 +1025,8 @@ async function handleProjectBatchAction(action, projectRoot) {
       return;
     }
     const armKey = "stop-all:" + (projectRoot || "all");
-    if (state.pendingTwoStep !== armKey) {
+    const skipConfirm = Boolean(opts && opts.skipConfirm);
+    if (!skipConfirm && state.pendingTwoStep !== armKey) {
       state.pendingTwoStep = armKey;
       showToast("再点一次确认全部停止", 3500);
       setTimeout(() => {
@@ -5309,7 +5310,7 @@ document.addEventListener("contextmenu", (e) => {
         label: "全部停止",
         danger: true,
         confirm: "确认全部停止?",
-        run: () => handleProjectBatchAction("stop-all", p),
+        run: () => handleProjectBatchAction("stop-all", p, { skipConfirm: true }),
       },
       {
         id: "proj-remove:" + p,

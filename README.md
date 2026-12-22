@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.7.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.7.1`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符；同时扫描 Python（`pyproject.toml` / `requirements.txt` / `manage.py`）与 Go（`go.mod` / `cmd/*` / 根 `main.go`）。

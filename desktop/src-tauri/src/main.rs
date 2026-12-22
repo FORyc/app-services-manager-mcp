@@ -1444,9 +1444,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri:
     let m_view_logs = MenuItemBuilder::with_id("view-logs", "活动与日志")
         .accelerator("CmdOrCtrl+3")
         .build(app)?;
-    let m_settings_view = MenuItemBuilder::with_id("view-settings", "设置")
-        .accelerator("CmdOrCtrl+,")
-        .build(app)?;
+    let m_settings_view = MenuItemBuilder::with_id("view-settings", "设置").build(app)?;
     let view_menu = SubmenuBuilder::new(app, "查看")
         .item(&m_view_svc)
         .item(&m_view_grp)
