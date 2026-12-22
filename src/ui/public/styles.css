@@ -22,7 +22,7 @@
   --sidebar-width: 224px;
   --activity-bar-width: 48px;
   --topbar-height: 44px;
-  --statusbar-height: 36px;
+  --statusbar-height: 24px;
   --drawer-width: 380px;
   --service-row-min: 52px;
   --service-row-max: 58px;
@@ -520,15 +520,42 @@ html, body {
   min-height: var(--statusbar-height);
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin: 6px 12px 0;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  gap: 8px;
+  margin: 0;
+  padding: 0 10px;
+  border: none;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
   background: var(--bg-card);
-  font-size: 12px;
+  font-size: 11px;
   flex-shrink: 0;
 }
+.ctx-menu {
+  position: fixed;
+  z-index: 80;
+  min-width: 168px;
+  padding: 4px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px var(--shadow);
+}
+.ctx-menu[hidden],
+.ctx-menu.hidden { display: none !important; }
+.ctx-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.ctx-item:hover { background: var(--bg-hover); }
+.ctx-item.danger { color: var(--danger); }
 .agent-activity-bar {
   position: relative;
   height: var(--agent-bar-height);

@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { fileURLToPath } from "node:url";
 import { DaemonServer } from "../src/daemon/server.js";
 import { DaemonClient } from "../src/daemon/client.js";
 import { createSpringMcpServer } from "../src/mcp/server.js";
@@ -46,6 +48,18 @@ describe("Agent activity ring buffer", () => {
     expect(list).toHaveLength(50);
     expect(list[0].args).toEqual({ env: { TOKEN: "***", password: "***" }, n: 10 });
     expect(JSON.stringify(list)).not.toContain("secret-value");
+  });
+
+  it("converges running events older than 5 minutes to error", () => {
+    const buf = new AgentActivityBuffer();
+    buf.upsert({
+      id: "stale-1",
+      tool: "start_service",
+      status: "running",
+      timestamp: new Date(Date.now() - 6 * 60 * 1000).toISOString(),
+    });
+    expect(buf.hasRunning()).toBe(false);
+    expect(buf.latest()?.status).toBe("error");
   });
 
   it("updates a running event in place", () => {
@@ -207,4 +221,43 @@ describe("MCP start_service ready:false is recorded as activity error", () => {
     await mcpClient.close();
     await client.stopService(projectDir, "hang").catch(() => undefined);
   });
+
+  it("stdio MCP short session leaves agent activity in a terminal status", async () => {
+    const stateDir = await makeTempDir("asm-stdio-act-");
+    const projectDir = await makeTempDir("asm-stdio-proj-");
+    await fs.writeFile(
+      path.join(projectDir, ".spring-mcp.yaml"),
+      `services:\n  demo:\n    modulePath: .\n    port: 19993\n`,
+      "utf8"
+    );
+    const daemon = new DaemonServer({ port: 0, stateDir, writeStateFile: false, persistProjects: false });
+    daemons.push(daemon);
+    const st = await daemon.start();
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const cli = path.join(repoRoot, "src/cli.ts");
+    const childEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (typeof v === "string") childEnv[k] = v;
+    }
+    childEnv.APP_SERVICES_MCP_DAEMON_PORT = String(st.port);
+    childEnv.APP_SERVICES_MCP_STATE_DIR = stateDir;
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["--import", "tsx", cli, "serve", "--port", String(st.port), "--project", projectDir],
+      cwd: repoRoot,
+      env: childEnv,
+      stderr: "pipe",
+    });
+    const mcpClient = new Client({ name: "stdio-short", version: "1.0.0" });
+    await mcpClient.connect(transport);
+    await mcpClient.callTool({ name: "list_services", arguments: {} });
+    await mcpClient.close();
+    const act = (await (await fetch(`http://127.0.0.1:${st.port}/api/agent-activity?limit=20`)).json()) as {
+      activities: Array<{ tool: string; status: string }>;
+    };
+    const listAct = [...act.activities].reverse().find((a) => a.tool === "list_services");
+    expect(listAct).toBeTruthy();
+    expect(listAct?.status).not.toBe("running");
+    expect(["ok", "error"]).toContain(listAct?.status);
+  }, 20_000);
 });

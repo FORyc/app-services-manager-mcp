@@ -80,6 +80,17 @@ describe("SystemLogger tail hydrate", () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
 
+  it("decodes utf8 after concatenating tail chunks", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "asm-tail-utf8-"));
+    const file = path.join(dir, "utf8.jsonl");
+    const pad = "x".repeat(80 * 1024);
+    await fs.writeFile(file, pad + "\n" + JSON.stringify({ msg: "你好世界" }) + "\n", "utf8");
+    const last = readLastLinesFromTail(file, 1);
+    expect(last).toHaveLength(1);
+    expect(JSON.parse(last[0]).msg).toBe("你好世界");
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
   it("sanitizeForLog recursively redacts single-quoted credential dicts", () => {
     const out = sanitizeForLog({
       summary: "{'password': 'hunter2', 'credentials': 'abc'}",

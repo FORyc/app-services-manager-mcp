@@ -51,6 +51,24 @@ describe("project-index.json cache and mtime invalidation", () => {
     expect(miss).toBeUndefined();
   });
 
+  it("fingerprints uv.lock poetry.lock main.go and cmd/ subtree mtimes", async () => {
+    const project = await makeTempDir("asm-fp-markers-");
+    await fs.writeFile(path.join(project, "go.mod"), "module example.com/demo\n", "utf8");
+    await fs.writeFile(path.join(project, "uv.lock"), "# uv\n", "utf8");
+    await fs.writeFile(path.join(project, "poetry.lock"), "# poetry\n", "utf8");
+    await fs.mkdir(path.join(project, "cmd", "api"), { recursive: true });
+    const mainGo = path.join(project, "cmd", "api", "main.go");
+    await fs.writeFile(mainGo, "package main\nfunc main() {}\n", "utf8");
+    const fp1 = await collectProjectFingerprint(project);
+    expect(fp1.files["uv.lock"]).toBeGreaterThan(0);
+    expect(fp1.files["poetry.lock"]).toBeGreaterThan(0);
+    expect(Object.keys(fp1.files).some((k) => k.replace(/\\/g, "/").includes("cmd/api/main.go"))).toBe(true);
+    const later = new Date(Date.now() + 2000);
+    await fs.utimes(mainGo, later, later);
+    const fp2 = await collectProjectFingerprint(project);
+    expect(fingerprintsEqual(fp1, fp2)).toBe(false);
+  });
+
   it("dedupes in-flight scans of the same project", async () => {
     let calls = 0;
     setScanRunnerForTests(async () => {

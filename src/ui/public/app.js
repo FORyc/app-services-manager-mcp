@@ -5132,6 +5132,7 @@ function handleNativeMenu(action) {
       void refreshAll();
       break;
     case "settings":
+    case "view-settings":
       openSettings(state.settingsTab || "theme");
       break;
     case "view-services":
@@ -5199,6 +5200,172 @@ if (activityBar) {
   });
 }
 
+function hideCtxMenu() {
+  const el = document.getElementById("ctxMenu");
+  if (!el) return;
+  el.classList.add("hidden");
+  el.hidden = true;
+  el.innerHTML = "";
+  el.onclick = null;
+}
+
+function showCtxMenu(x, y, items) {
+  const el = document.getElementById("ctxMenu");
+  if (!el || !items.length) return;
+  el.innerHTML = items
+    .map(
+      (it) =>
+        `<button type="button" class="ctx-item${it.danger ? " danger" : ""}" data-ctx-id="${escapeHtml(it.id)}">${escapeHtml(it.label)}</button>`
+    )
+    .join("");
+  el.classList.remove("hidden");
+  el.hidden = false;
+  el.style.left = "0px";
+  el.style.top = "0px";
+  const rect = el.getBoundingClientRect();
+  const left = Math.min(x, Math.max(8, window.innerWidth - rect.width - 8));
+  const top = Math.min(y, Math.max(8, window.innerHeight - rect.height - 8));
+  el.style.left = left + "px";
+  el.style.top = top + "px";
+  el.onclick = (ev) => {
+    ev.stopPropagation();
+    const btn = ev.target.closest("[data-ctx-id]");
+    if (!btn) return;
+    const item = items.find((it) => it.id === btn.getAttribute("data-ctx-id"));
+    if (!item) return;
+    if (item.danger) {
+      const armKey = "ctx:" + item.id;
+      if (state.pendingTwoStep !== armKey) {
+        state.pendingTwoStep = armKey;
+        btn.textContent = item.confirm || "再点一次确认";
+        showToast("再点一次确认", 3500);
+        setTimeout(() => {
+          if (state.pendingTwoStep === armKey) {
+            state.pendingTwoStep = null;
+            hideCtxMenu();
+          }
+        }, 4000);
+        return;
+      }
+      state.pendingTwoStep = null;
+    }
+    hideCtxMenu();
+    void item.run();
+  };
+}
+
+async function removeProjectByPath(p) {
+  await api("/api/projects", {
+    method: "DELETE",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path: p }),
+  });
+  showToast("已移除项目");
+  await refreshAll();
+}
+
+document.addEventListener("contextmenu", (e) => {
+  const svcRow = e.target.closest(".service-row[data-key]");
+  if (svcRow) {
+    e.preventDefault();
+    const svc = findServiceByKey(svcRow.getAttribute("data-key"));
+    if (!svc) return;
+    showCtxMenu(e.clientX, e.clientY, [
+      { id: "svc-start:" + serviceKey(svc), label: "启动", run: () => handleServiceAction("start", svc.projectRoot, svc.name) },
+      {
+        id: "svc-stop:" + serviceKey(svc),
+        label: "停止",
+        danger: true,
+        confirm: "确认停止?",
+        run: () => handleServiceAction("stop", svc.projectRoot, svc.name),
+      },
+      { id: "svc-restart:" + serviceKey(svc), label: "重启", run: () => handleServiceAction("restart", svc.projectRoot, svc.name) },
+      { id: "svc-logs:" + serviceKey(svc), label: "日志", run: () => handleServiceAction("logs", svc.projectRoot, svc.name) },
+    ]);
+    return;
+  }
+  const proj = e.target.closest(".project-item[data-select-project]");
+  if (proj) {
+    const p = proj.getAttribute("data-select-project");
+    if (!p) return;
+    e.preventDefault();
+    showCtxMenu(e.clientX, e.clientY, [
+      {
+        id: "proj-rescan:" + p,
+        label: "重新扫描",
+        run: async () => {
+          await api("/api/projects/rescan", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ path: p }),
+          });
+          showToast("重新扫描完成");
+          await refreshAll();
+        },
+      },
+      { id: "proj-start:" + p, label: "全部启动", run: () => handleProjectBatchAction("start-all", p) },
+      {
+        id: "proj-stop:" + p,
+        label: "全部停止",
+        danger: true,
+        confirm: "确认全部停止?",
+        run: () => handleProjectBatchAction("stop-all", p),
+      },
+      {
+        id: "proj-remove:" + p,
+        label: "移除项目",
+        danger: true,
+        confirm: "确认移除?",
+        run: () => removeProjectByPath(p),
+      },
+    ]);
+    return;
+  }
+  const lg = e.target.closest(".lg-item[data-select-group]");
+  if (lg) {
+    const gid = lg.getAttribute("data-select-group");
+    if (!gid) return;
+    e.preventDefault();
+    showCtxMenu(e.clientX, e.clientY, [
+      {
+        id: "lg-start:" + gid,
+        label: "按序启动",
+        run: () => {
+          state.selectedLaunchGroupId = gid;
+          document.getElementById("btnStartGroup")?.click();
+        },
+      },
+      {
+        id: "lg-stop:" + gid,
+        label: "全部停止",
+        danger: true,
+        confirm: "确认全部停止?",
+        run: () => {
+          state.selectedLaunchGroupId = gid;
+          document.getElementById("btnStopGroup")?.click();
+        },
+      },
+      {
+        id: "lg-delete:" + gid,
+        label: "删除启动组",
+        danger: true,
+        confirm: "确认删除?",
+        run: async () => {
+          await api("/api/launch-groups/" + encodeURIComponent(gid), { method: "DELETE" });
+          if (state.selectedLaunchGroupId === gid) state.selectedLaunchGroupId = null;
+          showToast("已删除启动组");
+          await refreshAll();
+        },
+      },
+    ]);
+  }
+});
+
+document.addEventListener("click", () => hideCtxMenu());
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") hideCtxMenu();
+});
+
 document.addEventListener("keydown", (e) => {
   const meta = e.ctrlKey || e.metaKey;
   if (!meta) return;
@@ -5222,16 +5389,6 @@ document.addEventListener("keydown", (e) => {
     void refreshAll();
   }
 });
-
-(function bindTauriMenu() {
-  try {
-    const listen = window.__TAURI__?.event?.listen;
-    if (typeof listen !== "function") return;
-    void listen("asm-menu", (event) => handleNativeMenu(event?.payload));
-  } catch {
-    // browser / asm-mcp ui
-  }
-})();
 
 window.handleNativeMenu = handleNativeMenu;
 window.setActivityView = setActivityView;

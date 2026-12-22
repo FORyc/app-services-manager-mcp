@@ -4,6 +4,7 @@ import { redactSecretsInText, sanitizeForLog } from "./systemLogger.js";
 export { redactSecretsInText };
 
 export const AGENT_ACTIVITY_CAPACITY = 50;
+const STALE_RUNNING_MS = 5 * 60 * 1000;
 
 function clip(value: unknown, max: number): string {
   const s = value == null ? "" : String(value);
@@ -35,6 +36,19 @@ export class AgentActivityBuffer {
     return () => {
       this.listeners.delete(fn);
     };
+  }
+
+  private settleStaleRunning(): void {
+    const now = Date.now();
+    for (const item of this.items) {
+      if (item.status !== "running") continue;
+      const started = Date.parse(item.timestamp);
+      if (!Number.isFinite(started) || now - started < STALE_RUNNING_MS) continue;
+      item.status = "error";
+      item.finishedAt = new Date().toISOString();
+      item.durationMs = Math.max(0, now - started);
+      item.error = item.error || "stale running activity timed out after 5 minutes";
+    }
   }
 
   public upsert(input: AgentActivityInput): AgentActivityEvent {
@@ -85,15 +99,18 @@ export class AgentActivityBuffer {
   }
 
   public list(limit = AGENT_ACTIVITY_CAPACITY): AgentActivityEvent[] {
+    this.settleStaleRunning();
     const n = Math.max(1, Math.min(this.capacity, Math.floor(Number(limit)) || this.capacity));
     return this.items.slice(-n).map((e) => ({ ...e }));
   }
 
   public hasRunning(): boolean {
+    this.settleStaleRunning();
     return this.items.some((e) => e.status === "running");
   }
 
   public latest(): AgentActivityEvent | undefined {
+    this.settleStaleRunning();
     return this.items.length ? { ...this.items[this.items.length - 1] } : undefined;
   }
 }

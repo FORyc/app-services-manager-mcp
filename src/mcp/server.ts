@@ -77,6 +77,13 @@ function summarizeToolResult(result: ToolResultLike | undefined): { ok: boolean;
     if (es && typeof es.uniqueErrors === "number") parts.push(`uniqueErrors=${es.uniqueErrors}`);
     if (typeof data.message === "string") parts.push(data.message.slice(0, 200));
     const summary = parts.length ? parts.join(", ") : text.slice(0, 200);
+    if (data.status === "failed") {
+      const errText =
+        (typeof data.message === "string" && data.message) ||
+        (typeof data.error === "string" && data.error) ||
+        "status=failed";
+      return { ok: false, summary, error: errText.slice(0, 2000) };
+    }
     if (data.ready === false) {
       const errText =
         (typeof data.message === "string" && data.message) ||
@@ -91,6 +98,10 @@ function summarizeToolResult(result: ToolResultLike | undefined): { ok: boolean;
   } catch {
     return { ok: true, summary: text.slice(0, 200) };
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function activityTimeoutMs(rawArgs: unknown, toolName: string): number {
@@ -225,25 +236,34 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           }).catch(() => undefined);
           pendingAudits.add(pAct);
           void pAct.finally(() => pendingAudits.delete(pAct));
+          return { p, pAct };
         };
         let finished = false;
-        const guardedFinish = (ok: boolean, summary: string, error?: string, stack?: string) => {
-          if (finished) return;
+        let lastAudit: { p: Promise<void>; pAct: Promise<void> } | undefined;
+        const guardedFinish = async (ok: boolean, summary: string, error?: string, stack?: string) => {
+          if (finished) return lastAudit;
           finished = true;
-          finish(ok, summary, error, stack);
+          lastAudit = finish(ok, summary, error, stack);
+          return lastAudit;
+        };
+        const waitForAudit = async () => {
+          if (!lastAudit) return;
+          await Promise.race([Promise.allSettled([lastAudit.pAct, lastAudit.p]), sleep(1500)]);
         };
         const timeoutMs = activityTimeoutMs(rawArgs, toolName);
         const timer = setTimeout(() => {
-          guardedFinish(false, "timeout", `MCP tool ${toolName} timed out after ${timeoutMs}ms while still running`);
+          void guardedFinish(false, "timeout", `MCP tool ${toolName} timed out after ${timeoutMs}ms while still running`);
         }, timeoutMs);
         try {
           const result = (await (handler as (...a: unknown[]) => Promise<ToolResultLike>)(...callArgs)) as ToolResultLike;
           const s = summarizeToolResult(result);
-          guardedFinish(s.ok, s.summary, s.error);
+          await guardedFinish(s.ok, s.summary, s.error);
+          await waitForAudit();
           return result;
         } catch (err) {
           const e = err instanceof Error ? err : new Error(String(err));
-          guardedFinish(false, "exception", e.message, e.stack);
+          await guardedFinish(false, "exception", e.message, e.stack);
+          await waitForAudit();
           void reportMcpSystemLog(client, {
             level: "ERROR",
             event: "mcp.tool_exception",

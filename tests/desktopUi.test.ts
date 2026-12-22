@@ -120,7 +120,8 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       const css = await cssRes.text();
       expect(css).toContain("--sidebar-width: 224px");
       expect(css).toContain("--topbar-height: 44px");
-      expect(css).toContain("--statusbar-height: 36px");
+      expect(css).toContain("--statusbar-height: 24px");
+      expect(html).toContain("id=\"ctxMenu\"");
       expect(css).toContain("--drawer-width: 380px");
       expect(css).toContain("--activity-bar-width: 48px");
       expect(css).toContain(".log-drawer { height: 180px;");
@@ -131,6 +132,9 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(jsText).toContain("/api/snapshot");
       expect(jsText).toContain("function setActivityView");
       expect(jsText).toContain("pendingTwoStep");
+      expect(jsText).toContain("showCtxMenu");
+      expect(jsText).toContain("contextmenu");
+      expect(jsText).not.toContain("asm-menu");
       expect(jsText).toContain("/api/queue");
       expect(jsText).toContain("heapUsedMB");
       expect(jsText).toContain("kpiMemHeap");
@@ -278,7 +282,14 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
     expect(rust).toContain("tray-light-32.png");
     expect(rust).toContain("CmdOrCtrl+O");
     expect(rust).toContain("TrayIconBuilder");
+    expect(rust).toContain("TRAY_AVAILABLE");
+    expect(rust).toContain("window.handleNativeMenu");
+    expect(rust).toContain(".eval(");
+    expect(rust).not.toContain("asm-menu");
     expect(appJs).toContain("handleNativeMenu");
+    const caps = await fs.readFile(path.join(repoRoot, "desktop/src-tauri/capabilities/default.json"), "utf8");
+    expect(caps).toContain("127.0.0.1:*");
+    expect(caps).toContain("localhost:*");
     expect(splash).toContain("shell=tauri");
   });
 });

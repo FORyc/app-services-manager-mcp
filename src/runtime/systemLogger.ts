@@ -162,26 +162,26 @@ export function readLastLinesFromTail(filePath: string, maxLines: number): strin
     if (size <= 0 || maxLines <= 0) return [];
     const chunkSize = 64 * 1024;
     let pos = size;
-    let carry = "";
-    const newestFirst: string[] = [];
-    while (pos > 0 && newestFirst.length < maxLines) {
+    const pieces: Buffer[] = [];
+    let newlineCount = 0;
+    while (pos > 0) {
       const len = Math.min(chunkSize, pos);
       pos -= len;
       const buf = Buffer.allocUnsafe(len);
       fs.readSync(fd, buf, 0, len, pos);
-      const chunk = buf.toString("utf8") + carry;
-      const parts = chunk.split("\n");
-      if (pos > 0) carry = parts.shift() ?? "";
-      else carry = "";
-      for (let i = parts.length - 1; i >= 0; i--) {
-        const t = parts[i].trim();
-        if (!t) continue;
-        newestFirst.push(t);
-        if (newestFirst.length >= maxLines) break;
+      pieces.unshift(buf);
+      for (const byte of buf) {
+        if (byte === 0x0a) newlineCount += 1;
       }
+      if (newlineCount >= maxLines + 1) break;
     }
-    if (newestFirst.length < maxLines && carry.trim()) newestFirst.push(carry.trim());
-    return newestFirst.reverse();
+    const text = Buffer.concat(pieces).toString("utf8");
+    const lines: string[] = [];
+    for (const raw of text.split("\n")) {
+      const t = raw.trim();
+      if (t) lines.push(t);
+    }
+    return lines.slice(-maxLines);
   } catch {
     return [];
   } finally {
@@ -224,7 +224,7 @@ function normalizeSource(source: unknown): SystemLogSource {
 export function sanitizeForLog(value: unknown, depth = 0): unknown {
   if (value == null) return value;
   if (typeof value === "string") {
-    const redacted = depth === 0 ? redactSecretsInText(value) : regexRedactSecrets(value);
+    const redacted = redactSecretsInText(value);
     return clip(redacted, 400);
   }
   if (typeof value === "number" || typeof value === "boolean") return value;

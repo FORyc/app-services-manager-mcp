@@ -16,7 +16,10 @@ const MARKER_FILES = [
   "package.json",
   "pnpm-workspace.yaml",
   "go.mod",
+  "main.go",
   "pyproject.toml",
+  "uv.lock",
+  "poetry.lock",
   "requirements.txt",
   "requirements-dev.txt",
   "manage.py",
@@ -63,6 +66,39 @@ function toPosixRel(from: string, to: string): string {
   const rel = path.relative(from, to);
   if (!rel || rel === "") return ".";
   return rel.split(path.sep).join("/");
+}
+
+async function collectDirFiles(
+  dir: string,
+  files: Record<string, number>,
+  projectRoot: string,
+  budget: { left: number },
+  depthLeft: number
+): Promise<void> {
+  if (budget.left <= 0 || depthLeft < 0) return;
+  let entries: import("node:fs").Dirent[] = [];
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (budget.left <= 0) return;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (SCAN_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+      await collectDirFiles(full, files, projectRoot, budget, depthLeft - 1);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    try {
+      const st = await fsp.stat(full);
+      files[toPosixRel(projectRoot, full)] = Math.floor(st.mtimeMs);
+      budget.left -= 1;
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function collectDirXml(dir: string, files: Record<string, number>, projectRoot: string, budget: { left: number }): Promise<void> {
@@ -117,6 +153,10 @@ export async function collectProjectFingerprint(projectRoot: string): Promise<Pr
       const full = path.join(real, entry.name);
       if (entry.isDirectory()) {
         if (SCAN_SKIP_DIRS.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".run" && entry.name !== ".idea")) {
+          continue;
+        }
+        if (entry.name === "cmd") {
+          await collectDirFiles(full, files, root, budget, Math.max(0, SCAN_MAX_DEPTH - depth));
           continue;
         }
         if (entry.name === ".run") {

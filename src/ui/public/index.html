@@ -116,26 +116,6 @@
         </div>
       </header>
 
-      <footer class="status-bar" id="statusBar">
-        <div class="status-item hidden" id="kpiProjectsWrap"><span class="status-k">项目</span><strong id="kpiProjects">0</strong></div>
-        <div class="status-item"><span class="status-k">服务</span><strong id="kpiTotal">0</strong></div>
-        <div class="status-item kpi-green"><span class="status-k">运行中</span><strong id="kpiRunning">0</strong></div>
-        <div class="status-item kpi-amber"><span class="status-k">外部</span><strong id="kpiExternal">0</strong></div>
-        <button type="button" class="status-item kpi-red status-filter-failed" id="kpiFailedWrap" title="筛选失败服务">
-          <span class="status-k">失败</span><strong id="kpiFailed">0</strong>
-        </button>
-        <span class="status-spacer"></span>
-        <div class="status-item kpi-cyan" id="kpiMemCard" title="Daemon 进程 RSS">
-          <span class="dot dot-online" id="statusDaemonDot"></span>
-          <span class="status-k">Daemon</span>
-          <strong class="mono" id="kpiMem">-- MB</strong>
-          <span class="status-sub" id="kpiMemHeap">heap -- MB</span>
-        </div>
-        <button class="status-chip syslogs-btn hidden" id="btnOpenEnv" title="运行环境">
-          环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
-        </button>
-      </footer>
-
       <div class="agent-activity-bar is-idle" id="agentActivityBar" hidden>
         <div class="agent-activity-accent" id="agentActivityAccent"></div>
         <div class="agent-activity-summary" id="agentActivitySummary">
@@ -299,6 +279,26 @@
           <div class="syslogs-footer mono" id="sysLogsDiskInfo"></div>
         </div>
       </section>
+
+      <footer class="status-bar" id="statusBar">
+        <div class="status-item hidden" id="kpiProjectsWrap"><span class="status-k">项目</span><strong id="kpiProjects">0</strong></div>
+        <div class="status-item"><span class="status-k">服务</span><strong id="kpiTotal">0</strong></div>
+        <div class="status-item kpi-green"><span class="status-k">运行中</span><strong id="kpiRunning">0</strong></div>
+        <div class="status-item kpi-amber"><span class="status-k">外部</span><strong id="kpiExternal">0</strong></div>
+        <button type="button" class="status-item kpi-red status-filter-failed" id="kpiFailedWrap" title="筛选失败服务">
+          <span class="status-k">失败</span><strong id="kpiFailed">0</strong>
+        </button>
+        <span class="status-spacer"></span>
+        <div class="status-item kpi-cyan" id="kpiMemCard" title="Daemon 进程 RSS">
+          <span class="dot dot-online" id="statusDaemonDot"></span>
+          <span class="status-k">Daemon</span>
+          <strong class="mono" id="kpiMem">-- MB</strong>
+          <span class="status-sub" id="kpiMemHeap">heap -- MB</span>
+        </div>
+        <button class="status-chip syslogs-btn hidden" id="btnOpenEnv" title="运行环境">
+          环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
+        </button>
+      </footer>
 
     </main>
   </div>
@@ -619,6 +619,7 @@
     </div>
   </div>
 
+  <div id="ctxMenu" class="ctx-menu hidden" role="menu" hidden></div>
   <div class="toast hidden" id="toast"></div>
   <script src="/app.js"></script>
 </body>
