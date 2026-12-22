@@ -127,10 +127,10 @@ export async function resolveBuildCommands(service: DiscoveredService, action: B
   if (service.kind === "python") {
     if (!install) return [];
     if (await local("uv.lock")) return [cmd(effective?.uvBin ?? "uv", "sync")];
-    const env = effective?.env ?? process.env;
-    if (effective?.uvBin || (await Promise.all((env.PATH ?? "").split(path.delimiter).filter(Boolean)
-      .map(dir => exists(path.join(dir, win ? "uv.exe" : "uv"))))).some(Boolean)) return [cmd(effective?.uvBin ?? "uv", "sync")];
     if (await local("poetry.lock")) return [cmd(effective?.poetryBin ?? "poetry", "install")];
+    const env = effective?.env ?? process.env;
+    if (await local("pyproject.toml") && (effective?.uvBin || (await Promise.all((env.PATH ?? "").split(path.delimiter).filter(Boolean)
+      .map(dir => exists(path.join(dir, win ? "uv.exe" : "uv"))))).some(Boolean))) return [cmd(effective?.uvBin ?? "uv", "sync")];
     const pipArgs = await local("requirements.txt") ? ["-r", "requirements.txt"] : ["-e", "."];
     const python = effective?.pythonBin ?? (win ? "python" : "python3");
     for (const dir of [".venv", "venv"]) {

@@ -74,6 +74,22 @@ it("解析 Maven 单模块、反应堆和 Gradle，并检测主类产物", async
   expect((await resolveBuildCommands(svc, "incremental_build", false))[0].args).toEqual(["classes", "-x", "test"]);
 });
 
+it.each([
+  { files: ["requirements.txt"], pip: true, bin: "", args: ["-m", "pip", "install", "-r", "requirements.txt"] },
+  { files: ["pyproject.toml", "poetry.lock"], pip: false, bin: "poetry", args: ["install"] },
+  { files: ["pyproject.toml", "poetry.lock", "uv.lock"], pip: false, bin: "uv", args: ["sync"] },
+  { files: ["pyproject.toml"], pip: false, bin: "uv", args: ["sync"] },
+])("PATH 中存在 uv 时根据 $files 选择安装命令", async ({ files, pip, bin, args }) => {
+  const win = process.platform === "win32";
+  await write(win ? "uv.exe" : "uv");
+  for (const file of files) await write(file);
+  const py = service("python", "pip");
+  py.pythonRuntime = "venv";
+  const env = { env: { PATH: root }, warnings: [], preflightErrors: [] };
+  const commands = await resolveBuildCommands(py, "install", false, {}, env);
+  expect(commands.at(-1)).toEqual({ cwd: root, bin: pip ? path.join(root, ".venv", win ? "Scripts/python.exe" : "bin/python") : bin, args });
+});
+
 it("检测 Python 和 Go 依赖并选择安装命令", async () => {
   const py = service("python", "pip");
   py.pythonRuntime = "venv";
