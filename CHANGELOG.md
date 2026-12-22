@@ -7,10 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [0.5.1] - 2026-12-22
 
+v0.5.1 是承接 v0.5.0 全部新特性的**首个正式全平台安装包版本**（v0.5.0 因 Windows 打包测试未通过而未发 Release）。
+
 ### Fixed
 - **Windows 打包 `npm test`**：`service-overrides.json` 断言改为解析 JSON 后比对 `projectRoot`（Windows 下 `JSON.stringify` 会把 `\` 转义成 `\\`，原始 `toContain(path.resolve(...))` 误报）。
-- **Windows `restart_service` 把未释放端口的旧受管进程误判为 `external_running`**：v0.5.0 的 `startService` 在端口被占时走 `diagnosePort` 并拒绝启动；`buildRuntimeInfo` 在 PID 已死时清掉 `pid`，Windows 上 `taskkill` 报进程已死后监听套接字仍可能短暂占用端口，于是 restart 把「自己刚停的进程」当成外部占用并 `ready=false`。现在保留 `lastPid`，对残留占用先 `waitForPortIdle` 再启动；`stop` / `shutdownAll` 同样等待端口释放。
-- **Windows 测试 `afterAll` `fs.rm` `EBUSY`**：`Daemon.stop()` 结束子进程并等待端口空闲；`mcp.test.ts` 使用隔离 `stateDir`，Windows 上 `fs.rm` 带 `maxRetries` / `retryDelay`，失败仍抛出以便暴露进程泄漏。
+- **增强 Windows 下 `restart_service` 端口释放等待与诊断日志**：restart 失败时打印 `message` 与 `recentErrorLogs`；对受管进程退出后的端口残留先 `waitForPortIdle` 再启动。`lastPid` 仅用于短暂等待，**绝不用作 `killProcessTree` 目标**，也不能绕过 `external_running` 去杀外部进程。
+- **Windows 测试 `afterAll` `fs.rm` `EBUSY`**：`Daemon.stop()` 结束仍存活的受管子进程并等待端口空闲；`mcp.test.ts` 使用隔离 `stateDir`，Windows 上 `fs.rm` 带 `maxRetries` / `retryDelay`，失败仍抛出以便暴露进程泄漏。
 
 ## [0.5.0] - 2026-12-21
 
