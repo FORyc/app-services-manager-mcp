@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 
 export const MCP_SERVER_KEY = "app-services-manager";
 
-export type McpClientId = "cursor" | "claude-code";
+const names = { cursor: "Cursor", "claude-code": "Claude Code", "claude-desktop": "Claude Desktop", codex: "Codex CLI", vscode: "VS Code", windsurf: "Windsurf", cline: "Cline" };
+export type McpClientId = keyof typeof names;
+export function isClient(value: unknown): value is McpClientId {
+  return typeof value === "string" && Object.hasOwn(names, value);
+}
 
 export interface McpStdioServer {
   command: string;
@@ -48,6 +52,9 @@ export interface McpInstallResult {
 export interface McpClientConfigOptions {
   homeDir?: string;
   serveCommand?: McpStdioServer;
+  configPath?: string;
+  serverName?: string;
+  format?: "json" | "toml";
   now?: () => Date;
 }
 
@@ -76,8 +83,9 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-function readMcpServers(root: Record<string, unknown>): Record<string, unknown> {
-  const servers = root.mcpServers;
+function readMcpServers(root: Record<string, unknown>, key = "mcpServers"): Record<string, unknown> {
+  const servers = root[key];
+  if (servers !== undefined && !isRecord(servers)) throw new McpConfigError("参数或配置格式无效", "JSON_INVALID");
   if (isRecord(servers)) return { ...servers };
   return {};
 }
@@ -92,7 +100,8 @@ function extractStdio(entry: unknown): { command: string; args: string[] } | nul
 
 function sameServeEntry(existing: unknown, desired: McpStdioServer): boolean {
   const got = extractStdio(existing);
-  if (!got) return false;
+  if (!got || !isRecord(existing)) return false;
+  if (desired.env && !Object.entries(desired.env).every(([key,value]) => isRecord(existing.env) && existing.env[key] === value)) return false;
   if (path.normalize(got.command) !== path.normalize(desired.command)) return false;
   if (got.args.length !== desired.args.length) return false;
   return got.args.every((a, i) => path.normalize(a) === path.normalize(desired.args[i] ?? ""));
@@ -112,44 +121,32 @@ function isStaleServeEntry(existing: unknown, desired: McpStdioServer): boolean 
 
 export function resolveServeCommand(explicit?: McpStdioServer): McpStdioServer {
   if (explicit && explicit.command && explicit.args.length > 0) return explicit;
-  const argv1 = process.argv[1] ? path.resolve(process.argv[1]) : "";
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    argv1 && /cli\.(js|cjs|mjs|ts)$/i.test(argv1) ? argv1 : "",
-    path.resolve(here, "..", "cli.js"),
-    path.resolve(here, "..", "..", "dist", "cli.js"),
-    path.resolve(process.cwd(), "dist", "cli.js"),
-  ].filter(Boolean);
-  const cliJs = candidates.find((p) => {
-    try {
-      return fs.existsSync(p);
-    } catch {
-      return false;
-    }
-  });
-  return {
-    command: process.execPath,
-    args: [cliJs || path.resolve(process.cwd(), "dist", "cli.js"), "serve"],
-  };
+  const installed = path.resolve(here,"..","mcp-stdio.js");
+  const entry = fs.existsSync(installed) ? installed : path.resolve(here,"../../dist/mcp-stdio.js");
+  return {command: process.execPath, args:[entry]};
 }
 
 export function getMcpClientConfigPath(id: McpClientId, homeDir = os.homedir()): string {
-  if (id === "cursor") return path.join(homeDir, ".cursor", "mcp.json");
-  return path.join(homeDir, ".claude.json");
+  const config = process.platform === "win32"
+    ? (homeDir === os.homedir() && process.env.APPDATA || path.join(homeDir, "AppData", "Roaming"))
+    : path.join(homeDir, process.platform === "darwin" ? "Library/Application Support" : ".config");
+  const user = path.join(config, "Code", "User");
+  return {
+    cursor: path.join(homeDir, ".cursor", "mcp.json"),
+    "claude-code": path.join(homeDir, ".claude.json"),
+    "claude-desktop": path.join(config, "Claude", "claude_desktop_config.json"),
+    codex: path.join(homeDir, ".codex", "config.toml"),
+    vscode: path.join(user, "mcp.json"),
+    windsurf: path.join(homeDir, ".codeium/windsurf/mcp_config.json"),
+    cline: path.join(user, "globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json")
+  }[id];
+}
+export function listMcpClientTargets(homeDir = os.homedir()) {
+  return (Object.keys(names) as McpClientId[]).map(id => ({id, name: names[id], configPath: getMcpClientConfigPath(id, homeDir)}));
 }
 
-export function listMcpClientTargets(homeDir = os.homedir()): Array<{
-  id: McpClientId;
-  name: string;
-  configPath: string;
-}> {
-  return [
-    { id: "cursor", name: "Cursor", configPath: getMcpClientConfigPath("cursor", homeDir) },
-    { id: "claude-code", name: "Claude Code", configPath: getMcpClientConfigPath("claude-code", homeDir) },
-  ];
-}
-
-async function readJsonObject(filePath: string): Promise<Record<string, unknown> | null> {
+async function readJsonObject(filePath: string, toml = false): Promise<Record<string, unknown> | null> {
   let raw: string;
   try {
     raw = await fsp.readFile(filePath, "utf8");
@@ -162,7 +159,7 @@ async function readJsonObject(filePath: string): Promise<Record<string, unknown>
     throw err;
   }
   try {
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = toml ? await readToml(raw) : JSON.parse(raw) as unknown;
     if (!isRecord(parsed)) {
       throw new McpConfigError(
         `${filePath} 根节点不是 JSON 对象（得到 ${describeJsonRoot(parsed)}），已停止写入以免覆盖原文件。请改用手动复制 JSON。`,
@@ -173,7 +170,7 @@ async function readJsonObject(filePath: string): Promise<Record<string, unknown>
   } catch (err) {
     if (err instanceof McpConfigError) throw err;
     throw new McpConfigError(
-      `${filePath} JSON 语法损坏，已停止写入以免覆盖原文件。请先修复或改用手动复制 JSON。`,
+      `${filePath} 配置语法损坏，已停止写入以免覆盖原文件。请先修复或改用手动复制 JSON。`,
       "JSON_INVALID"
     );
   }
@@ -190,7 +187,7 @@ export async function probeMcpClients(options: McpClientConfigOptions = {}): Pro
     let existing: Record<string, unknown> | null = null;
     let jsonInvalid = false;
     try {
-      existing = await readJsonObject(target.configPath);
+      existing = await readJsonObject(target.configPath, target.id === "codex");
     } catch (err) {
       if (err instanceof McpConfigError && err.code === "JSON_INVALID") {
         jsonInvalid = true;
@@ -198,14 +195,18 @@ export async function probeMcpClients(options: McpClientConfigOptions = {}): Pro
         throw err;
       }
     }
-    const servers = existing ? readMcpServers(existing) : {};
+    if (existing) {
+      const section = existing[target.id === "codex" ? "mcp_servers" : target.id === "vscode" ? "servers" : "mcpServers"];
+      if (section !== undefined && !isRecord(section)) jsonInvalid = true;
+    }
+    const servers = existing && !jsonInvalid ? readMcpServers(existing, target.id === "codex" ? "mcp_servers" : target.id === "vscode" ? "servers" : "mcpServers") : {};
     const ours = servers[MCP_SERVER_KEY];
     const alreadyConfigured = sameServeEntry(ours, serveCommand);
     const otherServers = Object.keys(servers).filter((k) => k !== MCP_SERVER_KEY);
     const stale = Boolean(ours) && !alreadyConfigured && isStaleServeEntry(ours, serveCommand);
     let detectedHint = "未检测到配置文件";
     if (jsonInvalid) {
-      detectedHint = "配置文件 JSON 损坏，写入已禁用，请修复或手动复制 JSON";
+      detectedHint = "配置文件格式损坏，写入已禁用，请修复或手动复制 JSON";
     } else if (existing) {
       detectedHint = alreadyConfigured
         ? "已接入（命令路径匹配）"
@@ -262,28 +263,33 @@ async function backupFile(filePath: string, stamp: string): Promise<string> {
   return backupPath;
 }
 
-export async function installMcpClient(
-  id: McpClientId,
-  options: McpClientConfigOptions = {}
-): Promise<McpInstallResult> {
-  const homeDir = options.homeDir ?? os.homedir();
+const pendingWrites = new Map<string,Promise<McpInstallResult>>();
+
+export async function installMcpClient(id: McpClientId, options: McpClientConfigOptions = {}): Promise<McpInstallResult> {
+  const configPath = path.resolve(options.configPath ?? getMcpClientConfigPath(id,options.homeDir));
+  const key = process.platform === "win32" ? configPath.toLowerCase() : configPath;
+  const previous = pendingWrites.get(key);
+  const write = (previous ?? Promise.resolve()).catch(()=>undefined).then(()=>writeClientConfig(id,configPath,options));
+  pendingWrites.set(key,write);
+  try { return await write; }
+  finally { if (pendingWrites.get(key) === write) pendingWrites.delete(key); }
+}
+
+async function writeClientConfig(id: McpClientId, configPath: string, options: McpClientConfigOptions): Promise<McpInstallResult> {
   const serveCommand = resolveServeCommand(options.serveCommand);
-  const configPath = getMcpClientConfigPath(id, homeDir);
+  const name = options.serverName ?? MCP_SERVER_KEY;
+  const toml = options.format ? options.format === "toml" : configPath.endsWith(".toml");
+  const key = toml ? "mcp_servers" : id === "vscode" ? "servers" : "mcpServers";
   const stamp = formatStamp(options.now ? options.now() : new Date());
 
   await fsp.mkdir(path.dirname(configPath), { recursive: true });
-  let existing: Record<string, unknown> | null;
-  try {
-    existing = await readJsonObject(configPath);
-  } catch (err) {
-    if (err instanceof McpConfigError) throw err;
-    throw err;
-  }
+  const existing = await readJsonObject(configPath, toml);
   const root: Record<string, unknown> = existing ? { ...existing } : {};
-  const servers = readMcpServers(root);
-  const otherServers = Object.keys(servers).filter((k) => k !== MCP_SERVER_KEY);
-  const ours = servers[MCP_SERVER_KEY];
+  const servers = readMcpServers(root, key);
+  const otherServers = Object.keys(servers).filter((k) => k !== name);
+  const ours = servers[name];
 
+  if (!/^[\w-]+$/.test(name) || ["__proto__", "constructor", "prototype"].includes(name)) throw new McpConfigError("无效的服务名称","WRITE_FAILED");
   if (sameServeEntry(ours, serveCommand)) {
     return {
       id,
@@ -305,13 +311,13 @@ export async function installMcpClient(
     command: serveCommand.command,
     args: [...serveCommand.args],
   };
-  if (serveCommand.env) nextEntry.env = serveCommand.env;
-  servers[MCP_SERVER_KEY] = nextEntry;
-  root.mcpServers = servers;
+  if (serveCommand.env) nextEntry.env = { ...(isRecord(nextEntry.env) ? nextEntry.env : {}), ...serveCommand.env };
+  servers[name] = nextEntry;
+  root[key] = servers;
 
   const tmp = configPath + ".tmp." + stamp;
   try {
-    await fsp.writeFile(tmp, JSON.stringify(root, null, 2) + "\n", "utf8");
+    await fsp.writeFile(tmp, toml ? await mergeToml(existing ? await fsp.readFile(configPath,"utf8") : "", name, {...serveCommand,...(serveCommand.env ? {env:nextEntry.env as Record<string,string>} : {})}) : JSON.stringify(root, null, 2) + "\n", { encoding:"utf8", flag:"wx", mode: existing ? (await fsp.stat(configPath)).mode : 0o600 });
     await fsp.rename(tmp, configPath);
   } catch (err) {
     await fsp.unlink(tmp).catch(() => undefined);
@@ -362,7 +368,7 @@ export async function testMcpClient(
   const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
   let existing: Record<string, unknown> | null = null;
   try {
-    existing = await readJsonObject(configPath);
+    existing = await readJsonObject(configPath, id === "codex");
     checks.push({
       name: "配置文件",
       ok: existing !== null,
@@ -376,7 +382,7 @@ export async function testMcpClient(
     });
     return { ok: false, configPath, checks };
   }
-  const servers = existing ? readMcpServers(existing) : {};
+  const servers = existing ? readMcpServers(existing, id === "codex" ? "mcp_servers" : id === "vscode" ? "servers" : "mcpServers") : {};
   const ours = servers[MCP_SERVER_KEY];
   const configured = sameServeEntry(ours, serveCommand);
   checks.push({
@@ -397,4 +403,33 @@ export async function testMcpClient(
     detail: cliOk ? cliPath : `找不到 ${cliPath || "cli.js"}`,
   });
   return { ok: checks.every((c) => c.ok), configPath, checks };
+}
+
+async function readToml(raw: string) {
+  const { parseTOML, getStaticTOMLValue } = await import("toml-eslint-parser");
+  return getStaticTOMLValue(parseTOML(raw));
+}
+async function mergeToml(raw: string, name: string, cmd: McpStdioServer) {
+  const { parseTOML } = await import("toml-eslint-parser");
+  const table = parseTOML(raw).body[0].body.find(t => t.type === "TOMLTable" && JSON.stringify(t.resolvedKey) === JSON.stringify(["mcp_servers", name]));
+  const fields = Object.entries(cmd).filter(([key]) => ["command","args","env"].includes(key)).map(([key,value]) => [key,key === "env"
+    ? "{ " + Object.entries(value).map(([k,v]) => JSON.stringify(k)+" = "+JSON.stringify(v)).join(", ") + " }"
+    : JSON.stringify(value)] as const);
+  if (table?.type === "TOMLTable") {
+    const edits: Array<[number, number, string]> = [];
+    for (const [key, value] of fields) {
+      const node = table.body.find(n => n.key.keys.length === 1 && raw.slice(...n.key.range).replace(/["']/g, "") === key);
+      if (node) edits.push([...node.value.range, value]);
+      else {
+        const end = raw.indexOf("\n",table.range[1]);
+        const pos = end < 0 ? raw.length : end + 1;
+        edits.push([pos,pos,(end < 0 ? "\n" : "") + key + " = " + value + "\n"]);
+      }
+    }
+    for (const [start,end,value] of edits.sort((a,b) => b[0]-a[0])) raw = raw.slice(0,start)+value+raw.slice(end);
+  } else {
+    raw += "\n[mcp_servers." + name + "]\n" + fields.map(([k,v]) => k + " = " + v).join("\n") + "\n";
+  }
+  parseTOML(raw);
+  return raw;
 }

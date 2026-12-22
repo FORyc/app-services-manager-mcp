@@ -64,7 +64,7 @@ describe("IntelliJ IDEA Run Configuration Support", () => {
     await writeFixture(
       rootDir,
       "pom.xml",
-      `<project><artifactId>mall-parent</artifactId><modules><module>order-service</module></modules></project>`
+      `<project><artifactId>mall-parent</artifactId><modules><module>order-service</module><module>pino-common</module></modules></project>`
     );
     await writeFixture(
       rootDir,
@@ -141,6 +141,16 @@ server:
     expect(ideaConfigs[0].source).toBe("idea-shared");
     expect(ideaConfigs[0].activeProfiles).toBe("dev");
 
+    for (const [module, utility] of [["pino-common", "FastJsonSerializer"], ["order-service", "WorkDayUtil"]]) {
+      if (module === "pino-common") {
+        await writeFixture(rootDir, module + "/pom.xml", "<project><artifactId>pino-common</artifactId></project>");
+      }
+      await writeFixture(rootDir, module + "/src/main/java/example/" + utility + ".java",
+        `package example; public class ${utility} { public static void main(String[] args) {} }`);
+      await writeFixture(rootDir, ".idea/runConfigurations/" + utility + ".xml",
+        `<component><configuration name="${utility}" type="Application"><module name="${module}" />
+        <option name="MAIN_CLASS_NAME" value="example.${utility}" /></configuration></component>`);
+    }
     const discovered = await discoverServices(rootDir);
     expect(discovered.services).toHaveLength(2);
 
@@ -409,4 +419,9 @@ server:
     const loaded = await loadIdeaRunConfigs(rootDir);
     expect(loaded).toEqual([]);
   });
+});
+
+it("忽略临时运行配置", () => {
+  const xml = '<configuration name="临时" type="Application" temporary="true"><module name="demo"/></configuration>';
+  expect(parseIdeaRunConfigsFromXml(xml, ".", "idea-workspace")).toEqual([]);
 });

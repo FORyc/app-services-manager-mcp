@@ -1,3 +1,4 @@
+import type { BuildRequest } from "../runtime/projectBuilder.js";
 import { getAppEnv } from "../runtime/appPaths.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -392,6 +393,10 @@ export class DaemonClient {
       `/api/ports/diagnose?${params.toString()}`
     );
     return res.occupant ?? null;
+  }
+
+  public async runBuild(scope: "services" | "projects", operation: "install" | "build", body: BuildRequest) {
+    return this.requestJson<{ projectRoot: string; serviceName: string; message: string }>("POST", `/api/${scope}/${operation}`, body);
   }
 
   public async getTaskQueue(): Promise<TaskQueuePublicSnapshot> {

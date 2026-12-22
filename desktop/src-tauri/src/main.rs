@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::image::Image;
-use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 
@@ -1377,12 +1377,21 @@ fn emit_menu(app: &AppHandle, action: &str) {
     }
 }
 
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    request_quit(&app, daemon_port());
+}
+
 fn request_quit(app: &AppHandle, port: u16) {
     ALLOW_EXIT.store(true, Ordering::SeqCst);
     handle_ui_close(port);
     app.exit(0);
 }
 
+#[cfg(target_os = "macos")]
+use tauri::menu::SubmenuBuilder;
+
+#[cfg(target_os = "macos")]
 fn build_native_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let m_import = MenuItemBuilder::with_id("import", "导入项目")
         .accelerator("CmdOrCtrl+O")
@@ -1398,6 +1407,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri:
         .build(app)?;
     let file_menu = SubmenuBuilder::new(app, "文件")
         .item(&m_import)
+        .item(&MenuItemBuilder::with_id("rescan", "重新扫描").build(app)?)
         .item(&m_refresh)
         .separator()
         .item(&m_settings_file)
@@ -1418,6 +1428,9 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri:
         .item(&m_start)
         .item(&m_stop)
         .item(&m_restart)
+        .item(&MenuItemBuilder::with_id("install", "安装项目依赖").build(app)?)
+        .item(&MenuItemBuilder::with_id("build", "全量编译项目").build(app)?)
+        .item(&MenuItemBuilder::with_id("incremental", "增量编译选中服务").build(app)?)
         .separator()
         .item(&m_start_all)
         .item(&m_stop_all)
@@ -1445,9 +1458,13 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri:
         .accelerator("CmdOrCtrl+3")
         .build(app)?;
     let m_settings_view = MenuItemBuilder::with_id("view-settings", "设置").build(app)?;
-    let view_menu = SubmenuBuilder::new(app, "查看")
+    let view_menu = SubmenuBuilder::new(app, "视图")
         .item(&m_view_svc)
         .item(&m_view_grp)
+        .item(&MenuItemBuilder::with_id("sidebar", "切换侧边栏").build(app)?)
+        .item(&MenuItemBuilder::with_id("drawer", "打开/收起日志抽屉").build(app)?)
+        .item(&MenuItemBuilder::with_id("mcp", "MCP 接入中心").build(app)?)
+        .item(&MenuItemBuilder::with_id("theme", "切换主题").build(app)?)
         .item(&m_view_logs)
         .separator()
         .item(&m_settings_view)
@@ -1457,6 +1474,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri:
     let m_about = MenuItemBuilder::with_id("about", "关于").build(app)?;
     let help_menu = SubmenuBuilder::new(app, "帮助")
         .item(&m_update)
+        .item(&MenuItemBuilder::with_id("log-dir", "打开日志目录").build(app)?)
         .item(&m_about)
         .build()?;
 
@@ -1493,6 +1511,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_status,
             retry_daemon_start,
+            quit_app,
             open_log_dir
         ])
         .setup(move |app| {
@@ -1518,6 +1537,9 @@ fn main() {
                 BOOTSTRAP_BUSY.store(false, Ordering::SeqCst);
             });
 
+            #[cfg(not(target_os = "macos"))]
+            if let Some(window) = app.get_webview_window("main") { window.set_decorations(false)?; }
+            #[cfg(target_os = "macos")]
             match build_native_menu(app) {
                 Ok(menu) => {
                     if let Err(err) = app.set_menu(menu) {

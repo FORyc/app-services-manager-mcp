@@ -162,7 +162,8 @@ describe("Project Runtime Environment Dependency Management", () => {
 
     // Wait for async install job to complete
     let doneJob: { status: string; installedPath?: string } | undefined;
-    for (let i = 0; i < 40; i++) {
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
       const jobsRes = await fetch(base + "/api/env/install-jobs");
       const { jobs } = (await jobsRes.json()) as { jobs: Array<{ id: string; status: string; installedPath?: string }> };
       const found = jobs.find((j) => j.id === job.id);
@@ -180,5 +181,5 @@ describe("Project Runtime Environment Dependency Management", () => {
     expect(invRes.status).toBe(200);
     const inv = (await invRes.json()) as { mavens: Array<{ version: string; source: string }> };
     expect(inv.mavens.some((m) => m.source === "managed" && m.version === "3.9.9")).toBe(true);
-  });
+  }, 30_000);
 });

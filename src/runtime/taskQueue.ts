@@ -60,7 +60,7 @@ export class TaskQueueCancelledError extends Error {
 
 interface PendingItem {
   task: QueueTask;
-  run: () => Promise<unknown>;
+  run: (signal: AbortSignal) => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (err: unknown) => void;
 }
@@ -97,6 +97,7 @@ export class TaskQueue {
   private readonly recentLimit: number;
   private readonly pending: PendingItem[] = [];
   private readonly running = new Map<string, QueueTask>();
+  private readonly cancellable = new Map<string, AbortController>();
   private readonly runningByService = new Set<string>();
   private readonly recent: QueueTask[] = [];
   private seq = 0;
@@ -149,7 +150,7 @@ export class TaskQueue {
     };
   }
 
-  public enqueue<T>(spec: QueueTaskSpec, run: () => Promise<T>): Promise<T> {
+  public enqueue<T>(spec: QueueTaskSpec, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const task: QueueTask = {
       id: this.nextId(),
       kind: spec.kind,
@@ -174,7 +175,7 @@ export class TaskQueue {
     return new Promise<T>((resolve, reject) => {
       this.pending.push({
         task,
-        run: () => run(),
+        run,
         resolve: (value) => resolve(value as T),
         reject,
       });
@@ -185,7 +186,12 @@ export class TaskQueue {
 
   public cancel(taskId: string): QueueTask | undefined {
     const idx = this.pending.findIndex((p) => p.task.id === taskId);
-    if (idx < 0) return undefined;
+    if (idx < 0) {
+      const controller = this.cancellable.get(taskId);
+      if (!controller) return undefined;
+      controller.abort(new TaskQueueCancelledError(taskId));
+      return { ...this.running.get(taskId)! };
+    }
     const item = this.pending.splice(idx, 1)[0]!;
     item.task.status = "cancelled";
     item.task.finishedAt = nowIso();
@@ -242,10 +248,15 @@ export class TaskQueue {
     task.status = "running";
     task.startedAt = nowIso();
     this.running.set(task.id, task);
+    const controller = new AbortController();
+    if (["install", "full_build", "incremental_build"].includes(task.kind)) {
+      this.cancellable.set(task.id, controller);
+    }
     this.runningByService.add(key);
     this.emitChange();
     try {
-      const result = await item.run();
+      const result = await item.run(controller.signal);
+      controller.signal.throwIfAborted();
       const outcome = inferOutcome(result);
       task.status = outcome.failed ? "failed" : "succeeded";
       if (outcome.message) task.message = outcome.message;
@@ -253,13 +264,14 @@ export class TaskQueue {
       task.durationMs = Date.parse(task.finishedAt) - Date.parse(task.startedAt);
       item.resolve(result);
     } catch (err) {
-      task.status = "failed";
+      task.status = controller.signal.aborted ? "cancelled" : "failed";
       task.error = err instanceof Error ? err.message : String(err);
       task.finishedAt = nowIso();
       task.durationMs = Date.parse(task.finishedAt) - Date.parse(task.startedAt!);
       item.reject(err);
     } finally {
       this.running.delete(task.id);
+      this.cancellable.delete(task.id);
       this.runningByService.delete(key);
       this.pushRecent(task);
       this.emitChange();

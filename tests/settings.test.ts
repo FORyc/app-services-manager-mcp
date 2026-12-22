@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { DaemonServer } from "../src/daemon/server.js";
 import { VersionManager } from "../src/runtime/versionManager.js";
 
@@ -137,6 +137,7 @@ describe("UI close / stop Daemon setting", () => {
     const st = await daemon.start();
     const base = "http://127.0.0.1:" + st.port;
 
+    const stop = vi.spyOn(daemon, "stop").mockResolvedValue(undefined);
     const shutdownP = fetch(base + "/api/shutdown", { method: "POST" });
     let healthStatus = 0;
     let healthBody: { ok?: boolean; shuttingDown?: boolean; pid?: number; version?: string } = {};
@@ -161,6 +162,7 @@ describe("UI close / stop Daemon setting", () => {
     expect(healthBody.version).toMatch(/^\d+\.\d+\.\d+/);
     expect(pingStatus).toBe(503);
     const shutRes = await shutdownP;
+    stop.mockRestore();
     expect(shutRes.status).toBe(200);
   });
 

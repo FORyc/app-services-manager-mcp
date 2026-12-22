@@ -176,7 +176,7 @@ export function parseIdeaRunConfigsFromXml(
     const attrs = parseAttributes(match[1]);
     const body = match[2];
 
-    if (attrs.default === "true") continue;
+    if (attrs.default === "true" || attrs.temporary === "true") continue;
     const type = attrs.type;
     if (type !== "SpringBootApplicationConfigurationType" && type !== "Application") {
       continue;

@@ -184,6 +184,10 @@
   </style>
 </head>
 <body>
+  <div id="splashTitle" data-tauri-drag-region style="position:absolute;inset:0 0 auto;height:32px">
+    <button aria-label="关闭" style="float:right" onclick="window.__TAURI__.window.getCurrentWindow().close()">×</button>
+  </div>
+  <script>document.getElementById("splashTitle").hidden = !window.__TAURI__ || /Mac/.test(navigator.platform);</script>
   <div class="card">
     <div id="loadingView">
       <div class="logo-wrap">

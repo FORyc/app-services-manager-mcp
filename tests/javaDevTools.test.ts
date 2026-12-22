@@ -483,7 +483,8 @@ describe("4. Hybrid Fast Incremental Compiler", () => {
     const hash = crypto.createHash("sha256").update(path.resolve(projectDir)).digest("hex").slice(0, 16);
     const cacheDir = path.join(stateDir, "cache", "classpath");
     await fs.mkdir(cacheDir, { recursive: true });
-    const pomHash = crypto.createHash("sha256").update(pomContent).digest("hex");
+    const contentHash = crypto.createHash("sha256").update(pomContent).digest("hex");
+    const pomHash = crypto.createHash("sha256").update("dfs-v2:" + contentHash).digest("hex");
     await fs.writeFile(
       path.join(cacheDir, `${hash}.json`),
       JSON.stringify({ pomPath, pomMtimeMs: Date.now(), pomHash, classpath: "/m2/spring.jar", generatedAt: new Date().toISOString() })

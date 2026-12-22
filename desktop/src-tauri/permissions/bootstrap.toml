@@ -12,3 +12,8 @@ commands.allow = ["retry_daemon_start"]
 identifier = "allow-open-log-dir"
 description = "Allows the splash page to open the system-logs directory"
 commands.allow = ["open_log_dir"]
+
+[[permission]]
+identifier = "allow-quit-app"
+description = "允许主窗口通过文件菜单退出应用"
+commands.allow = ["quit_app"]

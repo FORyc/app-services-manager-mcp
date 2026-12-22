@@ -74,12 +74,12 @@ jobs:
 
       - name: Install desktop Tauri CLI dependencies
         working-directory: desktop
-        run: npm install
+        run: npm ci
 
       - name: Build Tauri v2 Desktop App (${{ matrix.target }})
         if: ${{ !matrix.linux }}
         working-directory: desktop
-        run: npx tauri build --target ${{ matrix.target }}
+        run: npx tauri build --target ${{ matrix.target }} -- --locked
 
       - name: Build Tauri v2 Linux Desktop Packages (.deb + .rpm)
         if: matrix.linux

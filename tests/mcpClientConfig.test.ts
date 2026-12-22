@@ -35,11 +35,13 @@ describe("MCP client probe / backup / incremental merge", () => {
   it("probes missing Cursor and Claude Code configs", async () => {
     const homeDir = await makeTempDir();
     const { clients } = await probeMcpClients({ homeDir, serveCommand });
-    expect(clients.map((c) => c.id)).toEqual(["cursor", "claude-code"]);
+    expect(clients.map((c) => c.id)).toEqual(["cursor", "claude-code","claude-desktop","codex","vscode","windsurf","cline"]);
     for (const c of clients) {
       expect(c.configExists).toBe(false);
       expect(c.alreadyConfigured).toBe(false);
       expect(c.otherServers).toEqual([]);
+      await installMcpClient(c.id,{homeDir,serveCommand});
+      expect((await probeMcpClients({homeDir,serveCommand})).clients.find(entry=>entry.id===c.id)?.alreadyConfigured).toBe(true);
     }
     expect(clients[0].configPath).toBe(path.join(homeDir, ".cursor", "mcp.json"));
     expect(clients[1].configPath).toBe(path.join(homeDir, ".claude.json"));
@@ -125,11 +127,30 @@ describe("MCP client probe / backup / incremental merge", () => {
     expect(after.mcpServers[MCP_SERVER_KEY]).toEqual(serveCommand);
   });
 
-  it("resolveServeCommand prefers an existing dist/cli.js", () => {
+  it("自定义 TOML 保留相邻配置及注释", async () => {
+    const homeDir = await makeTempDir();
+    const configPath = path.join(homeDir,"custom.toml");
+    await fsp.writeFile(configPath,'# 原注释\n[other]\na = 1\n[mcp_servers.app-services-manager]\ncommand = "old" # 保留\n');
+    await installMcpClient("codex",{configPath,serveCommand});
+    const raw = await fsp.readFile(configPath,"utf8");
+    expect(raw).toContain("# 原注释\n[other]\na = 1");
+    expect(raw).toContain("# 保留");
+  });
+  it("真实握手返回工具清单", async () => {
+    const daemon = new DaemonServer({port:0,stateDir:await makeTempDir(),writeStateFile:false});
+    daemons.push(daemon);
+    const st = await daemon.start();
+    const res = await fetch(`http://127.0.0.1:${st.port}/api/mcp/selftest`,{method:"POST"});
+    const result = await res.json();
+    expect(result.ok,result.error).toBe(true);
+    expect(result.toolCount).toBeGreaterThan(0);
+  });
+  it("解析绝对 stdio 入口路径", () => {
     const cmd = resolveServeCommand();
     expect(cmd.command).toBe(process.execPath);
-    expect(cmd.args[cmd.args.length - 1]).toBe("serve");
-    expect(cmd.args[0]).toMatch(/cli\.(js|ts)$/);
+    expect(cmd.args).toHaveLength(1);
+    expect(path.isAbsolute(cmd.args[0])).toBe(true);
+    expect(path.basename(cmd.args[0])).toBe("mcp-stdio.js");
   });
 
   it("Daemon GET/POST /api/mcp/clients probe and install against an isolated home", async () => {
@@ -154,7 +175,7 @@ describe("MCP client probe / backup / incremental merge", () => {
       serveCommand: { command: string; args: string[] };
     };
     expect(probeJson.serveCommand).toEqual(serveCommand);
-    expect(probeJson.clients).toHaveLength(2);
+    expect(probeJson.clients).toHaveLength(7);
 
     const installRes = await fetch(base + "/api/mcp/clients/install", {
       method: "POST",
@@ -168,6 +189,17 @@ describe("MCP client probe / backup / incremental merge", () => {
       mcpServers: Record<string, unknown>;
     };
     expect(written.mcpServers[MCP_SERVER_KEY]).toEqual(serveCommand);
+
+    for (const filename of ["custom.json","custom.toml"]) {
+      const configPath = path.join(homeDir,filename);
+      const old = filename.endsWith(".toml") ? "# 注释\n[other]\na = 1\n" : '{"other":1}';
+      await fsp.writeFile(configPath,old);
+      const res = await fetch(base+"/api/mcp/clients/custom",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({configPath})});
+      expect(res.status).toBe(200);
+      const {result} = await res.json();
+      expect(await fsp.readFile(result.backupPath,"utf8")).toBe(old);
+      expect(await fsp.readFile(configPath,"utf8")).toContain("other");
+    }
 
     const bad = await fetch(base + "/api/mcp/clients/install", {
       method: "POST",

@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+v0.9.0 补齐全技术栈「从 0 到运行」依赖安装与全量编译能力，重构桌面端 38px 一体化标题栏、单一侧栏与整页通用 MCP 接入中心，并重点修复 Java Classpath 排序、服务发现误识别与 Windows 稳定性问题。
+
+### Added
+- **全技术栈依赖安装与全量编译**：新增 `src/runtime/projectBuilder.ts` 与项目就绪检测；新增 4 个安装/构建 HTTP 接口及 `install_dependencies` / `build_project` / `build_service` 三个 MCP 工具（总计 19 个），接入任务队列并发控制与任务取消信号；桌面端新增顶部就绪横幅、单服务快捷操作胶囊、详情抽屉分层构建操作、任务队列徽标/取消以及底部日志抽屉自动聚焦与完成状态徽标。
+- **整页通用 MCP 接入中心**：覆盖 Cursor、Claude Code、Claude Desktop、Codex CLI（TOML 无损合并）、VS Code、Windsurf、Cline 7 大主流客户端，并新增 Pi / 通用客户端独立字段复制、自定义路径 JSON/TOML 备份与无损合并（`POST /api/mcp/clients/custom`）及真实 `stdio` 握手自检（`POST /api/mcp/selftest`）。
+
+### Changed
+- **38px 一体化自定义标题栏与单一 220px 侧边栏**：Tauri 桌面端切换无边框自定义标题栏（38px，集成拖拽、窗口控制与主题/MCP/设置入口），移除 48px 左侧图标栏收口为单一 220px 可折叠侧边栏，四套主题皮肤全量适配。
+- **统一版本号** `0.9.0`。
+
+### Fixed
+- **Java Classpath 依赖树 DFS 排序与致命错误快速失败**：`FastCompiler` 按 Maven `dependency:tree` 深度优先顺序生成类路径（对齐 IDEA 声明顺序），并在启动日志命中致命异常时立即快速失败并清理子进程。
+- **服务发现误识别过滤**：过滤 IDEA 临时运行配置与非服务工具类入口，降低误发现。
+- **Windows 稳定性加固**：加固 Windows 下进程树终止、任务取消、编码与桌面打包流程。
+
 ## [0.8.0] - 2026-12-22
 
 v0.8.0 在 v0.7.1 低内存扫描架构上增加本机中间件状态感知，并移除公开仓库不再需要的 GitHub Token 更新配置。

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   moduleOrParentHasSpringBootMavenPlugin,
   parseMavenParentRelativePath,
@@ -66,7 +66,8 @@ async function seedClasspathCache(
   const hash = crypto.createHash("sha256").update(path.resolve(moduleDir)).digest("hex").slice(0, 16);
   const cacheDir = path.join(stateDir, "cache", "classpath");
   await fs.mkdir(cacheDir, { recursive: true });
-  const pomHash = crypto.createHash("sha256").update(pomContent).digest("hex");
+  const contentHash = crypto.createHash("sha256").update(pomContent).digest("hex");
+    const pomHash = crypto.createHash("sha256").update("dfs-v2:" + contentHash).digest("hex");
   await fs.writeFile(
     path.join(cacheDir, `${hash}.json`),
     JSON.stringify({
@@ -145,7 +146,7 @@ afterEach(async () => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
 
@@ -282,6 +283,13 @@ describe("direct java launch helpers", () => {
     const unwrapped = mf.replace(/\r\n /g, "");
     expect(unwrapped).toContain("foo.jar");
     expect(mf.endsWith("\r\n\r\n") || mf.endsWith("\r\n")).toBe(true);
+  });
+
+  it.skipIf(process.platform !== "win32")("encodes Windows drive paths and wraps the manifest", () => {
+    const name = "space dir/".repeat(12);
+    const mf = buildManifestMf(["C:\\" + name.replaceAll("/", "\\") + "dep.jar"]);
+    expect(mf.replaceAll("\r\n ", "")).toContain("file:///C:/" + "space%20dir/".repeat(12) + "dep.jar");
+    expect(mf.split("\r\n").every(line => Buffer.byteLength(line) <= 72)).toBe(true);
   });
 
   it("writes a Manifest-only classpath JAR that JVM classloaders can read", async () => {
@@ -435,6 +443,10 @@ describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
     const projectDir = await makeTempDir("asm-cp-scope-");
     const stateDir = await makeTempDir("asm-cp-scope-state-");
     await writeFixture(projectDir, "pom.xml", "<project><artifactId>demo</artifactId></project>");
+    const common = path.join(projectDir, "io/netty/netty-common/4/netty-common-4.jar");
+    const all = path.join(projectDir, "io/netty/netty-all/1/netty-all-1.jar");
+    const native = path.join(projectDir, "io/netty/native/1/native-1-linux-x86_64.jar");
+    const reactor = path.join(projectDir, "shared/target/shared-1-shaded.jar");
     const recorded: string[][] = [];
     const compiler = new FastCompiler({
       stateDir,
@@ -444,7 +456,17 @@ describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
         if (outArg) {
           const outFile = outArg.slice("-Dmdep.outputFile=".length);
           await fs.mkdir(path.dirname(outFile), { recursive: true });
-          await fs.writeFile(outFile, path.join(projectDir, "lib.jar"), "utf8");
+          await fs.writeFile(outFile + ".tree", [
+            "+- org:shared:jar:shaded:1:compile",
+            "+- io.netty:native:jar:linux-x86_64:1:runtime",
+            "+- org:test-only:jar:1:test",
+            "+- org:optional:jar:1:compile (optional)",
+            "+- org:redisson:jar:1:compile",
+            "|  \\- io.netty:netty-common:jar:4:runtime",
+            "\\- org:starter:jar:1:compile",
+            "   \\- io.netty:netty-all:jar:1:runtime",
+          ].join("\n"));
+          await fs.writeFile(outFile, [all, native, common, reactor].join(path.delimiter), "utf8");
         }
         return { exitCode: 0, stdout: "", stderr: "" };
       },
@@ -460,7 +482,8 @@ describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
       actuatorBasePath: "/actuator",
       profiles: [],
     };
-    await compiler.resolveMavenRuntimeClasspath(svc);
+    const entries = (await compiler.resolveMavenRuntimeClasspath(svc)).split(path.delimiter);
+    expect(entries).toEqual([path.join(projectDir, "target", "classes"), reactor, native, common, all]);
     const cpCall = recorded.find((a) => a.includes("dependency:build-classpath"));
     expect(cpCall).toBeDefined();
     expect(cpCall).toContain("-DincludeScope=runtime");
@@ -471,6 +494,28 @@ describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
 });
 
 describe("ServiceManager launch switching", () => {
+  it("致命启动日志触发快速失败并终止仍在运行的子进程", async () => {
+    const root = await makeTempDir("asm-fatal-");
+    await writeFixture(root, "pom.xml", "<project><artifactId>demo</artifactId></project>");
+    await writeFixture(root, "fatal.cjs", [
+      'require("node:fs").writeFileSync("child.pid", String(process.pid));',
+      'console.error("APPLICATION FAILED TO START");',
+      'setInterval(() => {}, 1000);',
+    ].join("\n"));
+    await writeFixture(root, ".spring-mcp.yaml", [
+      "services:", "  demo:", "    modulePath: .", `    port: ${await getFreePort()}`,
+      `    command: [${JSON.stringify(process.execPath)}, "fatal.cjs"]`,
+    ].join("\n"));
+    const manager = new ServiceManager([root], { stateDir: root });
+    managers.push(manager);
+    const started = Date.now();
+    const result = await manager.startService({ projectRoot: root, serviceName: "demo", timeoutMs: 60000 });
+    expect(Date.now() - started).toBeLessThan(25000);
+    expect(result.ready).toBe(false);
+    expect(result.message).toContain("APPLICATION FAILED TO START");
+    const pid = Number(await fs.readFile(path.join(root, "child.pid"), "utf8"));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
+  });
   it("launches with java -cp / Manifest when plugin is missing and IDEA provides mainClass", async () => {
     const rootDir = await makeTempDir("asm-java-cp-");
     const stateDir = await makeTempDir("asm-java-cp-state-");
