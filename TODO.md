@@ -12,7 +12,7 @@
 
 - [x] **v0.3.8**：本地内置暗色 Loading/失败诊断页 + 关闭重开竞态修复
 - [x] **v0.4.0**：界面瘦身（顶栏收口进左侧设置、6 张 KPI 卡压成紧凑状态条、服务紧凑行 + 详情抽屉、状态筛选 + 多 Tab 可调高日志抽屉）+ 冷启动 3 步引导与 Cursor/Claude Code MCP 一键接入
-- [ ] **v0.5.0**：服务级参数可视化覆盖、自定义启动组（Launch Groups）+ `dependsOn` 有序启动、端口冲突诊断与一键释放
+- [x] **v0.5.0**：服务级参数可视化覆盖、自定义启动组（Launch Groups）+ `dependsOn` 有序启动、端口冲突诊断与一键释放
 - [ ] **v0.6.0**：主界面 Agent 实时活动条 + Python（`uv` / `venv` / `poetry` + FastAPI / Uvicorn / Flask）与 Go（`go.mod` / `cmd/*`）适配器
 - [ ] **v0.7.0**：本地中间件状态感知（MySQL / Redis / Nacos / Docker Compose 在线探测与启动前提醒；不含局域网暴露）
 
@@ -67,7 +67,8 @@
 ### 11. 任务队列与编译/启动负载控制
 - [x] **全局调用队列**：`start` / `restart` / `compile` / `hot_reload` 受并发与队列容量限制，桌面端可配置并持久化。
 - [x] **队列可视化与 Agent 工具**：桌面端任务队列面板、暂停/取消、MCP `list_task_queue` / `cancel_queued_task`。
-- [ ] **后续可选增强**（见功能分析）：`dependsOn` 有序启动、按 CPU/内存自动节流、编译与启动分池、运行中任务取消、跨项目公平调度。
+- [x] **dependsOn 有序启动**（v0.5.0 启动组）
+- [ ] **后续可选增强**：按 CPU/内存自动节流、编译与启动分池、运行中任务取消、跨项目公平调度。
 
 ### 12. 性能优化：Daemon 低内存占用优化
 - [x] **Java 项目扫描剪枝**：IDEA Run Config 已提供 `mainClass` 时跳过源码扫描；否则 `findSpringBootMainClass()` 优先按命名启发式（`*Application.java` / `*Bootstrap.java` / `*Main.java` / `*Starter.java`）浅层优先查找，避免遍历并整文件读取大量业务 `.java` 文件。

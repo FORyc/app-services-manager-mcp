@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.4.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.5.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符。
@@ -40,7 +40,7 @@
 - **Java 异常堆栈聚合**：自动把多行 `Exception`、`\tat ...` 和 `Caused by:` 聚合成去重后的异常卡片，统计出现次数并高亮提取底层 `Root Cause`。
 
 ### 4. AI 专属 MCP 能力
-- **12 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health`、`check_environment`、`debug_java_service`、`compile_service`、`hot_reload_service`、`list_task_queue` 和 `cancel_queued_task`。
+- **15 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health`、`check_environment`、`debug_java_service`、`compile_service`、`hot_reload_service`、`list_task_queue`、`cancel_queued_task`、`list_launch_groups`、`start_launch_group` 和 `stop_launch_group`。
 - **低 Token 排查**：返回结构化 `errorSummary` 与同名服务消歧提示，便于 AI 自主启停服务与定位根因。
 - **常驻轻量化 Daemon**：MCP 客户端退出或重启时，后台受管微服务保持运行。
 
@@ -63,7 +63,7 @@
 
 ### 7. 软件自身运行日志与审计记录
 - **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.app-services-manager-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从磁盘恢复，重启后日志不丢失。
-- **Agent 调用审计日志**：每次 MCP 工具调用（全部 12 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。
+- **Agent 调用审计日志**：每次 MCP 工具调用（全部 15 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。环境变量值只记 key 或 `***`，严禁明文落入系统日志或审计日志。
 - **桌面 UI 与 Tauri 异常上报**：前端捕获 `window.error`、`unhandledrejection` 以及接口请求失败（非 2xx / 网络错误，带递归保护），Tauri 壳层把启动、Node 解析、Daemon 拉起失败等写入同一系统日志，统一通过 `POST /api/system-logs/report` 汇总。
 - **系统日志查看入口**：状态条「系统日志」芯片（有 ERROR 时显示红色计数角标）切入底部日志抽屉的「系统日志 / Agent 调用记录」Tab，含来源/级别/关键词筛选、展开堆栈与 Meta、实时更新，以及 Agent 调用记录（工具/状态筛选、耗时与统计），支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
 
@@ -123,6 +123,25 @@
 - **3 步空状态**：未导入任何项目时，主区按固定顺序展示：1 检测运行环境（JDK / Maven / Node）→ 2 导入首个项目 → 3 一键接入 Cursor / Claude Code。
 - **探测 / 备份 / 增量合并**：桌面端「设置 → 通用」探测 `~/.cursor/mcp.json` 与 `~/.claude.json`；写入前复制 `*.bak.<时间戳毫秒>` 备份（同名冲突追加序号）；只合并 `mcpServers.app-services-manager`（command 为当前 Node + `dist/cli.js serve`），保留该条目上用户已加的额外字段（如 `env`），并保留其他 MCP 服务与 Claude Code 的其余字段。配置文件根节点若不是 JSON 对象（数组 / null / 原始值）则拒绝覆盖，前端降级复制 JSON。
 - **API**：`GET /api/mcp/clients` 返回探测结果与将要写入的 serve 命令；`POST /api/mcp/clients/install`（`{ "client": "cursor" | "claude-code" }`）执行创建 / 合并 / 已是最新三种动作。
+
+### 18. 单服务可视化参数覆盖
+- **隔离存储**：覆盖项持久化到 `~/.app-services-manager-mcp/service-overrides.json`，按 `projectRoot + serviceName` 隔离；**绝不改写**用户仓库内的 `.idea` / `.run` XML 或源码。
+- **覆盖字段与优先级**：端口、Profile / 前端 script、JVM 参数、Program 参数、环境变量（键值对）。生效优先级：**界面覆盖 > `.app-services-mcp.yaml` > IDEA Run Configuration > 默认配置**。
+- **不静默重启**：服务正在运行时保存覆盖不自动重启，返回 `pendingRestart`；抽屉展示「重启后生效」并提供「立即重启」。
+- **桌面端**：右侧详情抽屉拆「概览 / 参数覆盖」两 Tab；有自定义覆盖时服务行与抽屉顶部显示轻量蓝底「已覆盖」徽标。底部「保存覆盖」（主蓝）+「恢复默认」（页面内两步确认，不用 `window.confirm`）。
+
+### 19. 启动组 Launch Groups 与 dependsOn
+- **读写分离**：兼容读取 `.app-services-mcp.yaml` 的 `groups`（只读）；桌面端增改删持久化到 `<stateDir>/groups.json`。
+- **DAG 编排**：保存前与启动前做环检测，发现循环依赖拦截并返回路径（如 `A -> B -> A`）。拓扑序启动、逆序停止；等待上游健康/就绪后再启动下游；前置等待时服务行琥珀色「等待依赖 · &lt;服务名&gt;」。
+- **失败短路**：上游失败或超时则中止下游，清晰回报 `started` / `failed` / `skipped` 与阻塞原因。
+- **MCP**：`list_launch_groups`、`start_launch_group`、`stop_launch_group`。
+- **桌面端**：左侧栏可折叠「启动组」区（带 + 新建）；选中后主区展示组内服务与依赖顺序，顶栏「按序启动 / 全部停止」。编辑时实时环检测用 `var(--red)` 标红并禁用保存。
+
+### 20. 端口冲突诊断与一键释放
+- **跨平台占用诊断**：返回 `pid`、`processName`、`commandLine`、`canKill`、`denyReason`（Linux `ss`/`lsof` + `/proc`，macOS `lsof` + `ps`，Windows `netstat`/`Get-NetTCPConnection` + PowerShell/CIM）。
+- **白名单**：严禁杀死 Daemon 自身、桌面壳父进程、系统关键进程（PID 0/1/4、systemd/init/launchd/System/csrss.exe/wininit.exe/services.exe/lsass.exe 等）以及非当前用户进程。
+- **不静默杀外部进程**：释放接口校验目标 pid 与 `confirm=true`；终止后轮询直到端口真正释放。MCP `start_service` 遇端口冲突默认不杀非托管进程，返回结构化 `portConflict`；仅当显式传 `killOccupant` + `confirmPid` 且仍受白名单保护时才释放。
+- **桌面端**：`external_running` 或端口冲突时服务行端口旁琥珀色「端口被占」徽标；抽屉顶部冲突诊断条。「释放端口」与「释放并启动」红色描边 + 页面内两步点击确认（第一次变为「确认终止 PID xxxx?」）；`canKill:false` 时禁用并显示原因。
 ---
 
 ## 核心特性
@@ -140,7 +159,7 @@
 3. **软件版本管理与更新检查**
    - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。
    - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。私有仓库可通过 `POST /api/version/token` 持久化 GitHub Token（`Authorization: Bearer`），API 只返回 `hasToken`。
-   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.4.0`）及新版本提示徽标，点击即可打开 **「版本与更新管理」**（设置 → 版本）查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
+   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.5.0`）及新版本提示徽标，点击即可打开 **「版本与更新管理」**（设置 → 版本）查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
 4. **macOS / Windows / Linux 原生桌面端支持（低内存、零 Electron 负担）**
    - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务；Daemon Node 限制 `--max-old-space-size=128`，目标常驻 **RSS < 100 MB**，UI 内存卡片展示 RSS 与 `heapUsedMB`）。
    - **跨平台一键独立窗口**：`asm-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
@@ -173,12 +192,12 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 
 ---
 
-## 暴露的 12 个 MCP 工具
+## 暴露的 15 个 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
 | `list_services` | 列出已导入/指定项目下的 Spring Boot 服务、IDEA 配置来源、端口、profiles、状态、PID、调试端口与运行时长 |
-| `start_service` | 启动指定服务（自动应用 IDEA 的 Profile/VM/程序参数/环境变量，支持 `debug`、`buildUpstream`、`timeoutMs`），默认等待就绪；受任务队列并发限制 |
+| `start_service` | 启动指定服务（自动应用 IDEA 的 Profile/VM/程序参数/环境变量，支持 `debug`、`buildUpstream`、`timeoutMs`），默认等待就绪；受任务队列并发限制。遇端口冲突返回结构化 `portConflict`，默认不杀外部进程；`killOccupant` + `confirmPid` 仍受白名单保护 |
 | `stop_service` | 按进程树安全停止受管服务（拒绝停止外部进程） |
 | `restart_service` | 安全重启受管服务 |
 | `get_logs` | 按条件检索日志（`lines`、`level`、`keyword`、`startupOnly`、`errorsOnly`），同时返回结构化 `errorSummary` 异常摘要 |
@@ -189,6 +208,9 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `hot_reload_service` | 增量编译并热发布 Java 类（JDWP `RedefineClasses` 优先，无 JDWP 时回退 Arthas `retransform`；结构性变更返回 `requiresRestart: true`）；受任务队列并发限制 |
 | `list_task_queue` | 查看编译/启动任务队列（并发、容量、暂停状态、运行中/排队中/最近完成） |
 | `cancel_queued_task` | 取消排队中的任务（可省略 `taskId` 以取消全部等待项；运行中的任务请用 `stop_service`） |
+| `list_launch_groups` | 列出 YAML + UI 启动组（成员与 dependsOn） |
+| `start_launch_group` | 按拓扑序启动一组服务；环检测失败返回环路路径；上游失败则短路下游 |
+| `stop_launch_group` | 按逆序停止一组受管服务（拒绝杀外部进程） |
 
 ---
 
@@ -213,6 +235,17 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `POST /api/queue/:id/cancel` | 取消一个排队中的任务 |
 | `POST /api/queue/cancel-all` | 取消全部排队中的任务 |
 | `POST /api/queue/clear` | 清空最近完成记录 |
+| `GET /api/overrides` | 读取单服务 UI 参数覆盖（`projectRoot` + `serviceName`） |
+| `PUT /api/overrides` | 保存覆盖到 `<stateDir>/service-overrides.json`；运行中不重启，返回 `pendingRestart` |
+| `DELETE /api/overrides` | 清除覆盖、恢复 yaml/IDEA/默认 |
+| `GET /api/launch-groups` | 列出 YAML + UI 启动组 |
+| `POST /api/launch-groups` | 新建 UI 启动组（保存前环检测） |
+| `PUT /api/launch-groups/:id` | 更新 UI 启动组 |
+| `DELETE /api/launch-groups/:id` | 删除 UI 启动组（YAML 组只读） |
+| `POST /api/launch-groups/:id/start` | 拓扑序启动 |
+| `POST /api/launch-groups/:id/stop` | 逆序停止 |
+| `GET /api/ports/diagnose` | 诊断端口占用者（`port` 或 `projectRoot`+`serviceName`） |
+| `POST /api/ports/release` | `{ pid, confirm: true, startAfter? }` 显式确认后终止占用进程并等待端口释放 |
 | `POST /api/shutdown`（兼容 `POST /shutdown`） | 停止所有受管服务并退出 Daemon；同时接受 `application/json` 与 `text/plain` 请求体（支持 `navigator.sendBeacon`） |
 | `GET /api/system-logs` | 查询软件运行日志（支持 `source` / `level` / `keyword` / `limit`），返回 ERROR 计数与磁盘统计（`bytes` / `files`） |
 | `GET /api/system-logs/agent-calls` | 查询 Agent/MCP 工具调用审计记录（支持 `tool` / `status=ok\|error` / `keyword` / `limit`），返回 `total` / `errors` / `avgDurationMs` 统计 |

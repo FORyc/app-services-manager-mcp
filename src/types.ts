@@ -161,6 +161,78 @@ export interface ServiceRuntimeInfo {
   envWarnings?: string[];
   arthasAttached?: boolean;
   arthasHttpPort?: number;
+  /** True when a UI parameter override exists in <stateDir>/service-overrides.json. */
+  hasOverride?: boolean;
+  /** The stored UI override (env values omitted; see envKeys). */
+  override?: ServiceParamOverride;
+  /** True when overrides were saved while the process is still running. */
+  pendingRestart?: boolean;
+  /** Upstream service this instance is waiting on during launch-group start. */
+  waitingOn?: string;
+  /** Structured occupant when port is held by an unmanaged process. */
+  portOccupant?: PortOccupant;
+}
+
+/** UI / stateDir overlay for a single service. Never written into the user repo. */
+export interface ServiceParamOverride {
+  port?: number;
+  /** Spring profile, or frontend script when kind is frontend. */
+  profile?: string;
+  script?: string;
+  jvmArgs?: string[];
+  programArgs?: string[];
+  env?: Record<string, string>;
+}
+
+export interface ServiceOverrideRecord extends ServiceParamOverride {
+  projectRoot: string;
+  serviceName: string;
+}
+
+export interface PortOccupant {
+  port: number;
+  pid?: number;
+  processName?: string;
+  commandLine?: string;
+  user?: string;
+  canKill: boolean;
+  denyReason?: string;
+}
+
+export interface PortConflictInfo {
+  port: number;
+  occupant?: PortOccupant;
+}
+
+export interface LaunchGroupMember {
+  serviceName: string;
+  dependsOn?: string[];
+}
+
+export interface LaunchGroup {
+  id: string;
+  name: string;
+  projectRoot: string;
+  members: LaunchGroupMember[];
+  source: "yaml" | "ui";
+  readonly?: boolean;
+}
+
+export interface LaunchGroupOutcomeItem {
+  serviceName: string;
+  status: "started" | "failed" | "skipped";
+  reason?: string;
+}
+
+export interface LaunchGroupRunResult {
+  groupId: string;
+  groupName: string;
+  projectRoot: string;
+  started: string[];
+  failed: LaunchGroupOutcomeItem[];
+  skipped: LaunchGroupOutcomeItem[];
+  cycle?: string;
+  message: string;
 }
 
 export interface StartServiceOptions {
@@ -175,6 +247,10 @@ export interface StartServiceOptions {
   env?: Record<string, string>;
   timeoutMs?: number;
   waitForReady?: boolean;
+  /** Explicitly kill the diagnosed occupant (still whitelist-protected). Default false. */
+  killOccupant?: boolean;
+  /** Occupant PID that the caller confirmed. Must match the live occupant. */
+  confirmPid?: number;
 }
 
 export interface StartServiceResult {
@@ -183,6 +259,14 @@ export interface StartServiceResult {
   startupDurationMs?: number;
   message: string;
   recentErrorLogs?: string[];
+  portConflict?: PortConflictInfo;
+}
+
+export interface SaveOverrideResult {
+  override: ServiceParamOverride;
+  hasOverride: boolean;
+  pendingRestart: boolean;
+  message: string;
 }
 
 export interface StopServiceResult {

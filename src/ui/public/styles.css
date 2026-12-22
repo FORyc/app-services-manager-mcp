@@ -161,13 +161,65 @@ html, body {
   padding: 0 4px;
 }
 
-.project-nav {
+.sidebar-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
+
+.project-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.launch-groups-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+
+.launch-groups-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.launch-group-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 8px;
+}
+
+.launch-group-nav.is-collapsed {
+  display: none;
+}
+
+.lg-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.lg-item:hover { background: var(--bg-hover); }
+.lg-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.lg-item-name { font-weight: 600; font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lg-item-meta { font-size: 10px; color: var(--text-dim); }
+.lg-yaml-tag { font-size: 10px; color: var(--text-muted); }
 
 .project-item {
   display: flex;
@@ -1985,3 +2037,105 @@ select option, .select option {
 }
 .version-pill:hover { background: var(--bg-hover); }
 .fs-picker-modal { max-width: 640px; }
+
+/* v0.5.0: overrides, launch groups, port conflict */
+.badge-override {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+.badge-port-busy,
+.badge-waiting,
+.badge-pending {
+  background: var(--amber-bg);
+  color: var(--amber);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+}
+.detail-head-badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.detail-tabs {
+  display: flex;
+  gap: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 0 8px;
+}
+.detail-tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.detail-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.port-conflict-banner {
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  background: var(--amber-bg);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text);
+}
+.port-conflict-banner .conflict-cmd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  word-break: break-all;
+  margin-top: 4px;
+}
+.port-conflict-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.btn-danger-outline {
+  background: transparent;
+  color: var(--red);
+  border: 1px solid var(--red);
+}
+.btn-danger-outline:hover:not(:disabled) { background: var(--red-bg); }
+.ov-form { display: flex; flex-direction: column; gap: 10px; }
+.ov-field { display: flex; flex-direction: column; gap: 4px; }
+.ov-field label { font-size: 11px; color: var(--text-dim); font-weight: 600; }
+.ov-port {
+  width: 110px;
+  box-sizing: border-box;
+}
+.ov-env-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+.ov-env-row input { min-width: 0; width: 100%; }
+.ov-jvm {
+  font-family: var(--font-mono);
+  min-height: 80px;
+  width: 100%;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.ov-actions { display: flex; gap: 8px; margin-top: 4px; }
+.ov-hint { font-size: 11px; color: var(--amber); }
+.lg-editor { display: flex; flex-direction: column; gap: 8px; padding: 8px 0; }
+.lg-member-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.lg-member-row.has-cycle { border-color: var(--red); }
+.lg-dep-chip {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+.lg-cycle-msg { color: var(--red); font-size: 12px; }
+.lg-order { font-size: 12px; color: var(--text-muted); }

@@ -5,14 +5,19 @@ import type {
   BuildTool,
   DiscoveredService,
   HealthCheckResult,
+  LaunchGroup,
+  LaunchGroupRunResult,
   LogEntry,
   LogErrorsResult,
   LogFileStats,
   LogQueryOptions,
   LogQueryResult,
+  PortOccupant,
   ProjectIdentity,
   ProjectSummary,
   ResolvedServiceRef,
+  SaveOverrideResult,
+  ServiceParamOverride,
   ServiceRuntimeInfo,
   ServiceStatus,
   StartServiceOptions,
@@ -61,6 +66,26 @@ import {
   scanJpsProcesses,
   waitForPortIdle,
 } from "./processScanner.js";
+import {
+  applyServiceOverride,
+  ServiceOverrideStore,
+  envKeysOnly,
+  isOverrideEmpty,
+} from "./serviceOverrides.js";
+import {
+  blockedByFailedUpstream,
+  findDependencyCycle,
+  formatCyclePath,
+  LaunchGroupCycleError,
+  LaunchGroupStore,
+  reverseTopologicalOrder,
+  topologicalSort,
+} from "./launchGroups.js";
+import {
+  defaultKillPolicyContext,
+  diagnosePort,
+  releasePort,
+} from "./portOccupant.js";
 
 const DEFAULT_READY_REGEX = /Started\s+.+\s+in\s+[0-9.]+\s+seconds/i;
 const FRONTEND_READY_REGEX =
@@ -81,6 +106,8 @@ interface ManagedInstance {
   logBuffer: RingLogBuffer;
   stdoutRemainder: string;
   stderrRemainder: string;
+  pendingRestart?: boolean;
+  waitingOn?: string;
 }
 
 export interface ServiceManagerCallbacks {
@@ -92,6 +119,7 @@ export interface ServiceManagerCallbacks {
     status: ServiceStatus;
     pid?: number;
     port?: number;
+    waitingOn?: string;
   }) => void;
   onProjectsChange?: (projects: string[]) => void;
   onLogEntry?: (info: {
@@ -153,6 +181,8 @@ export class ServiceManager {
   public readonly hotSwapManager: HotSwapManager;
   private readonly callbacks: ServiceManagerCallbacks;
   private nextDebugPort = BASE_DEBUG_PORT;
+  public readonly overrideStore: ServiceOverrideStore;
+  public readonly launchGroupStore: LaunchGroupStore;
 
   constructor(
     initialProjects: string[] = [],
@@ -173,6 +203,8 @@ export class ServiceManager {
     this.pluginManager = options?.pluginManager;
     this.stateDir = options?.stateDir ?? resolveStateDir();
     this.callbacks = options?.callbacks ?? {};
+    this.overrideStore = new ServiceOverrideStore(this.stateDir);
+    this.launchGroupStore = new LaunchGroupStore(this.stateDir);
     this.arthasManager = new ArthasManager({
       stateDir: this.stateDir,
       envManager: this.envManager,
@@ -214,6 +246,7 @@ export class ServiceManager {
       status: inst.status,
       pid: inst.pid,
       port: inst.service.port,
+      waitingOn: inst.waitingOn,
     });
   }
 
@@ -692,7 +725,12 @@ export class ServiceManager {
         `Service "${serviceName}" not found in ${projectRoot}. Available services: ${available}`
       );
     }
-    return found;
+    return this.withUiOverride(found);
+  }
+
+  private async withUiOverride(service: DiscoveredService): Promise<DiscoveredService> {
+    const ov = await this.overrideStore.get(service.projectRoot, service.name);
+    return applyServiceOverride(service, ov);
   }
 
   /** Fill projectName / serviceId on runtime views using the current unique project names. */
@@ -749,6 +787,21 @@ export class ServiceManager {
     if (service.kind === "frontend" && service.hasNodeModules === false) {
       envWarnings.push("缺少 node_modules");
     }
+    const storedOverride = await this.overrideStore.get(service.projectRoot, service.name);
+    const publicOverride = storedOverride
+      ? {
+          ...storedOverride,
+          env: storedOverride.env ? Object.fromEntries(envKeysOnly(storedOverride.env).map((k) => [k, "***"])) : undefined,
+        }
+      : undefined;
+    const portOccupant: PortOccupant | undefined =
+      status === "external_running"
+        ? {
+            port: service.port,
+            pid: externalProcess?.pid,
+            canKill: false,
+          }
+        : undefined;
     return {
       name: service.name,
       kind: service.kind ?? "spring-boot",
@@ -787,6 +840,11 @@ export class ServiceManager {
       envWarnings: envWarnings.length > 0 ? envWarnings : undefined,
       arthasAttached: this.arthasManager.isAttached(service.projectRoot, service.name).attached || undefined,
       arthasHttpPort: this.arthasManager.isAttached(service.projectRoot, service.name).httpPort,
+      hasOverride: Boolean(storedOverride),
+      override: publicOverride,
+      pendingRestart: inst.pendingRestart || undefined,
+      waitingOn: inst.waitingOn,
+      portOccupant,
     };
   }
 
@@ -827,7 +885,7 @@ export class ServiceManager {
       const { services } = await discoverServices(proj, { registry: this.languageRegistry });
       this.discoveryCache.set(proj, services);
       for (const svc of services) {
-        results.push(await this.buildRuntimeInfo(svc, jpsCache));
+        results.push(await this.buildRuntimeInfo(await this.withUiOverride(svc), jpsCache));
       }
     }
 
@@ -1233,14 +1291,35 @@ export class ServiceManager {
     }
 
     if (current.status === "external_running") {
-      const pidNote = current.externalProcess?.pid
-        ? ` (external PID ${current.externalProcess.pid})`
-        : "";
-      return {
-        service: current,
-        ready: false,
-        message: `Refusing to start "${service.name}": port ${service.port} is already occupied by an external process${pidNote}. Reuse that running service or stop it externally first.`,
-      };
+      const occupant = await diagnosePort(service.port);
+      const wantsKill = Boolean(options.killOccupant && options.confirmPid);
+      if (wantsKill && occupant) {
+        const released = await releasePort({
+          port: service.port,
+          pid: options.confirmPid as number,
+          confirm: true,
+        });
+        if (!released.ok) {
+          return {
+            service: current,
+            ready: false,
+            portConflict: { port: service.port, occupant: released.occupant ?? occupant },
+            message: released.message,
+          };
+        }
+      } else {
+        const pidNote = occupant?.pid ?? current.externalProcess?.pid;
+        return {
+          service: { ...current, portOccupant: occupant },
+          ready: false,
+          portConflict: { port: service.port, occupant },
+          message: `Refusing to start "${service.name}": port ${service.port} is already occupied by an external process${
+            occupant?.processName ? ` (${occupant.processName}` : ""
+          }${pidNote ? `${occupant?.processName ? ", " : " ("}PID ${pidNote}` : ""}${
+            occupant?.processName || pidNote ? ")" : ""
+          }. Pass killOccupant=true and confirmPid to release after explicit confirmation.`,
+        };
+      }
     }
 
     await this.pluginManager?.emitHook("beforeServiceStart", {
@@ -1287,6 +1366,8 @@ export class ServiceManager {
 
     inst.activeProfile = activeProfile;
     inst.debugPort = debugPort;
+    inst.pendingRestart = false;
+    inst.waitingOn = undefined;
 
     const startWall = Date.now();
 
@@ -1520,8 +1601,9 @@ export class ServiceManager {
     const runtimeInfo = await this.buildRuntimeInfo(service);
 
     if (outcome.ok) {
+      inst.pendingRestart = false;
       return {
-        service: runtimeInfo,
+        service: await this.buildRuntimeInfo(service),
         ready: true,
         startupDurationMs: durationMs,
         message: `Service "${service.name}" is running on port ${service.port} (PID ${runtimeInfo.pid}${debugPort ? `, JDWP :${debugPort}` : ""}) in ${(durationMs / 1000).toFixed(2)}s.`,
@@ -1883,6 +1965,285 @@ export class ServiceManager {
       },
       effEnv?.javaBin
     );
+  }
+
+  public async getServiceOverride(
+    projectRoot: string,
+    serviceName: string
+  ): Promise<{ override: ServiceParamOverride; hasOverride: boolean; pendingRestart: boolean }> {
+    const service = await this.resolveService(projectRoot, serviceName);
+    const inst = this.getOrCreateInstance(service);
+    const override = (await this.overrideStore.get(service.projectRoot, service.name)) ?? {};
+    return {
+      override,
+      hasOverride: Boolean(await this.overrideStore.has(service.projectRoot, service.name)),
+      pendingRestart: Boolean(inst.pendingRestart),
+    };
+  }
+
+  public async saveServiceOverride(
+    projectRoot: string,
+    serviceName: string,
+    patch: ServiceParamOverride
+  ): Promise<SaveOverrideResult> {
+    const service = await this.resolveService(projectRoot, serviceName);
+    const current = await this.buildRuntimeInfo(service);
+    const saved = await this.overrideStore.set(service.projectRoot, service.name, patch);
+    const running = current.status === "running" || current.status === "starting";
+    const inst = this.getOrCreateInstance(service);
+    if (running) inst.pendingRestart = true;
+    this.emitStatus(inst);
+    return {
+      override: saved,
+      hasOverride: !isOverrideEmpty(saved),
+      pendingRestart: Boolean(inst.pendingRestart),
+      message: running
+        ? `已保存「${service.name}」参数覆盖，重启后生效`
+        : `已保存「${service.name}」参数覆盖`,
+    };
+  }
+
+  public async clearServiceOverride(projectRoot: string, serviceName: string): Promise<SaveOverrideResult> {
+    const service = await this.resolveService(projectRoot, serviceName);
+    const current = await this.buildRuntimeInfo(service);
+    await this.overrideStore.clear(service.projectRoot, service.name);
+    const running = current.status === "running" || current.status === "starting";
+    const inst = this.getOrCreateInstance(service);
+    if (running) inst.pendingRestart = true;
+    this.emitStatus(inst);
+    return {
+      override: {},
+      hasOverride: false,
+      pendingRestart: Boolean(inst.pendingRestart),
+      message: running ? `已恢复「${service.name}」默认参数，重启后生效` : `已恢复「${service.name}」默认参数`,
+    };
+  }
+
+  public async diagnoseServicePort(projectRoot: string, serviceName: string): Promise<PortOccupant | undefined> {
+    const service = await this.resolveService(projectRoot, serviceName);
+    return diagnosePort(service.port);
+  }
+
+  public async releaseServicePort(options: {
+    projectRoot: string;
+    serviceName: string;
+    pid: number;
+    confirm: boolean;
+    startAfter?: boolean;
+    startOptions?: Omit<StartServiceOptions, "projectRoot" | "serviceName">;
+  }): Promise<{ ok: boolean; message: string; occupant?: PortOccupant; start?: StartServiceResult }> {
+    const service = await this.resolveService(options.projectRoot, options.serviceName);
+    const released = await releasePort({
+      port: service.port,
+      pid: options.pid,
+      confirm: options.confirm,
+      ctx: defaultKillPolicyContext(),
+    });
+    if (!released.ok || !options.startAfter) return released;
+    const start = await this.startService({
+      projectRoot: options.projectRoot,
+      serviceName: options.serviceName,
+      ...(options.startOptions ?? {}),
+    });
+    return { ...released, start };
+  }
+
+  public async listLaunchGroups(): Promise<LaunchGroup[]> {
+    const groups = await this.launchGroupStore.listMerged(this.getRegisteredProjects());
+    return Promise.all(groups.map((g) => this.enrichGroupDependsOn(g)));
+  }
+
+  public async saveLaunchGroup(input: {
+    id?: string;
+    name: string;
+    projectRoot: string;
+    members: LaunchGroup["members"];
+  }): Promise<LaunchGroup> {
+    const cycle = findDependencyCycle(input.members);
+    if (cycle) throw new LaunchGroupCycleError(formatCyclePath(cycle));
+    const names = new Set(
+      (await this.listServices(input.projectRoot)).map((s) => s.name)
+    );
+    for (const m of input.members) {
+      if (!names.has(m.serviceName)) {
+        throw new Error(`启动组包含未知服务: ${m.serviceName}`);
+      }
+      for (const dep of m.dependsOn ?? []) {
+        if (!names.has(dep)) throw new Error(`dependsOn 引用未知服务: ${dep}`);
+      }
+    }
+    return this.launchGroupStore.upsert(input);
+  }
+
+  public async deleteLaunchGroup(id: string): Promise<boolean> {
+    if (id.startsWith("yaml:")) {
+      throw new Error("YAML 启动组只读，请在项目 .app-services-mcp.yaml 中修改");
+    }
+    return this.launchGroupStore.remove(id);
+  }
+
+  public async startLaunchGroup(id: string): Promise<LaunchGroupRunResult> {
+    const group = await this.requireLaunchGroup(id);
+    const members = group.members;
+    const sorted = topologicalSort(members);
+    if (sorted.cycle) {
+      const cycle = formatCyclePath(sorted.cycle);
+      return {
+        groupId: group.id,
+        groupName: group.name,
+        projectRoot: group.projectRoot,
+        started: [],
+        failed: [],
+        skipped: members.map((m) => ({
+          serviceName: m.serviceName,
+          status: "skipped",
+          reason: `循环依赖: ${cycle}`,
+        })),
+        cycle,
+        message: `启动组「${group.name}」存在循环依赖: ${cycle}`,
+      };
+    }
+
+    const started: string[] = [];
+    const failed: LaunchGroupRunResult["failed"] = [];
+    const skipped: LaunchGroupRunResult["skipped"] = [];
+    const blocked = new Set<string>();
+    const blockedReason = new Map<string, string>();
+
+    for (const name of sorted.order) {
+      const upstream = blockedByFailedUpstream(members, name, blocked);
+      if (upstream) {
+        const upReason = blockedReason.get(upstream) ?? "失败或未启动";
+        const reason = `上游 ${upstream} ${upReason}`;
+        skipped.push({ serviceName: name, status: "skipped", reason });
+        blocked.add(name);
+        blockedReason.set(name, reason);
+        continue;
+      }
+      const member = members.find((m) => m.serviceName === name)!;
+      const service = await this.resolveService(group.projectRoot, name);
+      const inst = this.getOrCreateInstance(service);
+      const deps = (member.dependsOn ?? []).filter((d) => members.some((m) => m.serviceName === d));
+      let depFailed: string | undefined;
+      for (const dep of deps) {
+        inst.waitingOn = dep;
+        this.emitStatus(inst);
+        const ok = await this.waitForDependencyReady(group.projectRoot, dep, service.readiness?.timeoutMs);
+        if (!ok.ok) {
+          depFailed = `${dep}: ${ok.reason}`;
+          break;
+        }
+      }
+      inst.waitingOn = undefined;
+      this.emitStatus(inst);
+      if (depFailed) {
+        const reason = `等待依赖失败（${depFailed}）`;
+        failed.push({ serviceName: name, status: "failed", reason });
+        blocked.add(name);
+        blockedReason.set(name, reason);
+        continue;
+      }
+      const result = await this.startService({
+        projectRoot: group.projectRoot,
+        serviceName: name,
+        waitForReady: true,
+      });
+      if (result.ready) {
+        started.push(name);
+      } else {
+        failed.push({ serviceName: name, status: "failed", reason: result.message });
+        blocked.add(name);
+        blockedReason.set(name, result.message);
+      }
+    }
+
+    const message = failed.length
+      ? `启动组「${group.name}」完成：成功 ${started.length}，失败 ${failed.length}，跳过 ${skipped.length}`
+      : `启动组「${group.name}」已按序启动 ${started.length} 个服务`;
+    return {
+      groupId: group.id,
+      groupName: group.name,
+      projectRoot: group.projectRoot,
+      started,
+      failed,
+      skipped,
+      message,
+    };
+  }
+
+  public async stopLaunchGroup(id: string): Promise<LaunchGroupRunResult> {
+    const group = await this.requireLaunchGroup(id);
+    const sorted = reverseTopologicalOrder(group.members);
+    const order = sorted.cycle
+      ? [...group.members.map((m) => m.serviceName)].reverse()
+      : sorted.order;
+    const started: string[] = [];
+    const failed: LaunchGroupRunResult["failed"] = [];
+    for (const name of order) {
+      try {
+        const res = await this.stopService(group.projectRoot, name);
+        if (res.stopped) started.push(name);
+        else if (res.previousStatus === "external_running") {
+          failed.push({ serviceName: name, status: "failed", reason: res.message });
+        }
+      } catch (err) {
+        failed.push({
+          serviceName: name,
+          status: "failed",
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return {
+      groupId: group.id,
+      groupName: group.name,
+      projectRoot: group.projectRoot,
+      started,
+      failed,
+      skipped: [],
+      cycle: sorted.cycle ? formatCyclePath(sorted.cycle) : undefined,
+      message: `启动组「${group.name}」已逆序停止 ${started.length} 个服务`,
+    };
+  }
+
+  private async requireLaunchGroup(id: string): Promise<LaunchGroup> {
+    const group = await this.launchGroupStore.resolve(id, this.getRegisteredProjects());
+    if (!group) throw new Error(`启动组不存在: ${id}`);
+    return this.enrichGroupDependsOn(group);
+  }
+
+  private async enrichGroupDependsOn(group: LaunchGroup): Promise<LaunchGroup> {
+    if (group.source !== "yaml") return group;
+    const services = await this.listServices(group.projectRoot);
+    const byName = new Map(services.map((s) => [s.name, s]));
+    return {
+      ...group,
+      members: group.members.map((m) => ({
+        serviceName: m.serviceName,
+        dependsOn:
+          m.dependsOn && m.dependsOn.length > 0
+            ? m.dependsOn
+            : byName.get(m.serviceName)?.dependsOn ?? [],
+      })),
+    };
+  }
+
+  private async waitForDependencyReady(
+    projectRoot: string,
+    serviceName: string,
+    timeoutMs = DEFAULT_START_TIMEOUT_MS
+  ): Promise<{ ok: boolean; reason: string }> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const service = await this.resolveService(projectRoot, serviceName);
+      const info = await this.buildRuntimeInfo(service);
+      if (info.status === "running") return { ok: true, reason: "ready" };
+      if (info.status === "failed") {
+        return { ok: false, reason: info.lastError ?? "failed" };
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return { ok: false, reason: `等待就绪超时 ${timeoutMs}ms` };
   }
 
   public async shutdownAll(): Promise<void> {

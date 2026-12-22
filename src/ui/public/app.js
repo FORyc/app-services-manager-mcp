@@ -21,6 +21,15 @@ const state = {
   selectedServiceKey: null,
   settingsTab: "theme",
   mcpClients: null,
+  launchGroups: [],
+  selectedLaunchGroupId: null,
+  editingLaunchGroup: null,
+  detailTab: "overview",
+  overrideDraft: null,
+  overrideLoadingKey: null,
+  portKillArmed: null,
+  overrideResetArmed: null,
+  launchGroupsCollapsed: false,
 };
 
 const STATUS_LABELS = {
@@ -62,7 +71,7 @@ async function api(url, options) {
   if (!headers.has("x-asm-client")) headers.set("x-asm-client", "ui");
   const res = await fetch(url, { ...(options || {}), headers });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  if (!res.ok) throw new Error(data.error || data.message || "HTTP " + res.status);
   return data;
 }
 
@@ -108,7 +117,7 @@ function renderQueueChrome() {
 }
 
 async function refreshAll() {
-  const [projRes, svcRes, stats] = await Promise.all([
+  const [projRes, svcRes, stats, lgRes] = await Promise.all([
     api("/api/projects"),
     api(
       state.selectedProject
@@ -116,7 +125,9 @@ async function refreshAll() {
         : "/services"
     ),
     api("/api/stats"),
+    api("/api/launch-groups").catch(() => ({ groups: [] })),
   ]);
+  state.launchGroups = lgRes.groups || [];
   state.projects = projRes.projects || [];
   state.services = svcRes.services || [];
   state.stats = stats;
@@ -199,10 +210,20 @@ function renderSidebar() {
   }
 
   nav.innerHTML = html;
+  renderLaunchGroupNav();
 
   const titleEl = document.getElementById("viewTitle");
   const subEl = document.getElementById("viewSubtitle");
-  if (state.selectedProject) {
+  const selectedGroup = state.selectedLaunchGroupId
+    ? state.launchGroups.find((g) => g.id === state.selectedLaunchGroupId)
+    : null;
+  if (state.editingLaunchGroup && !selectedGroup) {
+    titleEl.textContent = "新建启动组";
+    subEl.textContent = state.editingLaunchGroup.projectRoot || "";
+  } else if (selectedGroup) {
+    titleEl.textContent = "启动组 · " + selectedGroup.name;
+    subEl.textContent = selectedGroup.projectRoot;
+  } else if (state.selectedProject) {
     const p = state.projects.find((x) => x.path === state.selectedProject);
     titleEl.textContent = p ? p.projectName || p.name : "项目服务";
     subEl.textContent = state.selectedProject;
@@ -214,7 +235,10 @@ function renderSidebar() {
   }
   const startAll = document.getElementById("btnStartAll");
   const stopAll = document.getElementById("btnStopAll");
-  const inProject = Boolean(state.selectedProject);
+  const startGroup = document.getElementById("btnStartGroup");
+  const stopGroup = document.getElementById("btnStopGroup");
+  const inProject = Boolean(state.selectedProject) && !selectedGroup;
+  const inGroup = Boolean(selectedGroup);
   if (startAll) {
     startAll.classList.toggle("hidden", !inProject);
     if (inProject) startAll.setAttribute("data-root", state.selectedProject);
@@ -223,6 +247,32 @@ function renderSidebar() {
     stopAll.classList.toggle("hidden", !inProject);
     if (inProject) stopAll.setAttribute("data-root", state.selectedProject);
   }
+  if (startGroup) startGroup.classList.toggle("hidden", !inGroup);
+  if (stopGroup) stopGroup.classList.toggle("hidden", !inGroup);
+}
+
+function renderLaunchGroupNav() {
+  const nav = document.getElementById("launchGroupNav");
+  if (!nav) return;
+  nav.classList.toggle("is-collapsed", Boolean(state.launchGroupsCollapsed));
+  const chevron = document.getElementById("launchGroupsChevron");
+  if (chevron) chevron.textContent = state.launchGroupsCollapsed ? "▸" : "▾";
+  if (!state.launchGroups.length) {
+    nav.innerHTML = '<div class="lg-item-meta" style="padding:4px 8px">暂无启动组</div>';
+    return;
+  }
+  nav.innerHTML = state.launchGroups
+    .map((g) => {
+      const active = state.selectedLaunchGroupId === g.id ? " active" : "";
+      const yaml = g.source === "yaml" ? '<span class="lg-yaml-tag">YAML</span>' : "";
+      return `<div class="lg-item${active}" data-select-group="${escapeHtml(g.id)}">
+        <div>
+          <div class="lg-item-name">${escapeHtml(g.name)} ${yaml}</div>
+          <div class="lg-item-meta">${(g.members || []).length} 个服务</div>
+        </div>
+      </div>`;
+    })
+    .join("");
 }
 
 function serviceKey(svc) {
@@ -241,7 +291,20 @@ function warnAndQueueBadges(svc) {
   const queueBadge = qt
     ? `<span class="badge badge-queue badge-must">${qt.status === "running" ? "执行中" : "排队中"} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`
     : "";
-  return warnBadges + queueBadge;
+  const ovBadge = svc.hasOverride
+    ? `<span class="badge badge-override badge-must">已覆盖</span>`
+    : "";
+  const pendingBadge = svc.pendingRestart
+    ? `<span class="badge badge-pending badge-must">重启后生效</span>`
+    : "";
+  const waitBadge = svc.waitingOn
+    ? `<span class="badge badge-waiting badge-must">等待依赖 · ${escapeHtml(svc.waitingOn)}</span>`
+    : "";
+  const portBusy =
+    svc.status === "external_running" || svc.portOccupant
+      ? `<span class="badge badge-port-busy badge-must" data-open-conflict="1">端口被占</span>`
+      : "";
+  return warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + portBusy;
 }
 
 function renderServiceCard(svc) {
@@ -367,6 +430,20 @@ function renderDetailDrawer() {
   const isExternal = svc.status === "external_running";
   document.getElementById("detailTitle").textContent = svc.name;
   document.getElementById("detailSubtitle").textContent = svc.serviceId || key;
+  const headBadges = document.getElementById("detailHeadBadges");
+  if (headBadges) {
+    headBadges.innerHTML =
+      (svc.hasOverride ? '<span class="badge badge-override">已覆盖</span>' : "") +
+      (svc.pendingRestart ? '<span class="badge badge-pending">重启后生效</span>' : "");
+  }
+  document.querySelectorAll("[data-detail-tab]").forEach((el) => {
+    el.classList.toggle("active", el.getAttribute("data-detail-tab") === state.detailTab);
+  });
+  renderPortConflictBanner(svc);
+  if (state.detailTab === "overrides") {
+    body.innerHTML = renderOverrideForm(svc);
+    return;
+  }
   const profiles = Array.from(
     new Set(
       isFrontend
@@ -383,6 +460,10 @@ function renderDetailDrawer() {
     isRunning || isExternal
       ? `<a class="port-link mono" href="http://127.0.0.1:${svc.port}" target="_blank">:${svc.port}</a>`
       : `<span class="mono">:${svc.port}</span>`;
+  const restartNow =
+    svc.pendingRestart && isRunning
+      ? `<button class="btn btn-sm btn-primary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">立即重启</button>`
+      : "";
   body.innerHTML = `
     <div class="service-badges">${warnAndQueueBadges(svc)}</div>
     <div class="service-specs">
@@ -396,6 +477,7 @@ function renderDetailDrawer() {
     ${paramChipsFor(svc)}
     <select class="select select-sm" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
     <div class="service-actions" style="flex-wrap:wrap">
+      ${restartNow}
       ${
         !isRunning && !isStarting && !isExternal
           ? `<button class="btn btn-sm btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>` +
@@ -423,6 +505,130 @@ function renderDetailDrawer() {
       <button class="btn btn-sm btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
     </div>
   `;
+}
+
+function renderPortConflictBanner(svc) {
+  const el = document.getElementById("detailConflict");
+  if (!el) return;
+  const occupied = svc.status === "external_running" || svc.portOccupant;
+  if (!occupied) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  const occ = state.portOccupantCache && state.portOccupantCache.key === serviceKey(svc) ? state.portOccupantCache.occupant : svc.portOccupant;
+  const pid = occ && occ.pid ? occ.pid : svc.externalProcess && svc.externalProcess.pid;
+  const canKill = occ && occ.canKill;
+  const deny = occ && occ.denyReason;
+  const armed = state.portKillArmed && state.portKillArmed.key === serviceKey(svc);
+  const armedAction = armed ? state.portKillArmed.action : "";
+  const armedPid = armed ? state.portKillArmed.pid : null;
+  const releaseLabel = armed && armedAction === "release" ? `确认终止 PID ${armedPid}?` : "释放端口";
+  const startLabel = armed && armedAction === "release-start" ? `确认终止 PID ${armedPid}?` : "释放并启动";
+  el.innerHTML = `
+    <div><strong>端口 ${svc.port} 被占用</strong> · ${escapeHtml((occ && occ.processName) || "未知进程")} · PID ${pid || "?"}</div>
+    ${occ && occ.commandLine ? `<div class="conflict-cmd">${escapeHtml(occ.commandLine)}</div>` : ""}
+    ${deny ? `<div class="ov-hint">${escapeHtml(deny)}</div>` : ""}
+    <div class="port-conflict-actions">
+      <button class="btn btn-xs btn-danger-outline" data-port-action="release" ${!canKill || !pid ? "disabled" : ""}>${releaseLabel}</button>
+      <button class="btn btn-xs btn-danger-outline" data-port-action="release-start" ${!canKill || !pid ? "disabled" : ""}>${startLabel}</button>
+    </div>
+  `;
+  if (occupied && (!occ || !occ.processName)) void loadPortOccupant(svc);
+}
+
+async function loadPortOccupant(svc) {
+  try {
+    const res = await api(
+      "/api/ports/diagnose?projectRoot=" +
+        encodeURIComponent(svc.projectRoot) +
+        "&serviceName=" +
+        encodeURIComponent(svc.name)
+    );
+    state.portOccupantCache = { key: serviceKey(svc), occupant: res.occupant };
+    if (state.selectedServiceKey === serviceKey(svc)) renderPortConflictBanner(svc);
+  } catch {
+    // ignore
+  }
+}
+
+function isPlaintextOverrideDraft(key) {
+  return Boolean(state.overrideDraft && state.overrideDraft.key === key && state.overrideDraft.plaintext);
+}
+
+function overrideDraftFromApi(svc, ov) {
+  const rec = ov && typeof ov === "object" ? ov : {};
+  const env = rec.env && typeof rec.env === "object" ? rec.env : {};
+  return {
+    key: serviceKey(svc),
+    plaintext: true,
+    port: rec.port != null && rec.port !== "" ? String(rec.port) : "",
+    profile: rec.profile || rec.script || "",
+    programArgs: Array.isArray(rec.programArgs) ? rec.programArgs.join(" ") : "",
+    jvmArgs: Array.isArray(rec.jvmArgs) ? rec.jvmArgs.join("\n") : "",
+    envRows: Object.keys(env).length
+      ? Object.entries(env).map(([k, v]) => ({ key: k, value: v == null ? "" : String(v) }))
+      : [{ key: "", value: "" }],
+  };
+}
+
+async function ensureOverrideDraft(svc) {
+  const key = serviceKey(svc);
+  if (isPlaintextOverrideDraft(key)) return;
+  if (state.overrideLoadingKey === key) return;
+  state.overrideLoadingKey = key;
+  try {
+    const res = await api(
+      "/api/overrides?projectRoot=" +
+        encodeURIComponent(svc.projectRoot) +
+        "&serviceName=" +
+        encodeURIComponent(svc.name)
+    );
+    if (state.selectedServiceKey !== key) return;
+    state.overrideDraft = overrideDraftFromApi(svc, res.override || {});
+  } catch {
+    if (state.selectedServiceKey !== key) return;
+    state.overrideDraft = overrideDraftFromApi(svc, {});
+  } finally {
+    if (state.overrideLoadingKey === key) state.overrideLoadingKey = null;
+  }
+  if (state.selectedServiceKey === key && state.detailTab === "overrides") renderDetailDrawer();
+}
+
+function renderOverrideForm(svc) {
+  const key = serviceKey(svc);
+  if (!isPlaintextOverrideDraft(key)) {
+    void ensureOverrideDraft(svc);
+    return `<div class="ov-hint">正在加载参数覆盖…</div>`;
+  }
+  const ov = state.overrideDraft;
+  const isFrontend = svc.kind === "frontend";
+  const envRows = ov.envRows
+    .map(
+      (row, i) => `<div class="ov-env-row">
+        <input class="input" data-env-key="${i}" placeholder="Key" value="${escapeHtml(row.key || "")}" />
+        <input class="input" data-env-val="${i}" placeholder="Value" value="${escapeHtml(row.value || "")}" />
+        <button type="button" class="btn btn-xs btn-ghost" data-env-del="${i}">×</button>
+      </div>`
+    )
+    .join("");
+  const resetArmed = state.overrideResetArmed === key;
+  const portPlaceholder = svc.port != null ? String(svc.port) : "";
+  return `<form class="ov-form" id="overrideForm">
+    <div class="ov-field"><label>端口</label><input class="input ov-port" type="number" id="ovPort" min="1" max="65535" value="${escapeHtml(ov.port)}" placeholder="${escapeHtml(portPlaceholder)}" /></div>
+    <div class="ov-field"><label>${isFrontend ? "脚本" : "Profile"}</label><input class="input" id="ovProfile" value="${escapeHtml(ov.profile || "")}" /></div>
+    <div class="ov-field"><label>Program 参数</label><input class="input" id="ovProgramArgs" value="${escapeHtml(ov.programArgs || "")}" /></div>
+    <div class="ov-field"><label>环境变量</label>${envRows}
+      <button type="button" class="btn btn-xs btn-ghost" id="ovEnvAdd">+ 添加</button>
+    </div>
+    <div class="ov-field"><label>JVM 参数</label><textarea class="input ov-jvm" id="ovJvmArgs">${escapeHtml(ov.jvmArgs || "")}</textarea></div>
+    ${svc.pendingRestart ? '<div class="ov-hint">服务正在运行，保存后需重启生效</div>' : ""}
+    <div class="ov-actions">
+      <button type="button" class="btn btn-primary" id="ovSave">保存覆盖</button>
+      <button type="button" class="btn btn-ghost" id="ovReset">${resetArmed ? "确认恢复默认？" : "恢复默认"}</button>
+    </div>
+  </form>`;
 }
 
 function projectLabel(projectRoot) {
@@ -535,6 +741,11 @@ function renderServices() {
     return;
   }
 
+  if (state.selectedLaunchGroupId) {
+    container.innerHTML = renderLaunchGroupMain();
+    return;
+  }
+
   const projects = state.selectedProject
     ? state.projects.filter((p) => p.path === state.selectedProject)
     : state.projects;
@@ -551,6 +762,146 @@ function renderServices() {
   }
 
   container.innerHTML = visible.map((g) => renderProjectGroup(g.project, g.svcs)).join("");
+}
+
+function findCyclePath(members) {
+  const graph = {};
+  members.forEach((m) => {
+    graph[m.serviceName] = m.dependsOn || [];
+  });
+  const visiting = new Set();
+  const visited = new Set();
+  const stack = [];
+  function visit(node) {
+    if (visiting.has(node)) {
+      const idx = stack.indexOf(node);
+      const cycle = idx >= 0 ? stack.slice(idx) : [node];
+      cycle.push(node);
+      return cycle;
+    }
+    if (visited.has(node)) return null;
+    visiting.add(node);
+    stack.push(node);
+    for (const dep of graph[node] || []) {
+      if (!graph[dep]) continue;
+      const found = visit(dep);
+      if (found) return found;
+    }
+    stack.pop();
+    visiting.delete(node);
+    visited.add(node);
+    return null;
+  }
+  for (const name of Object.keys(graph)) {
+    const found = visit(name);
+    if (found) return found.join(" -> ");
+  }
+  return null;
+}
+
+function topoOrderMembers(members) {
+  const names = (members || []).map((m) => m.serviceName);
+  const indegree = {};
+  const dependents = {};
+  for (const m of members || []) {
+    indegree[m.serviceName] = indegree[m.serviceName] || 0;
+    for (const dep of m.dependsOn || []) {
+      if (!names.includes(dep)) continue;
+      indegree[m.serviceName] = (indegree[m.serviceName] || 0) + 1;
+      (dependents[dep] = dependents[dep] || []).push(m.serviceName);
+    }
+  }
+  const queue = names.filter((n) => !indegree[n]);
+  const order = [];
+  while (queue.length) {
+    const n = queue.shift();
+    order.push(n);
+    for (const d of dependents[n] || []) {
+      indegree[d] -= 1;
+      if (indegree[d] === 0) queue.push(d);
+    }
+  }
+  return order.length === names.length ? order : names;
+}
+
+function renderLaunchGroupMain() {
+  if (state.editingLaunchGroup) {
+    const group =
+      state.launchGroups.find((g) => g.id === state.selectedLaunchGroupId) || {
+        id: state.editingLaunchGroup.id || "",
+        name: state.editingLaunchGroup.name || "",
+        projectRoot: state.editingLaunchGroup.projectRoot || "",
+        members: state.editingLaunchGroup.members || [],
+        source: "ui",
+      };
+    return renderLaunchGroupEditor(group);
+  }
+  const group = state.launchGroups.find((g) => g.id === state.selectedLaunchGroupId);
+  if (!group) return '<div class="empty-state"><h3>启动组不存在</h3></div>';
+  const members = group.members || [];
+  const order = topoOrderMembers(members);
+  const rows = order
+    .map((serviceName, i) => {
+      const m = members.find((x) => x.serviceName === serviceName) || { serviceName, dependsOn: [] };
+      const svc = state.services.find((s) => s.projectRoot === group.projectRoot && s.name === m.serviceName);
+      const deps = (m.dependsOn || []).map((d) => `<span class="lg-dep-chip">依赖: ${escapeHtml(d)}</span>`).join(" ");
+      const card = svc ? renderServiceCard(svc) : `<div class="service-card service-row"><span class="service-name">${escapeHtml(m.serviceName)}</span></div>`;
+      return `<div class="lg-order">#${i + 1}</div>${deps ? `<div>${deps}</div>` : ""}${card}`;
+    })
+    .join("");
+  const editBtn = `<button class="btn btn-xs btn-ghost" data-edit-group="${escapeHtml(group.id)}">${group.source === "yaml" ? "另存为可编辑组" : "编辑"}</button>`;
+  const delBtn =
+    group.source === "ui"
+      ? `<button class="btn btn-xs btn-ghost danger-text" data-delete-group="${escapeHtml(group.id)}">删除</button>`
+      : "";
+  return `<div class="lg-editor">
+    <div style="display:flex;gap:8px;align-items:center">${editBtn}${delBtn}
+      <span class="lg-item-meta">${group.source === "yaml" ? "来自 .app-services-mcp.yaml（只读）" : "保存在本地 groups.json"}</span>
+    </div>
+    ${rows || '<div class="group-empty">组内暂无服务</div>'}
+  </div>`;
+}
+
+function renderLaunchGroupEditor(group) {
+  const draft = state.editingLaunchGroup;
+  const projectServices = state.services.filter((s) => s.projectRoot === (draft.projectRoot || group.projectRoot));
+  const selected = new Set((draft.members || []).map((m) => m.serviceName));
+  const cycle = findCyclePath(draft.members || []);
+  const projectOpts = state.projects
+    .map(
+      (p) =>
+        `<option value="${escapeHtml(p.path)}" ${p.path === draft.projectRoot ? "selected" : ""}>${escapeHtml(p.projectName || p.name)}</option>`
+    )
+    .join("");
+  const rows = projectServices
+    .map((s) => {
+      const member = (draft.members || []).find((m) => m.serviceName === s.name) || { serviceName: s.name, dependsOn: [] };
+      const checked = selected.has(s.name) ? "checked" : "";
+      const depOpts = projectServices
+        .filter((x) => x.name !== s.name)
+        .map((x) => {
+          const on = (member.dependsOn || []).includes(x.name);
+          return `<label style="margin-right:8px"><input type="checkbox" data-lg-dep="${escapeHtml(s.name)}" value="${escapeHtml(x.name)}" ${on ? "checked" : ""}/> ${escapeHtml(x.name)}</label>`;
+        })
+        .join("");
+      const chips = (member.dependsOn || []).map((d) => `<span class="lg-dep-chip">依赖: ${escapeHtml(d)}</span>`).join(" ");
+      const rowCycle = cycle && cycle.includes(s.name) ? " has-cycle" : "";
+      return `<div class="lg-member-row${rowCycle}">
+        <label><input type="checkbox" data-lg-member="${escapeHtml(s.name)}" ${checked}/> ${escapeHtml(s.name)}</label>
+        ${checked ? `<div>${chips || ""}<div style="font-size:11px;color:var(--text-dim);margin-top:4px">dependsOn ${depOpts || "（无可选）"}</div></div>` : ""}
+      </div>`;
+    })
+    .join("");
+  return `<div class="lg-editor">
+    <div class="ov-field"><label>名称</label><input class="input" id="lgNameInput" value="${escapeHtml(draft.name || "")}" /></div>
+    <div class="ov-field"><label>项目</label><select class="select" id="lgProjectInput">${projectOpts}</select></div>
+    ${cycle ? `<div class="lg-cycle-msg">循环依赖: ${escapeHtml(cycle)}</div>` : ""}
+    ${rows}
+    <div class="ov-actions">
+      <button class="btn btn-primary" id="btnSaveLaunchGroup" ${cycle ? "disabled" : ""}>保存</button>
+      <button class="btn btn-ghost" id="btnCancelLaunchGroup">取消</button>
+    </div>
+  </div>`;
 }
 
 async function handleProjectBatchAction(action, projectRoot) {
@@ -658,7 +1009,12 @@ async function handleServiceAction(action, projectRoot, serviceName) {
         }),
       });
       showToast(res.message || (res.ready ? "启动成功" : "启动未就绪"), 4000);
-      if (!res.ready) openLogDrawer(projectRoot, serviceName);
+      if (res.portConflict) {
+        state.selectedServiceKey = key;
+        state.detailTab = "overview";
+        state.portOccupantCache = { key, occupant: res.portConflict.occupant };
+        renderDetailDrawer();
+      } else if (!res.ready) openLogDrawer(projectRoot, serviceName);
     } else if (action === "restart") {
       showToast(`正在重启 ${serviceName}...`);
       const res = await api("/services/restart", {
@@ -1355,9 +1711,44 @@ document.getElementById("projectNav").addEventListener("click", async (e) => {
   if (item) {
     const val = item.getAttribute("data-select-project");
     state.selectedProject = val ? val : null;
+    state.selectedLaunchGroupId = null;
+    state.editingLaunchGroup = null;
     await refreshAll();
   }
 });
+
+document.getElementById("launchGroupNav").addEventListener("click", async (e) => {
+  const item = e.target.closest("[data-select-group]");
+  if (!item) return;
+  state.selectedLaunchGroupId = item.getAttribute("data-select-group");
+  state.selectedProject = null;
+  state.editingLaunchGroup = null;
+  await refreshAll();
+});
+
+document.getElementById("btnNewLaunchGroup").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const first = state.projects[0];
+  state.editingLaunchGroup = {
+    id: "",
+    name: "new-group",
+    projectRoot: first ? first.path : "",
+    members: [],
+  };
+  state.selectedLaunchGroupId = "__new__";
+  state.launchGroupsCollapsed = false;
+  renderSidebar();
+  renderServices();
+});
+
+const btnToggleLaunchGroups = document.getElementById("btnToggleLaunchGroups");
+if (btnToggleLaunchGroups) {
+  btnToggleLaunchGroups.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.launchGroupsCollapsed = !state.launchGroupsCollapsed;
+    renderLaunchGroupNav();
+  });
+}
 
 document.getElementById("servicesContainer").addEventListener("click", async (e) => {
   const rescanBtn = e.target.closest("[data-rescan]");
@@ -1405,9 +1796,96 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
     );
     return;
   }
+  const editGroup = e.target.closest("[data-edit-group]");
+  if (editGroup) {
+    const g = state.launchGroups.find((x) => x.id === editGroup.getAttribute("data-edit-group"));
+    if (g) {
+      state.editingLaunchGroup = {
+        id: g.source === "yaml" ? "" : g.id,
+        name: g.name,
+        projectRoot: g.projectRoot,
+        members: (g.members || []).map((m) => ({ serviceName: m.serviceName, dependsOn: [...(m.dependsOn || [])] })),
+      };
+      renderServices();
+    }
+    return;
+  }
+  const delGroup = e.target.closest("[data-delete-group]");
+  if (delGroup) {
+    try {
+      await api("/api/launch-groups/" + encodeURIComponent(delGroup.getAttribute("data-delete-group")), {
+        method: "DELETE",
+      });
+      state.selectedLaunchGroupId = null;
+      showToast("已删除启动组");
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, 4000);
+    }
+    return;
+  }
+  if (e.target.id === "btnCancelLaunchGroup") {
+    state.editingLaunchGroup = null;
+    if (state.selectedLaunchGroupId === "__new__") state.selectedLaunchGroupId = null;
+    renderServices();
+    return;
+  }
+  if (e.target.id === "btnSaveLaunchGroup") {
+    await saveLaunchGroupFromEditor();
+    return;
+  }
+  const lgMember = e.target.closest("[data-lg-member]");
+  if (lgMember && state.editingLaunchGroup) {
+    const name = lgMember.getAttribute("data-lg-member");
+    const on = lgMember.checked;
+    const members = state.editingLaunchGroup.members || [];
+    if (on && !members.some((m) => m.serviceName === name)) members.push({ serviceName: name, dependsOn: [] });
+    if (!on) state.editingLaunchGroup.members = members.filter((m) => m.serviceName !== name);
+    const nameEl = document.getElementById("lgNameInput");
+    const projEl = document.getElementById("lgProjectInput");
+    if (nameEl) state.editingLaunchGroup.name = nameEl.value;
+    if (projEl) state.editingLaunchGroup.projectRoot = projEl.value;
+    renderServices();
+    return;
+  }
+  const lgDep = e.target.closest("[data-lg-dep]");
+  if (lgDep && state.editingLaunchGroup) {
+    const svcName = lgDep.getAttribute("data-lg-dep");
+    const dep = lgDep.value;
+    let member = state.editingLaunchGroup.members.find((m) => m.serviceName === svcName);
+    if (!member) {
+      member = { serviceName: svcName, dependsOn: [] };
+      state.editingLaunchGroup.members.push(member);
+    }
+    const set = new Set(member.dependsOn || []);
+    if (lgDep.checked) set.add(dep);
+    else set.delete(dep);
+    member.dependsOn = [...set];
+    renderServices();
+    return;
+  }
+  const conflictBadge = e.target.closest("[data-open-conflict]");
+  if (conflictBadge) {
+    const row = e.target.closest("[data-select-service]");
+    if (row) {
+      state.selectedServiceKey = row.getAttribute("data-select-service");
+      state.detailTab = "overview";
+      renderServices();
+      renderDetailDrawer();
+    }
+    return;
+  }
   const row = e.target.closest("[data-select-service]");
   if (row) {
-    state.selectedServiceKey = row.getAttribute("data-select-service");
+    const newKey = row.getAttribute("data-select-service");
+    const sameService = state.selectedServiceKey === newKey;
+    state.selectedServiceKey = newKey;
+    if (!sameService) {
+      state.overrideDraft = null;
+      state.overrideLoadingKey = null;
+      state.overrideResetArmed = null;
+      state.portKillArmed = null;
+    }
     renderServices();
     renderDetailDrawer();
   }
@@ -2941,6 +3419,48 @@ async function installMcpClientFromUi(client) {
       if (root) void handleProjectBatchAction("stop-all", root);
     });
   }
+  const svcContainerForLg = document.getElementById("servicesContainer");
+  if (svcContainerForLg) {
+    svcContainerForLg.addEventListener("change", (e) => {
+      if (e.target && e.target.id === "lgProjectInput" && state.editingLaunchGroup) {
+        state.editingLaunchGroup.projectRoot = e.target.value;
+        const nameEl = document.getElementById("lgNameInput");
+        if (nameEl) state.editingLaunchGroup.name = nameEl.value;
+        renderServices();
+      }
+    });
+  }
+  const startGroup = document.getElementById("btnStartGroup");
+  const stopGroup = document.getElementById("btnStopGroup");
+  if (startGroup) {
+    startGroup.addEventListener("click", async () => {
+      if (!state.selectedLaunchGroupId) return;
+      try {
+        showToast("正在按序启动组…");
+        const res = await api("/api/launch-groups/" + encodeURIComponent(state.selectedLaunchGroupId) + "/start", {
+          method: "POST",
+        });
+        showToast(res.message || "启动组完成", 5000);
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, 4000);
+      }
+    });
+  }
+  if (stopGroup) {
+    stopGroup.addEventListener("click", async () => {
+      if (!state.selectedLaunchGroupId) return;
+      try {
+        const res = await api("/api/launch-groups/" + encodeURIComponent(state.selectedLaunchGroupId) + "/stop", {
+          method: "POST",
+        });
+        showToast(res.message || "已停止", 4000);
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, 4000);
+      }
+    });
+  }
   const failedWrap = document.getElementById("kpiFailedWrap");
   if (failedWrap) {
     failedWrap.addEventListener("click", () => {
@@ -2973,23 +3493,216 @@ async function installMcpClientFromUi(client) {
   if (btn) {
     btn.addEventListener("click", () => {
       state.selectedServiceKey = null;
+      state.overrideDraft = null;
       renderServices();
       renderDetailDrawer();
+    });
+  }
+  const tabs = document.getElementById("detailTabs");
+  if (tabs) {
+    tabs.addEventListener("click", async (e) => {
+      const tab = e.target.closest("[data-detail-tab]");
+      if (!tab) return;
+      state.detailTab = tab.getAttribute("data-detail-tab") || "overview";
+      renderDetailDrawer();
+    });
+  }
+  const conflict = document.getElementById("detailConflict");
+  if (conflict) {
+    conflict.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-port-action]");
+      if (!btn) return;
+      const svc = findServiceByKey(state.selectedServiceKey);
+      if (!svc) return;
+      void handlePortRelease(svc, btn.getAttribute("data-port-action"));
     });
   }
   const body = document.getElementById("detailBody");
   if (body) {
     body.addEventListener("click", (e) => {
       const actionBtn = e.target.closest("[data-action]");
-      if (!actionBtn) return;
-      handleServiceAction(
-        actionBtn.getAttribute("data-action"),
-        actionBtn.getAttribute("data-root"),
-        actionBtn.getAttribute("data-name")
-      );
+      if (actionBtn) {
+        handleServiceAction(
+          actionBtn.getAttribute("data-action"),
+          actionBtn.getAttribute("data-root"),
+          actionBtn.getAttribute("data-name")
+        );
+        return;
+      }
+      if (e.target.id === "ovEnvAdd") {
+        if (!state.overrideDraft) return;
+        state.overrideDraft.envRows.push({ key: "", value: "" });
+        renderDetailDrawer();
+        return;
+      }
+      const del = e.target.closest("[data-env-del]");
+      if (del && state.overrideDraft) {
+        const i = Number(del.getAttribute("data-env-del"));
+        state.overrideDraft.envRows.splice(i, 1);
+        if (!state.overrideDraft.envRows.length) state.overrideDraft.envRows.push({ key: "", value: "" });
+        renderDetailDrawer();
+        return;
+      }
+      if (e.target.id === "ovSave") {
+        void saveOverrideFromForm();
+        return;
+      }
+      if (e.target.id === "ovReset") {
+        void resetOverrideFromForm();
+      }
+    });
+    body.addEventListener("input", (e) => {
+      if (!state.overrideDraft) return;
+      if (e.target.id === "ovPort") state.overrideDraft.port = e.target.value;
+      if (e.target.id === "ovProfile") state.overrideDraft.profile = e.target.value;
+      if (e.target.id === "ovProgramArgs") state.overrideDraft.programArgs = e.target.value;
+      if (e.target.id === "ovJvmArgs") state.overrideDraft.jvmArgs = e.target.value;
+      const ki = e.target.getAttribute && e.target.getAttribute("data-env-key");
+      const vi = e.target.getAttribute && e.target.getAttribute("data-env-val");
+      if (ki != null) state.overrideDraft.envRows[Number(ki)].key = e.target.value;
+      if (vi != null) state.overrideDraft.envRows[Number(vi)].value = e.target.value;
     });
   }
 })();
+
+async function saveOverrideFromForm() {
+  const svc = findServiceByKey(state.selectedServiceKey);
+  if (!svc || !state.overrideDraft) return;
+  if (!state.overrideDraft.plaintext) {
+    showToast("参数覆盖尚未加载完成，请稍后重试");
+    return;
+  }
+  const env = {};
+  for (const row of state.overrideDraft.envRows || []) {
+    if (row.value === "***") {
+      showToast("环境变量仍为脱敏值，已取消保存，请重新打开参数覆盖");
+      return;
+    }
+    if (row.key && row.key.trim()) env[row.key.trim()] = row.value == null ? "" : String(row.value);
+  }
+  const isFrontend = svc.kind === "frontend";
+  const portRaw = String(state.overrideDraft.port == null ? "" : state.overrideDraft.port).trim();
+  const port = portRaw === "" ? NaN : Number(portRaw);
+  const override = {
+    port: Number.isFinite(port) && port > 0 ? port : undefined,
+    profile: isFrontend ? undefined : state.overrideDraft.profile || undefined,
+    script: isFrontend ? state.overrideDraft.profile || undefined : undefined,
+    programArgs: String(state.overrideDraft.programArgs || "")
+      .split(/\s+/)
+      .filter(Boolean),
+    jvmArgs: String(state.overrideDraft.jvmArgs || "")
+      .split(/\n/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    env,
+  };
+  try {
+    const res = await api("/api/overrides", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectRoot: svc.projectRoot, serviceName: svc.name, override }),
+    });
+    showToast(res.message || "已保存覆盖");
+    await refreshAll();
+  } catch (err) {
+    showToast(err.message, 4000);
+  }
+}
+
+async function resetOverrideFromForm() {
+  const svc = findServiceByKey(state.selectedServiceKey);
+  if (!svc) return;
+  const key = serviceKey(svc);
+  if (state.overrideResetArmed !== key) {
+    state.overrideResetArmed = key;
+    renderDetailDrawer();
+    return;
+  }
+  state.overrideResetArmed = null;
+  try {
+    const res = await api("/api/overrides", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectRoot: svc.projectRoot, serviceName: svc.name }),
+    });
+    state.overrideDraft = null;
+    showToast(res.message || "已恢复默认");
+    await refreshAll();
+  } catch (err) {
+    showToast(err.message, 4000);
+  }
+}
+
+async function handlePortRelease(svc, action) {
+  const occ = state.portOccupantCache && state.portOccupantCache.key === serviceKey(svc) ? state.portOccupantCache.occupant : svc.portOccupant;
+  const currentPid = occ && occ.pid;
+  const key = serviceKey(svc);
+  if (!state.portKillArmed || state.portKillArmed.key !== key || state.portKillArmed.action !== action) {
+    if (!currentPid) {
+      showToast("无法确定占用 PID");
+      return;
+    }
+    state.portKillArmed = { key, pid: currentPid, action };
+    renderPortConflictBanner(svc);
+    return;
+  }
+  const armedPid = state.portKillArmed.pid;
+  if (!currentPid || currentPid !== armedPid) {
+    state.portKillArmed = null;
+    showToast("占用进程已变化，已取消终止。请重新确认。", 4000);
+    renderPortConflictBanner(svc);
+    return;
+  }
+  state.portKillArmed = null;
+  try {
+    const res = await api("/api/ports/release", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        projectRoot: svc.projectRoot,
+        serviceName: svc.name,
+        pid: armedPid,
+        confirm: true,
+        startAfter: action === "release-start",
+      }),
+    });
+    showToast(res.message || (res.ok ? "端口已释放" : "释放失败"), 4000);
+    await refreshAll();
+  } catch (err) {
+    showToast(err.message, 4000);
+  }
+}
+
+async function saveLaunchGroupFromEditor() {
+  const draft = state.editingLaunchGroup;
+  if (!draft) return;
+  const nameEl = document.getElementById("lgNameInput");
+  const projEl = document.getElementById("lgProjectInput");
+  if (nameEl) draft.name = nameEl.value.trim();
+  if (projEl) draft.projectRoot = projEl.value;
+  const cycle = findCyclePath(draft.members || []);
+  if (cycle) {
+    showToast("存在循环依赖: " + cycle, 4000);
+    return;
+  }
+  try {
+    const res = await api(draft.id ? "/api/launch-groups/" + encodeURIComponent(draft.id) : "/api/launch-groups", {
+      method: draft.id ? "PUT" : "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: draft.name,
+        projectRoot: draft.projectRoot,
+        members: draft.members || [],
+      }),
+    });
+    state.editingLaunchGroup = null;
+    state.selectedLaunchGroupId = res.group && res.group.id;
+    showToast("启动组已保存");
+    await refreshAll();
+  } catch (err) {
+    showToast(err.message, 4000);
+  }
+}
 
 (function initLogResize() {
   const handle = document.getElementById("logResizeHandle");
