@@ -117,9 +117,9 @@ it("运行中逐行输出日志，取消后终止子进程树", async () => {
   let ready!: (pids: number[]) => void;
   const live = new Promise<number[]>(resolve => { ready = resolve; });
   const script = "const child = require('child_process').spawn(process.execPath, ['-e','setInterval(()=>{},10000)'], {stdio:'ignore',windowsHide:true}); console.error(process.pid,child.pid);";
-  const running = queue.enqueue({ kind: "full_build", projectRoot: root, serviceName: "demo" }, signal =>
+  const running = queue.enqueue({ kind: "full_build", projectRoot: root, serviceName: "demo" }, (signal, setCancellable) =>
     executeBuildCommand({ cwd: root, bin: process.execPath, args: ["-e", script] }, process.env, signal,
-      (line, stream) => { if (stream === "stderr") ready(line.split(" ").map(Number)); }));
+      (line, stream) => { if (stream === "stderr") ready(line.split(" ").map(Number)); }, setCancellable));
   const pids = await live;
   const rejected = expect(running).rejects.toThrow();
   queue.cancel(queue.snapshot().running[0].id);
@@ -164,7 +164,7 @@ it("通过守护进程执行项目和服务操作，并注册 MCP 工具", async
       const stream = await fetch(base + "/api/logs/stream?" + query, { signal: AbortSignal.timeout(15000) });
       const reader = stream.body!.getReader();
       try {
-        const build = fetch(base + "/api/services/build", { method: "POST", body: JSON.stringify({ serviceId: services[0].serviceId }) });
+        const build = fetch(base + "/api/services/build", { method: "POST", body: JSON.stringify({ serviceId: services[0].serviceId, requestId: method }) });
         const decoder = new TextDecoder();
         let events = "";
         while (!events.includes("[全量编译] stream-ready")) {
@@ -182,7 +182,7 @@ it("通过守护进程执行项目和服务操作，并注册 MCP 工具", async
       }
     }
     await fetch(base + "/api/queue/pause", { method: "POST", body: JSON.stringify({ paused: true }) });
-    const pending = fetch(base + "/api/projects/install", { method: "POST", body: JSON.stringify({ projectRoot: root }) });
+    const pending = fetch(base + "/api/projects/install", { method: "POST", body: JSON.stringify({ projectRoot: root, requestId: "queued" }) });
     await expect.poll(async () => (await (await fetch(base + "/api/queue")).json()).queued.length).toBe(1);
     const { queued } = await (await fetch(base + "/api/queue")).json();
     expect((await fetch(base + "/api/queue/" + queued[0].id, { method: "DELETE" })).ok).toBe(true);

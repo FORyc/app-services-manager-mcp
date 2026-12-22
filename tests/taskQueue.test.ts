@@ -59,12 +59,13 @@ describe("TaskQueue unit", () => {
   it.each(["install", "full_build", "incremental_build"] as const)("取消运行中的 %s 并保留目标信息", async (kind) => {
     const queue = new TaskQueue();
     const target = { kind, projectRoot: ".", projectName: "项目", serviceName: "服务", serviceId: "web" };
-    const work = queue.enqueue(target, signal => new Promise<void>((_, reject) => {
+    const work = queue.enqueue(target, (signal, setCancellable) => new Promise<void>((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      setCancellable(true);
     }));
-    queue.cancel(queue.snapshot().running[0]!.id);
+    expect(queue.cancel(queue.snapshot().running[0]!.id)).toMatchObject({ state: "cancelling", cancellable: false });
     await expect(work).rejects.toBeInstanceOf(TaskQueueCancelledError);
-    expect(queue.snapshot().recent[0]).toMatchObject({ ...target, status: "cancelled", durationMs: expect.any(Number) });
+    expect(queue.snapshot().recent[0]).toMatchObject({ ...target, state: "finished", outcome: "cancelled", cancellable: false, status: "cancelled", durationMs: expect.any(Number) });
   });
 
   it("clamps concurrency and queue size to supported ranges", () => {
@@ -319,6 +320,12 @@ describe("Daemon task queue HTTP API", () => {
       await new Promise((r) => setTimeout(r, 30));
     }
     expect(queuedId).toBeTruthy();
+    const retry = await fetch(base + "/services/start", {
+      method: "POST",
+      body: JSON.stringify({ service: "demo-api", timeoutMs: 8000 }),
+    });
+    expect(await retry.json()).toMatchObject({ opId: queuedId, deduplicated: true, state: "queued" });
+    expect((await (await fetch(base + "/api/queue")).json()).queued).toHaveLength(1);
 
     const cancelRes = await fetch(base + "/api/queue/" + encodeURIComponent(queuedId) + "/cancel", {
       method: "POST",

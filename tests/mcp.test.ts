@@ -98,7 +98,7 @@ describe("MCP Server End-to-End", () => {
     }
   });
 
-  it("lists all 19 concise MCP tools", async () => {
+  it("lists MCP tools and the compatible log alias", async () => {
     const res = await mcpClient.listTools();
     const names = res.tools.map((t) => t.name).sort();
     expect(names).toEqual([
@@ -111,6 +111,7 @@ describe("MCP Server End-to-End", () => {
       "compile_service",
       "debug_java_service",
       "get_logs",
+      "get_service_logs",
       "hot_reload_service",
       "install_dependencies",
       "list_launch_groups",
@@ -141,6 +142,11 @@ describe("MCP Server End-to-End", () => {
       })
     );
     expect(startRes.ready).toBe(true);
+    const { targetId, projectId, projectName, serviceId, serviceName } = listRes.services[0];
+    expect(startRes.resolvedTarget).toEqual({ targetId, projectId, projectName, serviceId, serviceName });
+    expect(startRes.opId).toMatch(/^op_/);
+    const retry = parseToolText(await mcpClient.callTool({ name: "start_service", arguments: { targetId, timeoutMs: 10000 } }));
+    expect(retry).toMatchObject({ opId: startRes.opId, deduplicated: true });
     expect(startRes.service.status).toBe("running");
 
     // 3. check_health

@@ -1,3 +1,4 @@
+import { targetIdentity } from "./targetIdentity.js";
 import os from "node:os";
 import path from "node:path";
 import type { QueueTask, QueueTaskSpec, TaskQueueConfig, TaskQueueSnapshot } from "../types.js";
@@ -60,7 +61,7 @@ export class TaskQueueCancelledError extends Error {
 
 interface PendingItem {
   task: QueueTask;
-  run: (signal: AbortSignal) => Promise<unknown>;
+  run: (signal: AbortSignal, setCancellable: (enabled: boolean) => void) => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (err: unknown) => void;
 }
@@ -80,7 +81,7 @@ function serviceKey(task: Pick<QueueTask, "projectRoot" | "serviceName">): strin
   return `${path.resolve(task.projectRoot)}::${task.serviceName}`;
 }
 
-function inferOutcome(result: unknown): { failed: boolean; message?: string } {
+export function inferOutcome(result: unknown): { failed: boolean; message?: string } {
   if (!result || typeof result !== "object") return { failed: false };
   const r = result as Record<string, unknown>;
   const message = typeof r.message === "string" ? r.message : undefined;
@@ -150,14 +151,13 @@ export class TaskQueue {
     };
   }
 
-  public enqueue<T>(spec: QueueTaskSpec, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  public enqueue<T>(spec: QueueTaskSpec, run: (signal: AbortSignal, setCancellable: (enabled: boolean) => void) => Promise<T>): Promise<T> {
+    const id = spec.opId ?? this.nextId();
     const task: QueueTask = {
-      id: this.nextId(),
+      id, opId: id, state: "queued", cancellable: true,
+      ...targetIdentity(spec.projectRoot, spec.projectName ?? path.basename(spec.projectRoot), spec.serviceName, spec.serviceId),
       kind: spec.kind,
       projectRoot: spec.projectRoot,
-      serviceName: spec.serviceName,
-      projectName: spec.projectName,
-      serviceId: spec.serviceId,
       source: spec.source ?? "api",
       status: "queued",
       enqueuedAt: nowIso(),
@@ -188,9 +188,13 @@ export class TaskQueue {
     const idx = this.pending.findIndex((p) => p.task.id === taskId);
     if (idx < 0) {
       const controller = this.cancellable.get(taskId);
-      if (!controller) return undefined;
+      if (!controller || controller.signal.aborted) return undefined;
+      const task = this.running.get(taskId)!;
+      task.state = "cancelling";
+      task.cancellable = false;
       controller.abort(new TaskQueueCancelledError(taskId));
-      return { ...this.running.get(taskId)! };
+      this.emitChange();
+      return { ...task };
     }
     const item = this.pending.splice(idx, 1)[0]!;
     item.task.status = "cancelled";
@@ -249,13 +253,25 @@ export class TaskQueue {
     task.startedAt = nowIso();
     this.running.set(task.id, task);
     const controller = new AbortController();
-    if (["install", "full_build", "incremental_build"].includes(task.kind)) {
-      this.cancellable.set(task.id, controller);
-    }
+    task.state = "running";
+    task.cancellable = false;
+    task.cancelReason = "任务未注册进程树取消处理器";
+    const setCancellable = (enabled: boolean) => {
+      if (task.state !== "running") return;
+      task.cancellable = enabled;
+      if (enabled) {
+        delete task.cancelReason;
+        this.cancellable.set(task.id, controller);
+      } else {
+        task.cancelReason = "任务未注册进程树取消处理器";
+        this.cancellable.delete(task.id);
+      }
+      this.emitChange();
+    };
     this.runningByService.add(key);
     this.emitChange();
     try {
-      const result = await item.run(controller.signal);
+      const result = await item.run(controller.signal, setCancellable);
       controller.signal.throwIfAborted();
       const outcome = inferOutcome(result);
       task.status = outcome.failed ? "failed" : "succeeded";
@@ -280,6 +296,10 @@ export class TaskQueue {
   }
 
   private pushRecent(task: QueueTask): void {
+    task.state = "finished";
+    task.cancellable = false;
+    delete task.cancelReason;
+    task.outcome = task.status === "succeeded" ? "completed" : task.status === "cancelled" ? "cancelled" : "failed";
     this.recent.unshift({ ...task });
     if (this.recent.length > this.recentLimit) {
       this.recent.length = this.recentLimit;

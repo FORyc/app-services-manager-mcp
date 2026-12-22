@@ -1,3 +1,5 @@
+import { OperationHistory } from "./operationHistory.js";
+import { targetIdentity } from "./targetIdentity.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -16,6 +18,7 @@ import type {
   ProjectIdentity,
   ProjectSummary,
   ResolvedServiceRef,
+  TargetSelector,
   SaveOverrideResult,
   ServiceParamOverride,
   ServiceRuntimeInfo,
@@ -91,6 +94,8 @@ import {
 import {
   defaultKillPolicyContext,
   diagnosePort,
+  listenerBelongsTo,
+  listeningProcess,
   releasePort,
 } from "./portOccupant.js";
 
@@ -99,17 +104,6 @@ const FRONTEND_READY_REGEX =
   /(?:Local:\s+https?:\/\/|Ready in\s+[0-9.]+|Compiled successfully|webpack compiled|listening on|server running at|started server on|http:\/\/(?:localhost|127\.0\.0\.1):\d+)/i;
 const DEFAULT_START_TIMEOUT_MS = 90_000;
 const BASE_DEBUG_PORT = 5005;
-
-function isTransientRestartStartFailure(result: StartServiceResult): boolean {
-  if (result.ready) return false;
-  if (result.portConflict) return true;
-  const haystack = [result.message, ...(result.recentErrorLogs ?? [])].join("\n");
-  if (/already (?:running|starting)/i.test(haystack)) return false;
-  return (
-    /occupied|EADDRINUSE|address already in use|port \d+ is already/i.test(haystack) ||
-    /exited prematurely|exited before staying ready/i.test(haystack)
-  );
-}
 
 interface ManagedInstance {
   key: string;
@@ -128,6 +122,9 @@ interface ManagedInstance {
   stderrRemainder: string;
   pendingRestart?: boolean;
   waitingOn?: string;
+  waitingForService?: string;
+  waitStartedAt?: number;
+  waitTimeoutSec?: number;
 }
 
 export interface ServiceManagerCallbacks {
@@ -140,6 +137,9 @@ export interface ServiceManagerCallbacks {
     pid?: number;
     port?: number;
     waitingOn?: string;
+    waitingForService?: string;
+    waitElapsedSec?: number;
+    waitTimeoutSec?: number;
   }) => void;
   onProjectsChange?: (projects: string[]) => void;
   onLogEntry?: (info: {
@@ -186,7 +186,46 @@ export function buildMavenUpstreamArgs(
   return args;
 }
 
+function fetchLocalHealth(rawUrl: string, timeoutMs: number): Promise<Response> {
+  const url = new URL(rawUrl);
+  if (!["http:", "https:"].includes(url.protocol) ||
+      !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || url.username || url.password) {
+    throw new Error("健康检查地址必须是无凭据的本机 HTTP 地址");
+  }
+  if (url.hostname === "localhost") url.hostname = "127.0.0.1";
+  return fetch(url, { redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+}
+
+export async function probeRuntime(service: Pick<DiscoveredService, "readiness" | "kind" | "managementPort" | "port" | "actuatorBasePath">, processState: import("../types.js").RuntimeReadiness["processState"], managedPid?: number): Promise<import("../types.js").RuntimeReadiness> {
+  const base = { processState, ownershipSuspect: false, managedPid, readinessCheckedAt: new Date().toISOString() };
+  if (!managedPid) return { ...base, readinessState: "unknown", readinessEvidence: "none", readinessDetail: "尚无就绪证据" };
+  const endpoint = service.readiness?.healthUrl ?? (!service.kind || service.kind === "spring-boot"
+    ? `http://127.0.0.1:${service.managementPort ?? service.port}${service.actuatorBasePath}/health` : undefined);
+  let port = service.port;
+  let url: URL | undefined;
+  try {
+    if (endpoint) {
+      url = new URL(endpoint);
+      port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    }
+    const host = url?.hostname === "[::1]" ? "::1" : "127.0.0.1";
+    const occupant = await listeningProcess(port, host);
+    if (occupant) {
+      const listenerPid = occupant.pid;
+      const owned = listenerPid ? await listenerBelongsTo(managedPid, listenerPid) : undefined;
+      if (owned === false) return { ...base, listenerPid, ownershipSuspect: true, readinessState: "ownership_suspect", readinessEvidence: "pid_mismatch", readinessDetail: `受管 PID ${managedPid} 与监听 PID ${listenerPid} 归属不符` };
+      if (!owned) return { ...base, listenerPid, readinessState: "unknown", readinessEvidence: "unknown", readinessDetail: "无法验证进程归属" };
+      if (!url) return { ...base, listenerPid, readinessState: "port_listening", readinessEvidence: "port_listening", readinessDetail: `已监听 TCP 127.0.0.1:${port}` };
+      const res = await fetchLocalHealth(url.href, 800);
+      await res.body?.cancel();
+      if (res.ok && (await listeningProcess(port, host))?.pid === listenerPid) return { ...base, listenerPid, readinessState: "ready", readinessEvidence: "health_endpoint", readinessDetail: `HTTP ${url.pathname} ${res.status}` };
+    }
+  } catch { /* 暂无健康响应。 */ }
+  return { ...base, readinessState: "pending", readinessEvidence: "none", readinessDetail: "尚无就绪证据" };
+}
+
 export class ServiceManager {
+  public readonly history = new OperationHistory();
   private readonly registeredProjects = new Set<string>();
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly projectLogs = new Map<string, RingLogBuffer>();
@@ -273,6 +312,9 @@ export class ServiceManager {
       pid: inst.pid,
       port: inst.service.port,
       waitingOn: inst.waitingOn,
+      waitingForService: inst.waitingForService,
+      waitElapsedSec: inst.waitStartedAt ? Math.floor((Date.now() - inst.waitStartedAt) / 1000) : undefined,
+      waitTimeoutSec: inst.waitTimeoutSec,
     });
   }
 
@@ -529,6 +571,7 @@ export class ServiceManager {
   private createLogBuffer(service: Pick<DiscoveredService, "projectRoot" | "name">): RingLogBuffer {
     return new RingLogBuffer(2000, (entry) => {
       const projectName = this.getProjectName(service.projectRoot);
+      this.history.append(entry.message);
       this.logStore?.append(projectName, service.name, entry);
       this.callbacks.onLogEntry?.({
         projectRoot: service.projectRoot,
@@ -651,14 +694,18 @@ export class ServiceManager {
    * 2. Else if serviceName is "<projectName>/<name>", resolve strictly to that project.
    * 3. Else search all registered projects; error if ambiguous.
    */
-  public async resolveServiceRef(input: {
-    serviceName: string;
-    project?: string;
-    projectRoot?: string;
-  }): Promise<ResolvedServiceRef> {
-    const rawName = (input.serviceName ?? "").trim();
+  public async resolveServiceRef(input: TargetSelector): Promise<ResolvedServiceRef> {
+    if (input.targetId) {
+      const parts = input.targetId.split("/");
+      const root = decodeURIComponent(parts[0]);
+      if (parts.length !== 2 || !this.getRegisteredProjects().includes(root)) throw new Error("目标标识无效");
+      const name = decodeURIComponent(parts[1]);
+      if (name === "@project") return { projectRoot: root, ...targetIdentity(root, this.getProjectName(root), name) };
+      return this.resolveServiceRef({ projectRoot: root, serviceName: name });
+    }
+    const rawName = (input.serviceId ?? input.service ?? input.name ?? input.serviceName ?? "").trim();
     if (!rawName) throw new Error("serviceName is required");
-    const projectRef = (input.project ?? input.projectRoot ?? "").trim();
+    const projectRef = (input.projectId ?? input.project ?? input.projectRoot ?? "").trim();
     const identities = this.listProjectIdentities();
 
     const findInProject = async (projectRoot: string, name: string): Promise<ResolvedServiceRef> => {
@@ -678,9 +725,7 @@ export class ServiceManager {
       }
       return {
         projectRoot,
-        projectName,
-        serviceName: match.name,
-        serviceId: `${projectName}/${match.name}`,
+        ...targetIdentity(projectRoot, projectName, match.name),
       };
     };
 
@@ -713,9 +758,7 @@ export class ServiceManager {
         if (s.name === rawName) {
           matches.push({
             projectRoot: proj.projectRoot,
-            projectName: proj.projectName,
-            serviceName: s.name,
-            serviceId: `${proj.projectName}/${s.name}`,
+            ...targetIdentity(proj.projectRoot, proj.projectName, s.name),
           });
         }
       }
@@ -723,9 +766,9 @@ export class ServiceManager {
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
       const ids = matches.map((m) => m.serviceId).join(", ");
-      throw new Error(
+      throw Object.assign(new Error(
         `Ambiguous service name "${rawName}" found in multiple projects: ${ids}. Please specify "project" or pass the full serviceId.`
-      );
+      ), { code: "AMBIGUOUS_TARGET", candidates: matches.map(({ projectRoot, ...identity }) => identity) });
     }
     throw new Error(
       `Service "${rawName}" not found in any registered project. Use list_services to see available serviceIds.`
@@ -880,7 +923,7 @@ export class ServiceManager {
       const rootPath = path.resolve(item.projectRoot);
       const projectName = names.get(rootPath) ?? path.basename(rootPath);
       const svcName = item.name ?? item.serviceName ?? "";
-      return { ...item, projectName, serviceId: `${projectName}/${svcName}` };
+      return { ...item, ...targetIdentity(rootPath, projectName, svcName) };
     });
   }
 
@@ -949,11 +992,12 @@ export class ServiceManager {
             canKill: false,
           }
         : undefined;
+    const target = targetIdentity(service.projectRoot, identityProjectName, service.name);
     return {
       name: service.name,
       kind: service.kind ?? "spring-boot",
-      projectName: identityProjectName,
-      serviceId: `${identityProjectName}/${service.name}`,
+      ...target,
+      ...this.history.snapshot(target.targetId),
       projectRoot: service.projectRoot,
       modulePath: service.modulePath,
       buildTool: service.buildTool,
@@ -982,6 +1026,11 @@ export class ServiceManager {
       defaultScript: service.defaultScript,
       activeScript: service.kind === "frontend" ? (inst.activeProfile ?? service.defaultScript) : undefined,
       ...readiness,
+      ...(portOccupant ? {
+        processState: "stopped" as const, readinessCheckedAt: new Date().toISOString(), ownershipSuspect: true,
+        readinessState: "ownership_suspect" as const, readinessEvidence: "pid_mismatch" as const,
+        readinessDetail: "端口由非受管进程监听", listenerPid: (await listeningProcess(service.port))?.pid,
+      } : await probeRuntime(service, inst.status === "external_running" ? "stopped" : inst.status, liveManagedPid(inst))),
       requiredJavaVersion: service.requiredJavaVersion,
       requiredNodeVersion: service.requiredNodeVersion,
       pythonFramework: service.pythonFramework,
@@ -993,6 +1042,9 @@ export class ServiceManager {
       override: publicOverride,
       pendingRestart: inst.pendingRestart || undefined,
       waitingOn: inst.waitingOn,
+      waitingForService: inst.waitingForService,
+      waitElapsedSec: inst.waitStartedAt ? Math.floor((Date.now() - inst.waitStartedAt) / 1000) : undefined,
+      waitTimeoutSec: inst.waitTimeoutSec,
       portOccupant,
     };
   }
@@ -1035,7 +1087,7 @@ export class ServiceManager {
     return this.attachProjectIdentity(results);
   }
 
-  public async runBuild(projectRoot: string, serviceName: string | undefined, action: BuildAction, options: BuildRequest, signal: AbortSignal) {
+  public async runBuild(projectRoot: string, serviceName: string | undefined, action: BuildAction, options: BuildRequest, signal: AbortSignal, setCancellable?: (enabled: boolean) => void) {
     const targets = serviceName ? [await this.resolveService(projectRoot, serviceName)] : await this.loadDiscovered(projectRoot);
     if (!targets.length) throw new Error("项目中没有可操作的服务");
     const logName = serviceName ?? "@project";
@@ -1060,7 +1112,7 @@ export class ServiceManager {
             }
             try {
               log(plan.bin + " " + plan.args.join(" "));
-              await executeBuildCommand({ cwd: service.moduleDir, bin: plan.bin, args: plan.args }, env?.env ?? process.env, signal, log);
+              await executeBuildCommand({ cwd: service.moduleDir, bin: plan.bin, args: plan.args }, env?.env ?? process.env, signal, log, setCancellable);
               continue;
             } catch (error) {
               signal.throwIfAborted();
@@ -1077,7 +1129,7 @@ export class ServiceManager {
           const key = JSON.stringify(command);
           if (completed.has(key)) continue;
           log(command.bin + " " + command.args.join(" "));
-          await executeBuildCommand(command, env?.env ?? process.env, signal, log);
+          await executeBuildCommand(command, env?.env ?? process.env, signal, log, setCancellable);
           completed.add(key);
         }
       }
@@ -1482,8 +1534,7 @@ export class ServiceManager {
     inst[key] = parts.pop() ?? "";
     for (const line of parts) {
       if (line.length === 0) continue;
-      this.logs(inst).push(line, stream);
-      onLine(line);
+      onLine(this.logs(inst).push(line, stream).message);
     }
   }
 
@@ -1501,7 +1552,7 @@ export class ServiceManager {
     if (current.status === "running" || current.status === "starting") {
       return {
         service: current,
-        ready: current.status === "running",
+        ready: current.readinessState === "ready" || current.readinessState === "port_listening",
         message: `Service "${service.name}" is already ${current.status} (managed PID ${current.pid}). Use restart_service if you want to restart it.`,
       };
     }
@@ -1717,13 +1768,7 @@ export class ServiceManager {
         inst.status = "running";
         this.logs(inst).setPhase("runtime");
         this.emitStatus(inst);
-        void this.pluginManager?.emitHook("serviceReady", {
-          projectRoot: service.projectRoot,
-          serviceName: service.name,
-          pid: inst.pid,
-          reason: adapterMatch.reason ?? "Matched startup log pattern",
-        });
-        finishReady(true, adapterMatch.reason ?? "Matched startup log pattern");
+
       }
     };
 
@@ -1753,7 +1798,7 @@ export class ServiceManager {
         inst.stderrRemainder = "";
       }
 
-      const wasStarting = inst.status === "starting";
+      const wasStarting = inst.status === "starting" || (waitForReady && !settled);
       inst.child = undefined;
       inst.pid = undefined;
       void this.arthasManager.onServiceStopped(service.projectRoot, service.name);
@@ -1786,37 +1831,28 @@ export class ServiceManager {
       };
     }
 
-    const healthUrl =
-      service.readiness?.healthUrl ??
-      (service.kind === "frontend" || service.kind === "python" || service.kind === "go"
-        ? `http://127.0.0.1:${service.port}${this.languageRegistry.findForService(service)?.getDefaultHealthCheck(service).path || "/"}`
-        : `http://127.0.0.1:${service.managementPort ?? service.port}${service.actuatorBasePath}/health`);
-
+    let probing = false;
     const pollInterval = setInterval(async () => {
-      if (settled || inst.status !== "starting") return;
-      if (!inst.pid || !isProcessAlive(inst.pid)) return;
+      if (settled || probing || inst.child !== child || !liveManagedPid(inst)) return;
+      probing = true;
       try {
-        const res = await fetch(healthUrl, { signal: AbortSignal.timeout(800) });
-        if (
-          service.kind === "frontend" || service.kind === "python" || service.kind === "go"
-            ? res.status < 500
-            : res.ok
-        ) {
+        const evidence = await probeRuntime(service, inst.status === "starting" ? "starting" : "running", inst.pid);
+        if (settled || inst.child !== child || !liveManagedPid(inst)) return;
+        if (evidence.ownershipSuspect) {
+          finishReady(false, evidence.readinessDetail);
+        } else if (evidence.readinessState === "ready" || evidence.readinessState === "port_listening") {
           inst.status = "running";
           this.logs(inst).setPhase("runtime");
           this.emitStatus(inst);
           void this.pluginManager?.emitHook("serviceReady", {
-            projectRoot: service.projectRoot,
-            serviceName: service.name,
-            pid: inst.pid,
-            reason: `Health endpoint ${healthUrl} returned HTTP ${res.status}`,
+            projectRoot: service.projectRoot, serviceName: service.name, pid: inst.pid, reason: evidence.readinessDetail,
           });
-          finishReady(true, `Health endpoint ${healthUrl} returned HTTP ${res.status}`);
+          finishReady(true, evidence.readinessDetail);
         }
-      } catch {
-        // ignore until ready
+      } finally {
+        probing = false;
       }
-    }, 500);
+    }, 250);
 
     const timer = setTimeout(() => {
       if (!settled) {
@@ -1859,8 +1895,8 @@ export class ServiceManager {
     if (outcome.ok) {
       inst.pendingRestart = false;
       return {
-        service: await this.buildRuntimeInfo(service),
-        ready: true,
+        service: runtimeInfo,
+        ready: runtimeInfo.readinessState === "ready" || runtimeInfo.readinessState === "port_listening",
         startupDurationMs: durationMs,
         message: `Service "${service.name}" is running on port ${service.port} (PID ${runtimeInfo.pid}${debugPort ? `, JDWP :${debugPort}` : ""}) in ${(durationMs / 1000).toFixed(2)}s.`,
       };
@@ -1870,6 +1906,7 @@ export class ServiceManager {
       service: runtimeInfo,
       ready: false,
       startupDurationMs: durationMs,
+      exitCode: child.exitCode,
       message: `Service "${service.name}" did not become ready: ${outcome.reason}`,
       recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
     };
@@ -1961,7 +1998,7 @@ export class ServiceManager {
     if (current.status === "external_running" && !hadManagedChild) {
       if (inst.lastPid && !isProcessAlive(inst.lastPid)) {
         await waitForPortIdle(service.port);
-        return this.startServiceRetryingPortLinger(options, service.port);
+        return this.startService(options);
       }
       return {
         service: current,
@@ -1975,20 +2012,13 @@ export class ServiceManager {
       await waitForPortIdle(service.port);
     }
 
-    return this.startServiceRetryingPortLinger(options, service.port);
+    return this.startService(options);
   }
 
-  /** After stop, one extra start if the first hit port linger or a premature exit. */
-  private async startServiceRetryingPortLinger(
-    options: StartServiceOptions,
-    port: number
-  ): Promise<StartServiceResult> {
-    let started = await this.startService(options);
-    if (!started.ready && isTransientRestartStartFailure(started)) {
-      await waitForPortIdle(port);
-      started = await this.startService(options);
-    }
-    return started;
+  public async getLogPage(projectRoot: string, serviceName: string, cursor: number, limit: number) {
+    const buffer = serviceName === "@project" ? this.projectLogs.get(projectRoot)
+      : this.getOrCreateInstance(await this.resolveService(projectRoot, serviceName)).logBuffer;
+    return buffer?.page(cursor, limit) ?? { lines: [], nextCursor: 0, hasMore: false, truncated: false };
   }
 
   public async getLogs(
@@ -2144,7 +2174,7 @@ export class ServiceManager {
     let actuatorBody: unknown;
 
     try {
-      const res = await fetch(actuatorUrl, { signal: AbortSignal.timeout(1500) });
+      const res = await fetchLocalHealth(actuatorUrl, 1500);
       actuatorReachable = true;
       const contentType = res.headers.get("content-type") ?? "";
       if (contentType.includes("application/json") || contentType.includes("+json")) {
@@ -2178,6 +2208,14 @@ export class ServiceManager {
       projectRoot: service.projectRoot,
       status: runtime.status,
       pid: runtime.pid,
+      processState: runtime.processState,
+      readinessState: runtime.readinessState,
+      readinessEvidence: runtime.readinessEvidence,
+      readinessDetail: runtime.readinessDetail,
+      readinessCheckedAt: runtime.readinessCheckedAt,
+      listenerPid: runtime.listenerPid,
+      managedPid: runtime.managedPid,
+      ownershipSuspect: runtime.ownershipSuspect,
       processAlive,
       port: service.port,
       portListening,
@@ -2352,6 +2390,7 @@ export class ServiceManager {
     id?: string;
     name: string;
     projectRoot: string;
+    readyTimeoutSec?: number;
     members: LaunchGroup["members"];
   }): Promise<LaunchGroup> {
     const cycle = findDependencyCycle(input.members);
@@ -2443,8 +2482,46 @@ export class ServiceManager {
       const result = await this.startService({
         projectRoot: group.projectRoot,
         serviceName: name,
-        waitForReady: true,
+        waitForReady: !group.readyTimeoutSec,
       });
+      if (group.readyTimeoutSec && result.service.managedPid) {
+        result.ready = false;
+        const deadline = Date.now() + group.readyTimeoutSec * 1000;
+        inst.waitingForService = name;
+        inst.waitStartedAt = Date.now();
+        inst.waitTimeoutSec = group.readyTimeoutSec;
+        let timer: NodeJS.Timeout;
+        const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), group.readyTimeoutSec! * 1000); });
+        inst.waitingOn = name;
+        this.emitStatus(inst);
+        try {
+          while (Date.now() < deadline) {
+            const state = await Promise.race([probeRuntime(service, "running", liveManagedPid(inst)), timeout]);
+            if (!state) break;
+            result.ready = state.readinessState === "ready" || state.readinessState === "port_listening";
+            result.message = state.readinessDetail;
+            if (!liveManagedPid(inst)) {
+              result.ready = false;
+              break;
+            }
+            if (result.ready) {
+              inst.status = "running";
+              this.logs(inst).setPhase("runtime");
+              break;
+            }
+            if (state.ownershipSuspect) break;
+            await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(250, deadline - Date.now()))));
+          }
+          if (!result.ready && Date.now() >= deadline) result.message = "等待就绪超时";
+        } finally {
+          clearTimeout(timer!);
+          inst.waitingForService = undefined;
+          inst.waitTimeoutSec = undefined;
+          inst.waitStartedAt = undefined;
+          inst.waitingOn = undefined;
+          this.emitStatus(inst);
+        }
+      }
       if (result.ready) {
         started.push(name);
       } else {
@@ -2535,7 +2612,8 @@ export class ServiceManager {
     while (Date.now() < deadline) {
       const service = await this.resolveService(projectRoot, serviceName);
       const info = await this.buildRuntimeInfo(service);
-      if (info.status === "running") return { ok: true, reason: "ready" };
+      if (info.readinessState === "ready" || info.readinessState === "port_listening") return { ok: true, reason: info.readinessDetail ?? info.readinessState ?? "unknown" };
+      if (info.ownershipSuspect) return { ok: false, reason: info.readinessDetail ?? info.readinessState ?? "unknown" };
       if (info.status === "failed") {
         return { ok: false, reason: info.lastError ?? "failed" };
       }

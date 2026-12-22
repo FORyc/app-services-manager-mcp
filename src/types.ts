@@ -136,7 +136,23 @@ export interface ExternalProcessInfo {
   source: "port" | "jps" | "port+jps";
 }
 
-export interface ServiceRuntimeInfo {
+export type ResolvedTarget = ReturnType<typeof import("./runtime/targetIdentity.js").targetIdentity>;
+
+export interface RuntimeReadiness {
+  processState: Exclude<ServiceStatus, "external_running">;
+  readinessState: "ready" | "port_listening" | "pending" | "ownership_suspect" | "unknown";
+  readinessEvidence: "health_endpoint" | "port_listening" | "none" | "pid_mismatch" | "unknown";
+  readinessDetail: string;
+  readinessCheckedAt: string;
+  managedPid?: number;
+  listenerPid?: number;
+  ownershipSuspect?: boolean;
+}
+
+export interface ServiceRuntimeInfo extends Partial<RuntimeReadiness>, Partial<ReturnType<import("./runtime/operationHistory.js").OperationHistory["snapshot"]>> {
+  projectId?: string;
+  targetId?: string;
+  serviceName?: string;
   missingDependencies?: boolean;
   needsBuild?: boolean;
   readinessIssues?: Array<{ code: "missing_dependencies" | "needs_build"; label: string; commandPreview?: string; action: "install" | "full_build" }>;
@@ -190,6 +206,9 @@ export interface ServiceRuntimeInfo {
   pendingRestart?: boolean;
   /** Upstream service this instance is waiting on during launch-group start. */
   waitingOn?: string;
+  waitingForService?: string;
+  waitElapsedSec?: number;
+  waitTimeoutSec?: number;
   /** Structured occupant when port is held by an unmanaged process. */
   portOccupant?: PortOccupant;
 }
@@ -279,6 +298,7 @@ export interface LaunchGroupMember {
 }
 
 export interface LaunchGroup {
+  readyTimeoutSec?: number;
   id: string;
   name: string;
   projectRoot: string;
@@ -307,6 +327,7 @@ export interface LaunchGroupRunResult {
 }
 
 export interface StartServiceOptions {
+  idempotencyKey?: string;
   projectRoot: string;
   serviceName: string;
   profile?: string;
@@ -325,6 +346,7 @@ export interface StartServiceOptions {
 }
 
 export interface StartServiceResult {
+  exitCode?: number | null;
   service: ServiceRuntimeInfo;
   ready: boolean;
   startupDurationMs?: number;
@@ -371,7 +393,7 @@ export interface LogQueryResult {
   entries: LogEntry[];
 }
 
-export interface HealthCheckResult extends Pick<ServiceRuntimeInfo, "needsBuild" | "missingDependencies" | "readinessIssues"> {
+export interface HealthCheckResult extends Partial<RuntimeReadiness>, Pick<ServiceRuntimeInfo, "needsBuild" | "missingDependencies" | "readinessIssues"> {
   serviceName: string;
   projectName?: string;
   serviceId?: string;
@@ -636,7 +658,7 @@ export interface EnvInventory {
   installJobs: EnvInstallJob[];
 }
 
-export type QueueTaskKind = "start" | "restart" | "compile" | "hot_reload"
+export type QueueTaskKind = "stop" | "start" | "restart" | "compile" | "hot_reload"
   | "install" | "full_build" | "incremental_build";
 
 export type QueueTaskStatus =
@@ -650,6 +672,7 @@ export type QueueTaskStatus =
 export type QueueTaskSource = "ui" | "mcp" | "api";
 
 export interface QueueTaskSpec {
+  opId?: string;
   kind: QueueTaskKind;
   projectRoot: string;
   serviceName: string;
@@ -659,6 +682,13 @@ export interface QueueTaskSpec {
 }
 
 export interface QueueTask {
+  opId: string;
+  targetId: string;
+  projectId: string;
+  state: "queued" | "running" | "cancelling" | "finished";
+  outcome?: "completed" | "failed" | "cancelled";
+  cancellable: boolean;
+  cancelReason?: string;
   id: string;
   kind: QueueTaskKind;
   projectRoot: string;
@@ -764,7 +794,20 @@ export interface ProjectIdentity {
   addedAt?: string;
 }
 
+export interface TargetSelector {
+  targetId?: string;
+  projectId?: string;
+  project?: string;
+  projectRoot?: string;
+  serviceId?: string;
+  serviceName?: string;
+  service?: string;
+  name?: string;
+}
+
 export interface ResolvedServiceRef {
+  projectId: string;
+  targetId: string;
   projectRoot: string;
   projectName: string;
   serviceName: string;
@@ -909,6 +952,7 @@ export interface CompiledClassInfo {
 export type CompileStrategy = "javac-fast" | "mvnd" | "mvn" | "gradle";
 
 export interface CompileServiceOptions {
+  idempotencyKey?: string;
   projectRoot: string;
   serviceName: string;
   mode?: "auto" | "fast" | "full";
@@ -945,6 +989,7 @@ export interface JdwpRedefineResult {
 }
 
 export interface HotReloadServiceOptions {
+  idempotencyKey?: string;
   projectRoot: string;
   serviceName: string;
   compile?: boolean;

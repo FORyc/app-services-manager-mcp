@@ -199,7 +199,7 @@ describe("Frontend Project Support & Full-Stack Unified Management", () => {
       arguments: { serviceName: "shop-frontend/shop-web", script: "dev", timeoutMs: 20000 },
     });
     const startJson = JSON.parse((startRes.content as Array<{ text: string }>)[0].text);
-    expect(startJson.ready).toBe(true);
+    expect(startJson.ready, startJson.message).toBe(true);
     expect(startJson.service.status).toBe("running");
 
     // 4. check_health

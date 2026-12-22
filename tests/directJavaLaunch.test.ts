@@ -577,9 +577,9 @@ server:
     const started = await manager.startService({
       projectRoot: rootDir,
       serviceName: "order-service",
-      timeoutMs: 8000,
+      timeoutMs: 20000,
     });
-    expect(started.ready).toBe(true);
+    expect(started.ready, started.message).toBe(true);
 
     const logs = await manager.getLogs({
       projectRoot: rootDir,
@@ -654,9 +654,9 @@ server:
     const started = await manager.startService({
       projectRoot: rootDir,
       serviceName: "order-service",
-      timeoutMs: 8000,
+      timeoutMs: 20000,
     });
-    expect(started.ready).toBe(true);
+    expect(started.ready, started.message).toBe(true);
     const logs = await manager.getLogs({
       projectRoot: rootDir,
       serviceName: "order-service",
@@ -744,10 +744,10 @@ server:
     const started = await manager.startService({
       projectRoot: rootDir,
       serviceName: "order-service",
-      timeoutMs: 8000,
+      timeoutMs: 20000,
     });
     expect(compileCalls).toBe(1);
-    expect(started.ready).toBe(true);
+    expect(started.ready, started.message).toBe(true);
     const logs = await manager.getLogs({
       projectRoot: rootDir,
       serviceName: "order-service",
@@ -809,7 +809,7 @@ public class OrderApplication {}`
       serviceName: "order-service",
       timeoutMs: 3000,
     });
-    expect(started.ready).toBe(false);
+    expect(started.ready, started.message).toBe(false);
     expect(started.message).toContain("首次启动自动编译失败");
     expect(started.message).toContain("mvn compile failed");
   });

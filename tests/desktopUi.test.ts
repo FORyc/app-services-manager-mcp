@@ -309,3 +309,24 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
     expect(splash).toContain("shell=tauri");
   });
 });
+it("操作摘要按后端阶段渲染并转义诊断文本", async () => {
+  const js = await fs.readFile(path.resolve(__dirname, "../src/ui/public/app.js"), "utf8");
+  const extract = (start: string, end: string) => js.slice(js.indexOf(start), js.indexOf(end, js.indexOf(start)));
+  const render = new Function(extract("function escapeHtml(", "\n}") + "\n}" + extract("const failureLabels", "function renderDetailDrawer") + "return failureCard;")();
+  expect(render(null)).toBe("");
+  const html = render({stage:"install", opId:"op_test", exitCode:0, firstFatalError:"<错误>", suggestion:null});
+  expect(html).toContain("依赖安装失败");
+  expect(html).toContain("exit 0");
+  expect(html).toContain("&lt;错误&gt;");
+  expect(html).toContain('data-operation="op_test"');
+  expect(html).not.toContain("<p>");
+});
+it("操作日志在现有抽屉中分页，状态颜色沿用主题变量", async () => {
+  const root = path.resolve(__dirname, "../src/ui/public");
+  const [html, css, js] = await Promise.all(["index.html", "styles.css", "app.js"].map(name => fs.readFile(path.join(root, name), "utf8")));
+  for (const id of ["scopeChip", "operationMore", "operationLines"]) expect(html).toContain('id="' + id + '"');
+  for (const state of ["ready", "port_listening", "pending", "ownership_suspect"]) expect(css).toContain(".readiness-" + state);
+  expect(css).toMatch(/\.failure-link,\.failure-card\s*\{[^}]*var\(--danger\)/);
+  expect(js).toContain('"/api/operations/" + encodeURIComponent(id) + "/logs?cursor="');
+  expect(js).toContain("task.cancellable === true");
+});

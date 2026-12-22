@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { targetIdentity } from "../runtime/targetIdentity.js";
 import { resolveStateDir, getAppEnv, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT } from "../runtime/appPaths.js";
 import http from "node:http";
 import fs from "node:fs/promises";
@@ -34,9 +36,9 @@ import {
 } from "../runtime/settingsStore.js";
 import {
   detectCpuCount,
+  inferOutcome,
   recommendQueueConcurrency,
   TaskQueue,
-  TaskQueueCancelledError,
   TaskQueueFullError,
 } from "../runtime/taskQueue.js";
 import { EnvManager } from "../runtime/envManager.js";
@@ -72,7 +74,7 @@ import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
-export const DAEMON_VERSION = "0.9.0";
+export const DAEMON_VERSION = "0.10.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -90,6 +92,11 @@ async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {} as T;
   return JSON.parse(raw) as T;
+}
+
+function operationReceipt(error: unknown) {
+  if (!(error instanceof Error) || !("opId" in error) || !("resolvedTarget" in error)) return {};
+  return { opId: error.opId, resolvedTarget: error.resolvedTarget, deduplicated: "deduplicated" in error && error.deduplicated === true };
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): void {
@@ -452,37 +459,67 @@ export class DaemonServer {
     return "api";
   }
 
+  private readonly operations = new Map<string, { opId: string; targetId: string; kind: QueueTaskKind; explicit: boolean; expires: number; result: Promise<unknown> }>();
+
   private async runQueued<T>(
-    req: http.IncomingMessage,
-    kind: QueueTaskKind,
-    projectRoot: string,
-    serviceName: string,
-    run: () => Promise<T>
-  ): Promise<T> {
-    let resolvedRoot = projectRoot;
-    let resolvedName = serviceName;
-    let projectName: string | undefined;
-    let serviceId: string | undefined;
-    try {
-      const ref = await this.manager.resolveServiceRef({ projectRoot, serviceName });
-      resolvedRoot = ref.projectRoot;
-      resolvedName = ref.serviceName;
-      projectName = ref.projectName;
-      serviceId = ref.serviceId;
-    } catch {
-      // keep caller names; the underlying operation will surface a precise error
+    req: http.IncomingMessage, kind: QueueTaskKind, projectRoot: string, serviceName: string,
+    run: (signal: AbortSignal, setCancellable: (enabled: boolean) => void) => Promise<T>, params: object = {}
+  ) {
+    const resolvedTarget = targetIdentity(projectRoot, this.manager.getProjectName(projectRoot), serviceName);
+    const selectors = ["targetId", "projectId", "project", "projectRoot", "projectName", "serviceId", "serviceName", "service", "name"];
+    const normalized = Object.entries(params).filter(([k]) => !selectors.includes(k)).sort(([a], [b]) => a.localeCompare(b));
+    const explicitKey = ("idempotencyKey" in params && params.idempotencyKey) || req.headers["idempotency-key"];
+    const key = JSON.stringify([kind, resolvedTarget.targetId, explicitKey || normalized]);
+    const previous = this.operations.get(key);
+    if (previous && previous.expires > Date.now()) {
+      const snapshot = this.taskQueue.snapshot();
+      const active = [...snapshot.queued, ...snapshot.running].find(task => task.opId === previous.opId);
+      if (active) return { resolvedTarget, opId: previous.opId, deduplicated: true, state: active.state } as const;
+      try {
+        return { ...await previous.result as T, resolvedTarget, opId: previous.opId, deduplicated: true, state: "finished" };
+      } catch (error) {
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), error, { deduplicated: true });
+      }
     }
-    return this.taskQueue.enqueue(
-      {
-        kind,
-        projectRoot: resolvedRoot,
-        serviceName: resolvedName,
-        projectName,
-        serviceId,
-        source: this.detectRequestSource(req),
-      },
-      run
-    );
+    if (kind === "start" || kind === "stop" || kind === "restart") {
+      for (const [cachedKey, cached] of this.operations) {
+        if (!cached.explicit && Number.isFinite(cached.expires) && cached.targetId === resolvedTarget.targetId && cached.kind !== kind && ["start", "stop", "restart"].includes(cached.kind)) {
+          this.operations.delete(cachedKey);
+        }
+      }
+    }
+    const opId = "op_" + randomUUID();
+    const record = this.manager.history.begin(opId, resolvedTarget, kind);
+    const result = Promise.resolve().then(() => this.taskQueue.enqueue({ kind, projectRoot, ...resolvedTarget, opId, source: this.detectRequestSource(req) }, (signal, setCancellable) => {
+      record.state = "running";
+      return this.manager.history.context.run(opId, run, signal, setCancellable);
+    }))
+      .catch((error: unknown) => {
+        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { opId, resolvedTarget });
+      });
+    const operation = { opId, targetId: resolvedTarget.targetId, kind, explicit: Boolean(explicitKey), result: result as Promise<unknown>, expires: Infinity };
+    this.operations.set(key, operation);
+    this.systemLogger.info("runtime", "operation.queued", kind, { opId, targetId: resolvedTarget.targetId });
+    try {
+      const value = await result;
+      const failed = inferOutcome(value).failed;
+      this.manager.history.finish(record, failed, value);
+      if (!explicitKey && failed) {
+        if (this.operations.get(key) === operation) this.operations.delete(key);
+      }
+      if (value && typeof value === "object" && "service" in value && value.service && typeof value.service === "object") {
+        Object.assign(value.service, this.manager.history.snapshot(resolvedTarget.targetId));
+      }
+      return { ...value, resolvedTarget, opId, deduplicated: false, state: "finished" } as const;
+    } catch (error) {
+      this.manager.history.finish(record, true, error);
+      if (!explicitKey && this.operations.get(key) === operation) this.operations.delete(key);
+      throw error;
+    } finally {
+      const retentionMs = explicitKey ? 20000 : 5000;
+      operation.expires = Date.now() + retentionMs;
+      setTimeout(() => { if (this.operations.get(key) === operation) this.operations.delete(key); }, retentionMs).unref();
+    }
   }
 
   private broadcastLogLine(projectRoot: string, serviceName: string, entry: unknown): void {
@@ -805,37 +842,24 @@ export class DaemonServer {
         return;
       }
 
+      const queryTarget = () => this.manager.resolveServiceRef(Object.fromEntries(reqUrl.searchParams));
       // Log Management APIs (errors, clear, download, real-time SSE stream)
       if (method === "GET" && pathname === "/api/logs/errors") {
-        const projectRoot = reqUrl.searchParams.get("projectRoot");
-        const serviceName = reqUrl.searchParams.get("serviceName");
-        if (!projectRoot || !serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const { projectRoot, serviceName } = await queryTarget();
         const result = await this.manager.getLogErrors(projectRoot, serviceName);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "POST" && pathname === "/api/logs/clear") {
-        const body = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
-        if (!body.projectRoot || !body.serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const body = await this.manager.resolveServiceRef(await readJsonBody(req));
         const result = await this.manager.clearLogs(body.projectRoot, body.serviceName);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "GET" && pathname === "/api/logs/download") {
-        const projectRoot = reqUrl.searchParams.get("projectRoot");
-        const serviceName = reqUrl.searchParams.get("serviceName");
-        if (!projectRoot || !serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const { projectRoot, serviceName } = await queryTarget();
         const { filename, content } = await this.manager.getRawLogForDownload(
           projectRoot,
           serviceName
@@ -852,12 +876,9 @@ export class DaemonServer {
       }
 
       if (method === "GET" && pathname === "/api/logs/stream") {
-        const projectRoot = reqUrl.searchParams.get("projectRoot");
-        const serviceName = reqUrl.searchParams.get("serviceName");
-        if (!projectRoot || !serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const root = reqUrl.searchParams.get("projectRoot");
+        const { projectRoot, serviceName } = root && reqUrl.searchParams.get("serviceName") === "@project"
+          ? { projectRoot: root, serviceName: "@project" } : await queryTarget();
         const key = `${path.resolve(projectRoot)}::${serviceName}`;
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
@@ -1253,15 +1274,7 @@ export class DaemonServer {
 
       if (method === "POST" && pathname === "/api/resolve") {
         const body = await readJsonBody<{ serviceName?: string; project?: string; projectRoot?: string }>(req);
-        if (!body.serviceName) {
-          sendJson(res, 400, { error: "serviceName is required" });
-          return;
-        }
-        const ref = await this.manager.resolveServiceRef({
-          serviceName: body.serviceName,
-          project: body.project,
-          projectRoot: body.projectRoot,
-        });
+        const ref = await this.manager.resolveServiceRef({ ...body, serviceName: body.serviceName ?? "" });
         sendJson(res, 200, ref);
         return;
       }
@@ -1300,59 +1313,51 @@ export class DaemonServer {
       if (method === "POST" && buildRoute) {
         const { z } = await import("zod");
         const parsed = z.object({
+          idempotencyKey: z.string().min(1).optional(), requestId: z.string().optional(), targetId: z.string().optional(), projectId: z.string().optional(), project: z.string().optional(), service: z.string().optional(), name: z.string().optional(),
           projectRoot: z.string().min(1).optional(), projectName: z.string().min(1).optional(),
           serviceId: z.string().min(1).optional(), serviceName: z.string().min(1).optional(),
           mode: z.enum(["full", "incremental"]).optional(), clean: z.boolean().optional(), skipTests: z.boolean().optional(),
         }).safeParse(await readJsonBody(req));
         if (!parsed.success) { sendJson(res, 400, { error: "安装或构建参数无效" }); return; }
         const body = parsed.data;
-        const project = body.projectRoot ?? body.projectName;
+        const project = body.projectId ?? body.project ?? body.projectRoot ?? body.projectName;
         const kind = buildRoute[2] === "install" ? "install" : body.mode === "incremental" ? "incremental_build" : "full_build";
         const roots = this.manager.getRegisteredProjects();
         const requested = project ? this.manager.resolveProjectRef(project) : undefined;
         if (requested && !roots.includes(requested)) { sendJson(res, 404, { error: "项目未导入" }); return; }
-        const ref = buildRoute[1] === "services" ? await this.manager.resolveServiceRef({
-          projectRoot: requested, serviceName: body.serviceId ?? body.serviceName ?? "",
+        const ref = buildRoute[1] === "services" || body.targetId ? await this.manager.resolveServiceRef({
+          ...body, projectRoot: requested, serviceName: body.serviceId ?? body.serviceName ?? "",
         }) : undefined;
         const projectRoot = ref?.projectRoot ?? requested ?? (roots.length === 1 ? roots[0] : undefined);
         if (!projectRoot) { sendJson(res, 400, { error: "请选择一个项目" }); return; }
-        const result = await this.taskQueue.enqueue({
-          kind, projectRoot, projectName: this.manager.getProjectName(projectRoot), serviceName: ref?.serviceName ?? "@project",
-          serviceId: ref?.serviceId, source: this.detectRequestSource(req),
-        }, signal => this.manager.runBuild(projectRoot, ref?.serviceName, kind, body, signal));
+        const service = buildRoute[1] === "services" && ref?.serviceName !== "@project" ? ref?.serviceName : undefined;
+        const result = await this.runQueued(req, kind, projectRoot, service ?? "@project",
+          (signal, setCancellable) => this.manager.runBuild(projectRoot, service, kind, body, signal, setCancellable), body);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "GET" && (pathname === "/services" || pathname === "/api/services")) {
-        const projectRoot = reqUrl.searchParams.get("projectRoot") || undefined;
+        const projectRoot = reqUrl.searchParams.get("projectId") ?? reqUrl.searchParams.get("project") ?? reqUrl.searchParams.get("projectRoot") ?? undefined;
         const services = await this.manager.listServices(projectRoot);
         sendJson(res, 200, { services });
         return;
       }
 
       if (method === "GET" && pathname === "/api/overrides") {
-        const projectRoot = reqUrl.searchParams.get("projectRoot") || "";
-        const serviceName = reqUrl.searchParams.get("serviceName") || "";
-        if (!projectRoot || !serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const { projectRoot, serviceName } = await queryTarget();
         const result = await this.manager.getServiceOverride(projectRoot, serviceName);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "PUT" && pathname === "/api/overrides") {
-        const body = await readJsonBody<{
+        const input = await readJsonBody<{
           projectRoot?: string;
           serviceName?: string;
           override?: ServiceParamOverride;
         }>(req);
-        if (!body.projectRoot || !body.serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const body = { ...input, ...await this.manager.resolveServiceRef(input) };
         const result = await this.manager.saveServiceOverride(
           body.projectRoot,
           body.serviceName,
@@ -1377,11 +1382,7 @@ export class DaemonServer {
       }
 
       if (method === "DELETE" && pathname === "/api/overrides") {
-        const body = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
-        if (!body.projectRoot || !body.serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const body = await this.manager.resolveServiceRef(await readJsonBody(req));
         const result = await this.manager.clearServiceOverride(body.projectRoot, body.serviceName);
         this.systemLogger.info("runtime", "service.override.clear", result.message, {
           projectRoot: body.projectRoot,
@@ -1402,6 +1403,7 @@ export class DaemonServer {
         const body = await readJsonBody<{
           name?: string;
           projectRoot?: string;
+          readyTimeoutSec?: number;
           members?: LaunchGroupMember[];
         }>(req);
         if (!body.name || !body.projectRoot) {
@@ -1412,6 +1414,7 @@ export class DaemonServer {
           const group = await this.manager.saveLaunchGroup({
             name: body.name,
             projectRoot: body.projectRoot,
+            readyTimeoutSec: body.readyTimeoutSec,
             members: body.members ?? [],
           });
           sendJson(res, 200, { group });
@@ -1429,6 +1432,7 @@ export class DaemonServer {
           const body = await readJsonBody<{
             name?: string;
             projectRoot?: string;
+            readyTimeoutSec?: number;
             members?: LaunchGroupMember[];
           }>(req);
           try {
@@ -1437,6 +1441,7 @@ export class DaemonServer {
               id: groupId.startsWith("yaml:") ? undefined : groupId,
               name: body.name || existing?.name || "group",
               projectRoot: body.projectRoot || existing?.projectRoot || "",
+              readyTimeoutSec: body.readyTimeoutSec ?? existing?.readyTimeoutSec,
               members: body.members ?? existing?.members ?? [],
             });
             sendJson(res, 200, { group });
@@ -1456,9 +1461,9 @@ export class DaemonServer {
         }
         if (method === "POST" && action === "start") {
           try {
-            const result = await this.runQueued(req, "start", "", groupId, () =>
-              this.manager.startLaunchGroup(groupId)
-            );
+            const group = (await this.manager.listLaunchGroups()).find(g => g.id === groupId);
+            if (!group) throw new Error("启动组不存在");
+            const result = await this.runQueued(req, "start", group.projectRoot, "@group/" + groupId, () => this.manager.startLaunchGroup(groupId));
             sendJson(res, 200, result);
           } catch (err) {
             this.sendLaunchGroupError(res, err);
@@ -1467,7 +1472,9 @@ export class DaemonServer {
         }
         if (method === "POST" && action === "stop") {
           try {
-            const result = await this.manager.stopLaunchGroup(groupId);
+            const group = (await this.manager.listLaunchGroups()).find(g => g.id === groupId);
+            if (!group) throw new Error("启动组不存在");
+            const result = await this.runQueued(req, "stop", group.projectRoot, "@group/" + groupId, () => this.manager.stopLaunchGroup(groupId));
             sendJson(res, 200, result);
           } catch (err) {
             this.sendLaunchGroupError(res, err);
@@ -1478,9 +1485,8 @@ export class DaemonServer {
 
       if (method === "GET" && pathname === "/api/ports/diagnose") {
         const portParam = reqUrl.searchParams.get("port");
-        const projectRoot = reqUrl.searchParams.get("projectRoot") || "";
-        const serviceName = reqUrl.searchParams.get("serviceName") || "";
-        if (projectRoot && serviceName) {
+        if (["serviceName", "service", "name", "serviceId", "targetId"].some(key => reqUrl.searchParams.has(key))) {
+          const { projectRoot, serviceName } = await queryTarget();
           const occupant = await this.manager.diagnoseServicePort(projectRoot, serviceName);
           sendJson(res, 200, { occupant: occupant ?? null });
           return;
@@ -1508,10 +1514,9 @@ export class DaemonServer {
           sendJson(res, 400, { error: "pid and confirm=true are required" });
           return;
         }
-        if (body.projectRoot && body.serviceName) {
+        if (["serviceName", "service", "name", "serviceId", "targetId"].some(key => key in body)) {
           const result = await this.manager.releaseServicePort({
-            projectRoot: body.projectRoot,
-            serviceName: body.serviceName,
+            ...await this.manager.resolveServiceRef(body),
             pid: body.pid,
             confirm: true,
             startAfter: body.startAfter,
@@ -1529,52 +1534,75 @@ export class DaemonServer {
       }
 
       if (method === "POST" && pathname === "/services/start") {
-        const body = await readJsonBody<StartServiceOptions>(req);
-        if (!body.projectRoot || !body.serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const input = await readJsonBody<StartServiceOptions>(req);
+        const body = { ...input, ...await this.manager.resolveServiceRef(input) };
         const result = await this.runQueued(req, "start", body.projectRoot, body.serviceName, () =>
-          this.manager.startService(body)
+          this.manager.startService(body), body
         );
+        if (result.deduplicated) { sendJson(res, 200, result); return; }
         this.logServiceAction("start", body.projectRoot, body.serviceName, result.ready, result.message);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "POST" && pathname === "/services/stop") {
-        const body = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
-        if (!body.projectRoot || !body.serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
-        const result = await this.manager.stopService(body.projectRoot, body.serviceName);
+        const input = await readJsonBody<{ projectRoot?: string; serviceName?: string }>(req);
+        const body = { ...input, ...await this.manager.resolveServiceRef(input) };
+        const result = await this.runQueued(req, "stop", body.projectRoot, body.serviceName, () => this.manager.stopService(body.projectRoot, body.serviceName), body);
+        if (result.deduplicated) { sendJson(res, 200, result); return; }
         this.logServiceAction("stop", body.projectRoot, body.serviceName, result.stopped, result.message);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "POST" && pathname === "/services/restart") {
-        const body = await readJsonBody<StartServiceOptions>(req);
-        if (!body.projectRoot || !body.serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const input = await readJsonBody<StartServiceOptions>(req);
+        const body = { ...input, ...await this.manager.resolveServiceRef(input) };
         const result = await this.runQueued(req, "restart", body.projectRoot, body.serviceName, () =>
-          this.manager.restartService(body)
+          this.manager.restartService(body), body
         );
+        if (result.deduplicated) { sendJson(res, 200, result); return; }
         this.logServiceAction("restart", body.projectRoot, body.serviceName, result.ready, result.message);
         sendJson(res, 200, result);
         return;
       }
 
-      if (method === "GET" && pathname === "/services/logs") {
-        const projectRoot = reqUrl.searchParams.get("projectRoot");
-        const serviceName = reqUrl.searchParams.get("serviceName");
-        if (!projectRoot || !serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
+      const operationRoute = /^\/api\/operations\/([^/]+)(?:\/(logs))?$/.exec(pathname);
+      const serviceRoute = /^\/api\/services\/([^/]+)\/(logs|health)$/.exec(pathname);
+      if (method === "GET" && (operationRoute || serviceRoute || (pathname === "/services/logs" && ["opId", "limit", "cursor"].some(key => reqUrl.searchParams.has(key))))) {
+        const query = Object.fromEntries(reqUrl.searchParams);
+        const id = serviceRoute ? decodeURIComponent(serviceRoute[1]) : query.serviceName;
+        const projectTarget = query.projectRoot && id === "@project";
+        const target = operationRoute ? undefined : projectTarget
+          ? { projectRoot: query.projectRoot, ...targetIdentity(query.projectRoot, this.manager.getProjectName(query.projectRoot), "@project") }
+          : await this.manager.resolveServiceRef({ ...query, serviceName: id,
+              targetId: query.targetId ?? (id?.includes("%") && id.includes("/") ? id : undefined) });
+        if (target && serviceRoute?.[2] === "health") {
+          sendJson(res, 200, await this.manager.checkHealth(target.projectRoot, target.serviceName));
           return;
         }
+        const opId = operationRoute?.[1] ?? query.opId;
+        const cursor = Number(query.cursor ?? 0);
+        const limit = Number(query.limit ?? 80);
+        if (!Number.isSafeInteger(cursor) || cursor < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+          sendJson(res, 400, { error: "日志游标或条数无效" });
+          return;
+        }
+        if (opId) {
+          const page = this.manager.history.page(opId, cursor, limit, target?.targetId);
+          sendJson(res, page ? 200 : 404, page ?? { error: "未找到操作" });
+          return;
+        }
+        if (target) {
+          sendJson(res, 200, { ...await this.manager.getLogPage(target.projectRoot, target.serviceName, cursor, limit), cursor, targetId: target.targetId, failureSummary: this.manager.history.snapshot(target.targetId).lastFailure });
+          return;
+        }
+      }
+      if (method === "GET" && pathname === "/services/logs") {
+        const query = Object.fromEntries(reqUrl.searchParams);
+        const { projectRoot, serviceName } = query.projectRoot && query.serviceName === "@project"
+          ? { projectRoot: query.projectRoot, serviceName: query.serviceName }
+          : await this.manager.resolveServiceRef({ ...query, serviceName: query.serviceName ?? "" });
         const linesParam = reqUrl.searchParams.get("lines");
         const levelParam = reqUrl.searchParams.get("level") as LogLevel | null;
         const keywordParam = reqUrl.searchParams.get("keyword") || undefined;
@@ -1603,16 +1631,9 @@ export class DaemonServer {
         const sub = svcActionMatch[2];
 
         const resolveTarget = async (body?: { projectRoot?: string; serviceName?: string }) => {
-          if (body?.projectRoot && body?.serviceName) {
-            return { projectRoot: body.projectRoot, serviceName: body.serviceName };
-          }
-          const qpRoot = reqUrl.searchParams.get("projectRoot");
-          const qpName = reqUrl.searchParams.get("serviceName");
-          if (qpRoot && qpName) {
-            return { projectRoot: qpRoot, serviceName: qpName };
-          }
-          const ref = await this.manager.resolveServiceRef({ serviceName: rawId });
-          return { projectRoot: ref.projectRoot, serviceName: ref.serviceName };
+          const query = Object.fromEntries(reqUrl.searchParams);
+          return this.manager.resolveServiceRef({ ...query, ...body, serviceName: body?.serviceName ?? query.serviceName ?? rawId });
+
         };
 
         if (method === "GET" && sub === "debug/status") {
@@ -1684,8 +1705,9 @@ export class DaemonServer {
               serviceName: target.serviceName,
               mode: body.mode,
               files: body.files,
-            })
+            }), body
           );
+        if (result.deduplicated) { sendJson(res, 200, result); return; }
           this.systemLogger.log({
             level: result.ok ? "INFO" : "WARN",
             source: "runtime",
@@ -1722,8 +1744,9 @@ export class DaemonServer {
               mode: body.mode,
               files: body.files,
               classes: body.classes,
-            })
+            }), body
           );
+        if (result.deduplicated) { sendJson(res, 200, result); return; }
           this.systemLogger.log({
             level: result.ok ? "INFO" : "WARN",
             source: "runtime",
@@ -1744,12 +1767,8 @@ export class DaemonServer {
       }
 
       if (method === "GET" && pathname === "/services/health") {
-        const projectRoot = reqUrl.searchParams.get("projectRoot");
-        const serviceName = reqUrl.searchParams.get("serviceName");
-        if (!projectRoot || !serviceName) {
-          sendJson(res, 400, { error: "projectRoot and serviceName are required" });
-          return;
-        }
+        const query = Object.fromEntries(reqUrl.searchParams);
+        const { projectRoot, serviceName } = await this.manager.resolveServiceRef({ ...query, serviceName: query.serviceName ?? "" });
         const result = await this.manager.checkHealth(projectRoot, serviceName);
         sendJson(res, 200, result);
         return;
@@ -1781,8 +1800,8 @@ export class DaemonServer {
         sendJson(res, 429, { error: err.message, code: err.code, queue: this.toPublicQueueSnapshot(err.snapshot) });
         return;
       }
-      if (err instanceof TaskQueueCancelledError) {
-        sendJson(res, 409, { error: err.message, code: err.code, taskId: err.taskId });
+      if (err instanceof Error && "code" in err && err.code === "QUEUE_CANCELLED") {
+        sendJson(res, 409, { ...operationReceipt(err), code: err.code, taskId: "taskId" in err ? err.taskId : undefined, error: err.message, state: "finished", outcome: "cancelled" });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -1790,17 +1809,18 @@ export class DaemonServer {
         method,
         path: pathname,
       });
-      sendJson(res, 500, { error: message });
+      if (err instanceof Error && "candidates" in err) sendJson(res, 409, { error: message, code: "AMBIGUOUS_TARGET", candidates: err.candidates });
+      else sendJson(res, 500, { ...(err instanceof Error && "opId" in err ? { ...operationReceipt(err), state: "finished", outcome: "failed" } : {}), error: message });
     }
   }
 
   private sendLaunchGroupError(res: http.ServerResponse, err: unknown): void {
     if (err instanceof LaunchGroupCycleError) {
-      sendJson(res, 400, { error: err.message, code: err.code, cycle: err.cyclePath });
+      sendJson(res, 400, { ...operationReceipt(err), error: err.message, code: err.code, cycle: err.cyclePath });
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
-    sendJson(res, 400, { error: message });
+    sendJson(res, 400, { ...operationReceipt(err), error: message });
   }
 
   private logServiceAction(

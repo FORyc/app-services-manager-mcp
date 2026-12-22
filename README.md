@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.8.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.10.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符；同时扫描 Python（`pyproject.toml` / `requirements.txt` / `manage.py`）与 Go（`go.mod` / `cmd/*` / 根 `main.go`）。
@@ -179,6 +179,12 @@
 - **Classpath DFS 依赖树排序与致命错误快速失败**：`FastCompiler` 按 Maven `dependency:tree` 深度优先顺序（对齐 IDEA / Maven 声明序）组织 `java -cp` / Manifest 类路径，避免类冲突；启动期命中致命异常（如 `ClassNotFoundException` / `NoSuchMethodError` / `UnsupportedClassVersionError` 等）立即快速失败并清理残留子进程。
 - **IDEA 临时配置与工具类误识别过滤**：扫描器精准过滤 IDEA 临时运行配置、纯工具类及非服务入口类，降低误识别与噪音。
 - **Windows 稳定性加固**：修复 Windows 下子进程清理、路径/编码处理与并发构建取消等边界问题，全平台桌面构建与运行更稳健。
+
+### 28. 服务就绪与操作追踪（v0.10.0）
+
+- 桌面端统一显示项目与服务标识，可从操作回执按 `opId` 跳转到对应日志。
+- 服务区分运行（Running）与就绪（Ready），检查监听端口的 PID 归属。启动组按成员有界等待就绪，超时后记录失败原因。
+- 操作失败摘要关联脱敏日志，支持按游标续读。四态任务队列支持安全取消，并对重复的变更请求去重。
 ---
 
 ## 核心特性
