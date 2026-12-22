@@ -36,30 +36,16 @@
 </head>
 <body>
   <div class="app-shell">
-    <nav class="activity-bar" id="activityBar" aria-label="活动栏">
-      <button type="button" class="activity-btn active" data-activity="services" title="服务 (Ctrl+1)" aria-label="服务">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1.5" fill="currentColor"/><rect x="3" y="11" width="18" height="5" rx="1.5" fill="currentColor" opacity="0.7"/><rect x="3" y="18" width="12" height="3" rx="1" fill="currentColor" opacity="0.45"/></svg>
-      </button>
-      <button type="button" class="activity-btn" data-activity="groups" title="启动组 (Ctrl+2)" aria-label="启动组">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="6" cy="6" r="2.2" fill="currentColor"/><circle cx="18" cy="6" r="2.2" fill="currentColor"/><circle cx="12" cy="18" r="2.2" fill="currentColor"/><path d="M8 7.5 L11 16 M16 7.5 L13 16" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
-      </button>
-      <button type="button" class="activity-btn" data-activity="logs" title="活动与日志 (Ctrl+3)" aria-label="活动与日志">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 5h14v14H5z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 9h8M8 12h8M8 15h5" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
-      </button>
-      <span class="activity-spacer"></span>
-      <button type="button" class="activity-btn" data-activity="settings" title="设置 (Ctrl+,)" aria-label="设置">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5v2.2M12 18.3v2.2M4.9 6.5l1.6 1.6M17.5 15.9l1.6 1.6M3.5 12h2.2M18.3 12h2.2M4.9 17.5l1.6-1.6M17.5 8.1l1.6-1.6" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
-      </button>
-    </nav>
+    <header class="titlebar">
+      <button id="titleHome" title="全部项目"><img src="/logo.png" width="18" height="18" alt="全部项目"></button>
+      <nav id="titleMenus" aria-label="应用菜单"></nav>
+      <button id="toggleSidebar" title="切换侧边栏 (Ctrl+B)">◧</button>
+      <span class="title-drag" data-tauri-drag-region><span id="titleContext"></span></span>
+      <button id="btnOpenMcp">MCP 接入</button>
+      <div id="windowControls" class="hidden"></div>
+    </header>
+    <div class="shell-body">
     <aside class="sidebar">
-      <div class="brand">
-        <img class="brand-logo" src="/logo.png" alt="App Services Manager MCP" />
-        <div>
-          <div class="brand-title">App Services Manager</div>
-          <div class="brand-sub">多语言本地服务 MCP</div>
-        </div>
-      </div>
-
       <div class="daemon-pill hidden" id="daemonPill" aria-hidden="true">
         <span class="dot dot-online" id="sseDot"></span>
         <span id="daemonPillText">Daemon · -- MB</span>
@@ -82,14 +68,14 @@
       </div>
 
       <div class="sidebar-footer">
-        <button class="sidebar-tool" id="btnOpenQueue" title="任务队列">
+        <button class="sidebar-tool" id="btnOpenQueue" title="任务队列"><svg width="14" height="14" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 4h11M6 10h11M6 16h11M2 4h1M2 10h1M2 16h1" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
           任务队列<span class="syslogs-err-badge hidden" id="queueBadge">0</span>
           <span class="tool-meta mono" id="queueSidebarCount">0/32</span>
         </button>
-        <button class="sidebar-tool" id="btnOpenSysLogs" title="系统日志">
+        <button class="sidebar-tool" id="btnOpenSysLogs" title="系统日志"><svg width="14" height="14" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 2h12v16H4zM7 6h6M7 10h6M7 14h4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
           系统日志<span class="syslogs-err-badge hidden" id="sysLogsErrBadge">0</span>
         </button>
-        <button class="sidebar-tool" id="btnOpenSettings" title="外观 / 插件 / 运行环境 / 版本 / 关闭行为">设置</button>
+        <button class="sidebar-tool" id="btnOpenSettings" title="外观 / 插件 / 运行环境 / 版本 / 关闭行为"><svg width="14" height="14" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14M7 3v4M13 8v4M8 13v4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>设置</button>
         <button class="sidebar-status" id="btnOpenVersion" title="查看版本与检查更新">
           <span class="dot dot-online" id="daemonOnlineDot"></span>
           <span class="mono" id="versionPillText">v0.5.0</span>
@@ -107,11 +93,16 @@
           <span class="view-subtitle mono" id="viewSubtitle"></span>
         </div>
         <div class="topbar-actions">
+          <select class="btn btn-xs hidden" id="projectBuildMenu" aria-label="项目构建">
+            <option value="">构建</option>
+            <option value="install">安装项目依赖</option>
+            <option value="build">全量编译项目</option>
+            <option value="incremental">增量编译</option>
+          </select>
           <button class="btn btn-xs btn-success hidden" id="btnStartGroup">按序启动</button>
           <button class="btn btn-xs btn-danger hidden" id="btnStopGroup">全部停止</button>
           <button class="btn btn-xs btn-success hidden" id="btnStartAll" data-action="start-all">全部启动</button>
           <button class="btn btn-xs btn-danger hidden" id="btnStopAll" data-action="stop-all">全部停止</button>
-          <button class="btn btn-primary btn-sm" id="btnOpenMcp">MCP 接入</button>
           <button class="btn btn-ghost" id="btnRefresh" title="刷新">刷新</button>
         </div>
       </header>
@@ -154,6 +145,7 @@
               <span class="count-badge" id="serviceCountBadge">0</span>
             </div>
           </div>
+          <div id="readinessBanner" hidden></div>
           <div id="servicesContainer" class="services-list"></div>
         </section>
 
@@ -281,7 +273,9 @@
         </div>
       </section>
 
-      <footer class="status-bar" id="statusBar">
+      </main>
+    </div>
+    <footer class="status-bar" id="statusBar">
         <button type="button" class="status-item" id="kpiQueueWrap" title="任务队列">
           <span class="status-k">队列</span><strong id="kpiQueue">0/32</strong>
         </button>
@@ -317,8 +311,6 @@
           环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
         </button>
       </footer>
-
-    </main>
   </div>
 
   <button class="hidden" id="btnOpenTheme" type="button" aria-hidden="true">外观</button>
@@ -369,15 +361,17 @@
     </div>
   </div>
 
-  <div class="modal-backdrop hidden" id="mcpModal">
-    <div class="modal">
+  <div class="settings-page hidden" id="mcpModal">
+    <div class="mcp-page-inner">
       <div class="modal-header">
         <h2>MCP 一键接入</h2>
-        <button class="btn btn-xs btn-ghost" id="btnCloseMcp">✕</button>
+        <button class="btn btn-xs btn-ghost" id="btnCloseMcp">返回服务</button>
       </div>
       <div class="modal-body">
-        <p class="queue-config-help">探测本机 Cursor 与 Claude Code 配置，写入前自动备份，并只合并 <span class="mono">app-services-manager</span> 条目，不覆盖其他 MCP 服务。JSON 损坏时不会覆盖原文件，可改为手动复制。</p>
-        <div class="mcp-clients" id="mcpClientsBox">正在探测 Cursor / Claude Code...</div>
+        <section class="mcp-client-card"><strong>MCP Server 连接状态</strong><button id="selfTest" class="btn btn-secondary">运行自检</button><output id="selfResult" aria-live="polite">未测试</output><div id="runtimeFields"></div></section>
+        <div class="mcp-clients" id="mcpClientsBox">正在探测客户端…</div>
+        <section class="mcp-client-card"><h3>通用配置片段</h3><select id="snippetFormat"><option>JSON</option><option>VS Code JSON</option><option>TOML</option><option>CLI 命令</option><option>绝对路径</option></select><div id="snippetFields"></div></section>
+        <section class="mcp-client-card"><h3>自定义配置文件</h3><input id="customName" aria-label="服务名称" value="app-services-manager"><select id="customFormat"><option value="auto">自动识别</option><option>json</option><option>toml</option></select><input id="customPath" aria-label="配置文件绝对路径" placeholder="配置文件绝对路径"><button id="customBrowse" class="btn">选择文件</button><button id="customWrite" class="btn">备份并写入</button><output id="customResult" aria-live="polite"></output></section>
       </div>
     </div>
   </div>

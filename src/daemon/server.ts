@@ -63,7 +63,8 @@ import {
   installMcpClient,
   probeMcpClients,
   testMcpClient,
-  type McpClientId,
+  isClient,
+  resolveServeCommand,
   type McpStdioServer,
 } from "../runtime/mcpClientConfig.js";
 import { LaunchGroupCycleError } from "../runtime/launchGroups.js";
@@ -71,7 +72,7 @@ import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
-export const DAEMON_VERSION = "0.8.0";
+export const DAEMON_VERSION = "0.9.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -182,7 +183,10 @@ export class DaemonServer {
   public readonly agentActivity = new AgentActivityBuffer();
 
   constructor(options: DaemonServerOptions = {}) {
-    this.host = options.host ?? DEFAULT_DAEMON_HOST;
+    if (options.host !== undefined && options.host !== DEFAULT_DAEMON_HOST) {
+      throw new Error("守护进程仅允许监听 127.0.0.1");
+    }
+    this.host = DEFAULT_DAEMON_HOST;
     this.requestedPort =
       options.port ??
       (getAppEnv("DAEMON_PORT")
@@ -762,12 +766,13 @@ export class DaemonServer {
         return;
       }
 
-      const queueCancelMatch = /^\/api\/queue\/([^/]+)\/cancel$/.exec(pathname);
-      if (method === "POST" && queueCancelMatch) {
+      const queueCancelMatch = method === "POST" ? /^\/api\/queue\/([^/]+)\/cancel$/.exec(pathname)
+        : method === "DELETE" ? /^\/api\/queue\/([^/]+)$/.exec(pathname) : null;
+      if (queueCancelMatch) {
         const taskId = decodeURIComponent(queueCancelMatch[1]);
         const cancelled = this.taskQueue.cancel(taskId);
         if (!cancelled) {
-          sendJson(res, 404, { error: `Queued task "${taskId}" not found or already running` });
+          sendJson(res, 404, { error: `Queued task "${taskId}" not found or no longer cancellable` });
           return;
         }
         this.systemLogger.info("daemon", "queue.cancel", `Cancelled queued task ${taskId}`, { taskId });
@@ -1082,6 +1087,30 @@ export class DaemonServer {
         if (handled) return;
       }
 
+      if (method === "POST" && (pathname === "/api/mcp/selftest" || pathname === "/api/mcp/clients/custom")) {
+        const allowed = ["127.0.0.1","localhost"].map(host => host + ":" + req.socket.localPort);
+        if (req.socket.localAddress !== "127.0.0.1" || req.socket.remoteAddress !== "127.0.0.1" ||
+            !allowed.includes(req.headers.host ?? "") || (req.headers.origin && !allowed.includes(req.headers.origin.replace(/^http:\/\//,"")))) {
+          sendJson(res, 403, { error: "仅允许本机控制台访问" });
+          return;
+        }
+      }
+      if (method === "POST" && pathname === "/api/mcp/selftest") {
+        const { selfTest } = await import("../mcp/clientConfig.js");
+        sendJson(res, 200, await selfTest(resolveServeCommand(this.mcpServeCommand), req.socket.localPort!));
+        return;
+      }
+      if (method === "POST" && pathname === "/api/mcp/clients/custom") {
+        const body = await readJsonBody<{configPath?: string; serverName?: string; format?: string}>(req);
+        const file = body.configPath;
+        const name = body.serverName ?? "app-services-manager";
+        if (typeof file !== "string" || !path.isAbsolute(file) || !/\.(toml|json)$/i.test(file) || typeof name !== "string" || !/^[\w-]+$/.test(name) || ["constructor","__proto__","prototype"].includes(name)) {
+          sendJson(res, 400, {error:"参数或配置格式无效"}); return;
+        }
+        const format = body.format === "toml" || body.format === "json" ? body.format : file.toLowerCase().endsWith(".toml") ? "toml" : "json";
+        const result = await installMcpClient(path.basename(file) === "mcp.json" && path.basename(path.dirname(file)) === ".vscode" ? "vscode" : "cursor", {configPath:file, serverName:name, format, serveCommand:this.mcpServeCommand});
+        sendJson(res, 200, {result}); return;
+      }
       // Cursor / Claude Code MCP one-click install (probe, backup, incremental merge)
       if (method === "GET" && pathname === "/api/mcp/clients") {
         const snapshot = await probeMcpClients({
@@ -1094,9 +1123,9 @@ export class DaemonServer {
 
       if (method === "POST" && pathname === "/api/mcp/clients/install") {
         const body = await readJsonBody<{ client?: string }>(req);
-        const client = body.client === "cursor" || body.client === "claude-code" ? (body.client as McpClientId) : null;
+        const client = isClient(body.client) ? body.client : null;
         if (!client) {
-          sendJson(res, 400, { error: "client 必须是 cursor 或 claude-code" });
+          sendJson(res, 400, { error: "不支持的 MCP 客户端" });
           return;
         }
         try {
@@ -1126,9 +1155,9 @@ export class DaemonServer {
 
       if (method === "GET" && pathname === "/api/mcp/clients/test") {
         const raw = reqUrl.searchParams.get("client");
-        const client = raw === "cursor" || raw === "claude-code" ? (raw as McpClientId) : null;
+        const client = isClient(raw) ? raw : null;
         if (!client) {
-          sendJson(res, 400, { error: "client 必须是 cursor 或 claude-code" });
+          sendJson(res, 400, { error: "不支持的 MCP 客户端" });
           return;
         }
         const result = await testMcpClient(client, {
@@ -1267,7 +1296,35 @@ export class DaemonServer {
         return;
       }
 
-      if (method === "GET" && pathname === "/services") {
+      const buildRoute = /^\/api\/(projects|services)\/(install|build)$/.exec(pathname);
+      if (method === "POST" && buildRoute) {
+        const { z } = await import("zod");
+        const parsed = z.object({
+          projectRoot: z.string().min(1).optional(), projectName: z.string().min(1).optional(),
+          serviceId: z.string().min(1).optional(), serviceName: z.string().min(1).optional(),
+          mode: z.enum(["full", "incremental"]).optional(), clean: z.boolean().optional(), skipTests: z.boolean().optional(),
+        }).safeParse(await readJsonBody(req));
+        if (!parsed.success) { sendJson(res, 400, { error: "安装或构建参数无效" }); return; }
+        const body = parsed.data;
+        const project = body.projectRoot ?? body.projectName;
+        const kind = buildRoute[2] === "install" ? "install" : body.mode === "incremental" ? "incremental_build" : "full_build";
+        const roots = this.manager.getRegisteredProjects();
+        const requested = project ? this.manager.resolveProjectRef(project) : undefined;
+        if (requested && !roots.includes(requested)) { sendJson(res, 404, { error: "项目未导入" }); return; }
+        const ref = buildRoute[1] === "services" ? await this.manager.resolveServiceRef({
+          projectRoot: requested, serviceName: body.serviceId ?? body.serviceName ?? "",
+        }) : undefined;
+        const projectRoot = ref?.projectRoot ?? requested ?? (roots.length === 1 ? roots[0] : undefined);
+        if (!projectRoot) { sendJson(res, 400, { error: "请选择一个项目" }); return; }
+        const result = await this.taskQueue.enqueue({
+          kind, projectRoot, projectName: this.manager.getProjectName(projectRoot), serviceName: ref?.serviceName ?? "@project",
+          serviceId: ref?.serviceId, source: this.detectRequestSource(req),
+        }, signal => this.manager.runBuild(projectRoot, ref?.serviceName, kind, body, signal));
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && (pathname === "/services" || pathname === "/api/services")) {
         const projectRoot = reqUrl.searchParams.get("projectRoot") || undefined;
         const services = await this.manager.listServices(projectRoot);
         sendJson(res, 200, { services });

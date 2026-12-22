@@ -1,0 +1,204 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { createInterface } from "node:readline";
+import type { spawn } from "node:child_process";
+import type { DiscoveredService, ServiceRuntimeInfo } from "../types.js";
+import type { EffectiveServiceEnv } from "./envManager.js";
+import { killProcessTree } from "./processTree.js";
+
+const spawnCommand: typeof spawn = createRequire(import.meta.url)("cross-spawn");
+export type BuildAction = "install" | "full_build" | "incremental_build";
+export interface BuildRequest {
+  projectRoot?: string;
+  projectName?: string;
+  serviceName?: string;
+  serviceId?: string;
+  mode?: "full" | "incremental";
+  clean?: boolean;
+  skipTests?: boolean;
+}
+export const buildLabels = { install: "安装", full_build: "全量编译", incremental_build: "增量编译" };
+
+async function exists(file: string, directory = false) {
+  const stat = await fs.stat(file).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT" && err.code !== "ENOTDIR") throw err;
+    return undefined;
+  });
+  return directory ? !!stat?.isDirectory() : !!stat?.isFile();
+}
+
+async function manifest(dir: string) {
+  const file = path.join(dir, "package.json");
+  return await exists(file) ? JSON.parse(await fs.readFile(file, "utf8")) : {};
+}
+
+async function nodeWorkspace(service: DiscoveredService) {
+  for (const dir of ancestors(service)) {
+    if (await exists(path.join(dir, "pnpm-workspace.yaml")) || (await manifest(dir)).workspaces) return dir;
+  }
+  return service.moduleDir;
+}
+
+function* ancestors(service: DiscoveredService) {
+  let dir = service.moduleDir;
+  while (true) {
+    yield dir;
+    if (dir === service.projectRoot || path.dirname(dir) === dir || path.relative(service.projectRoot, dir).startsWith("..")) return;
+    dir = path.dirname(dir);
+  }
+}
+
+export async function inspectReadiness(service: DiscoveredService) {
+  const local = (name: string, directory = false) => exists(path.join(service.moduleDir, name), directory);
+  let missingDependencies = false;
+  let needsBuild = false;
+  let hasNodeModules: boolean | undefined;
+  if (service.kind === "frontend") {
+    const pkg = await manifest(service.moduleDir);
+    hasNodeModules = await local("node_modules", true)
+      || await exists(path.join(await nodeWorkspace(service), "node_modules"), true);
+    missingDependencies = !hasNodeModules && !!(Object.keys(pkg.dependencies ?? {}).length || Object.keys(pkg.devDependencies ?? {}).length);
+  } else if (service.kind === "go") {
+    missingDependencies = await local("go.mod") && !await local("go.sum");
+  } else if (service.kind === "python") {
+    missingDependencies = service.pythonRuntime !== "system" && service.pythonRuntime !== "poetry"
+      && (await local("requirements.txt") || await local("pyproject.toml"))
+      && !await local(".venv", true) && !await local("venv", true);
+  } else if (service.buildTool === "maven" || service.buildTool === "gradle") {
+    const maven = service.buildTool === "maven";
+    const classes = maven ? "target/classes" : "build/classes";
+    needsBuild = !await local(classes, true);
+    if (!needsBuild && service.mainClass) {
+      const file = service.mainClass.replaceAll(".", "/") + ".class";
+      const dirs = maven ? [classes] : ["java", "kotlin", "groovy", "scala"].map(lang => classes + "/" + lang + "/main");
+      needsBuild = !(await Promise.all(dirs.map(dir => local(path.join(dir, file))))).some(Boolean);
+    }
+  }
+  const readinessIssues: NonNullable<ServiceRuntimeInfo["readinessIssues"]> = [];
+  if (missingDependencies) readinessIssues.push({ code: "missing_dependencies", label: "缺少依赖", action: "install" });
+  if (needsBuild) readinessIssues.push({ code: "needs_build", label: "未编译", action: "full_build" });
+  return { missingDependencies, needsBuild, readinessIssues, hasNodeModules };
+}
+
+export function readinessCounts(services: Array<{ missingDependencies?: boolean; needsBuild?: boolean }>) {
+  return {
+    unreadyCount: services.filter(s => s.missingDependencies || s.needsBuild).length,
+    missingDepsCount: services.filter(s => s.missingDependencies).length,
+    unbuiltCount: services.filter(s => s.needsBuild).length,
+  };
+}
+
+async function packageManager(service: DiscoveredService) {
+  for (const dir of ancestors(service)) {
+    const declared = (await manifest(dir)).packageManager?.split("@")[0];
+    if (["pnpm", "yarn", "bun", "npm"].includes(declared)) return declared as string;
+    for (const [file, pm] of [["pnpm-lock.yaml", "pnpm"], ["yarn.lock", "yarn"], ["bun.lockb", "bun"], ["bun.lock", "bun"], ["package-lock.json", "npm"]]) {
+      if (await exists(path.join(dir, file))) return pm;
+    }
+  }
+  return "npm";
+}
+
+export interface BuildCommand { bin: string; args: string[]; cwd: string }
+
+export async function resolveBuildCommands(service: DiscoveredService, action: BuildAction, project: boolean,
+  options: BuildRequest = {}, effective?: EffectiveServiceEnv): Promise<BuildCommand[]> {
+  let cwd = service.moduleDir;
+  const cmd = (bin: string, ...args: string[]) => ({ bin, args, cwd });
+  const local = (name: string) => exists(path.join(cwd, name));
+  const install = action === "install";
+  const incremental = action === "incremental_build";
+  const win = process.platform === "win32";
+  if (service.kind === "frontend") {
+    if (incremental) return [];
+    if (project) {
+      const workspace = await nodeWorkspace(service);
+      if (install || (await manifest(workspace)).scripts?.build) cwd = workspace;
+    }
+    if (!install && !(await manifest(cwd)).scripts?.build) return [];
+    const pm = await packageManager(service);
+    return [install ? cmd(pm, "install") : cmd(pm, "run", "build")];
+  }
+  if (service.kind === "go") {
+    if (incremental) return [];
+    return [install ? cmd(effective?.goBin ?? "go", "mod", "download") : cmd(effective?.goBin ?? "go", "build", "./...")];
+  }
+  if (service.kind === "python") {
+    if (!install) return [];
+    if (await local("uv.lock")) return [cmd(effective?.uvBin ?? "uv", "sync")];
+    const env = effective?.env ?? process.env;
+    if (effective?.uvBin || (await Promise.all((env.PATH ?? "").split(path.delimiter).filter(Boolean)
+      .map(dir => exists(path.join(dir, win ? "uv.exe" : "uv"))))).some(Boolean)) return [cmd(effective?.uvBin ?? "uv", "sync")];
+    if (await local("poetry.lock")) return [cmd(effective?.poetryBin ?? "poetry", "install")];
+    const pipArgs = await local("requirements.txt") ? ["-r", "requirements.txt"] : ["-e", "."];
+    const python = effective?.pythonBin ?? (win ? "python" : "python3");
+    for (const dir of [".venv", "venv"]) {
+      const bin = path.join(cwd, dir, win ? "Scripts/python.exe" : "bin/python");
+      if (await exists(bin)) return [cmd(bin, "-m", "pip", "install", ...pipArgs)];
+    }
+    if (service.pythonRuntime === "venv") {
+      return [cmd(python, "-m", "venv", ".venv"), cmd(path.join(cwd, ".venv", win ? "Scripts/python.exe" : "bin/python"), "-m", "pip", "install", ...pipArgs)];
+    }
+    return [cmd(python, "-m", "pip", "install", ...pipArgs)];
+  }
+  const maven = service.buildTool === "maven";
+  if (!maven && service.buildTool !== "gradle") return [];
+  const args: string[] = [];
+  if (maven) {
+    for (const parent of ancestors(service)) {
+      if (parent === cwd) continue;
+      const pom = path.join(parent, "pom.xml");
+      if (!await exists(pom)) continue;
+      const modules = (await fs.readFile(pom, "utf8")).replace(/<!--[\s\S]*?-->/g, "").matchAll(/<module>\s*([^<]+?)\s*<\/module>/g);
+      if (Array.from(modules).some(m => path.resolve(parent, m[1]) === cwd)) cwd = parent;
+    }
+    if (!project && cwd !== service.moduleDir) {
+      args.push("-pl", path.relative(cwd, service.moduleDir).split(path.sep).join("/"));
+      if (!incremental) args.push("-am");
+    }
+    if (effective?.mavenSettingsPath) args.push("-s", effective.mavenSettingsPath);
+    if (effective?.mavenLocalRepo) args.push("-Dmaven.repo.local=" + effective.mavenLocalRepo);
+  } else {
+    for (const parent of ancestors(service)) {
+      if (await exists(path.join(parent, "settings.gradle")) || await exists(path.join(parent, "settings.gradle.kts"))) {
+        if (project) cwd = parent;
+        break;
+      }
+    }
+  }
+  if (!incremental && options.clean !== false) args.push("clean");
+  args.push(maven ? incremental ? "compile" : "install" : incremental ? "classes" : "build");
+  if (options.skipTests !== false) args.push(...(maven ? ["-DskipTests"] : ["-x", "test"]));
+  const override = maven ? effective?.mavenBin : effective?.gradleBin;
+  const wrapper = maven ? win ? "mvnw.cmd" : "mvnw" : win ? "gradlew.bat" : "gradlew";
+  for (const dir of ancestors(service)) {
+    const file = path.join(dir, wrapper);
+    if (await exists(file)) return [cmd(maven ? override ?? file : file, ...args)];
+  }
+  return [cmd(override ?? (maven ? "mvn" : "gradle"), ...args)];
+}
+
+export async function executeBuildCommand(command: BuildCommand, env: NodeJS.ProcessEnv, signal: AbortSignal,
+  log: (line: string, stream: "stdout" | "stderr") => void) {
+  signal.throwIfAborted();
+  const child = spawnCommand(command.bin, command.args, { cwd: command.cwd, env, windowsHide: true,
+    detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+  let killing: Promise<boolean> | undefined;
+  const cancel = () => { if (child.pid) killing = killProcessTree(child.pid); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (const stream of ["stdout", "stderr"] as const) {
+      createInterface({ input: child[stream]!, crlfDelay: Infinity }).on("line", line => log(line, stream));
+    }
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    await killing;
+    signal.throwIfAborted();
+    if (code !== 0) throw new Error(command.bin + " 退出码 " + code);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}

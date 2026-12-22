@@ -39,6 +39,7 @@ import { ProjectIndexStore } from "../discovery/projectIndex.js";
 import { scanProjectBundleDeduped } from "../discovery/scanCoordinator.js";
 import { MiddlewareProbeCache, toMiddlewareWarnings } from "./middlewareProbe.js";
 import type { PluginManager } from "../plugins/pluginManager.js";
+import { buildLabels, executeBuildCommand, inspectReadiness, readinessCounts, resolveBuildCommands, type BuildAction, type BuildRequest } from "./projectBuilder.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
 import { EnvManager, type EffectiveServiceEnv } from "./envManager.js";
@@ -130,7 +131,7 @@ interface ManagedInstance {
 }
 
 export interface ServiceManagerCallbacks {
-  onStatusChange?: (info: {
+  onStatusChange?: (info: Pick<ServiceRuntimeInfo, "needsBuild" | "missingDependencies" | "readinessIssues"> & {
     projectRoot: string;
     projectName?: string;
     serviceName: string;
@@ -188,6 +189,7 @@ export function buildMavenUpstreamArgs(
 export class ServiceManager {
   private readonly registeredProjects = new Set<string>();
   private readonly instances = new Map<string, ManagedInstance>();
+  private readonly projectLogs = new Map<string, RingLogBuffer>();
   private readonly discoveryCache = new Map<string, DiscoveredService[]>();
   private readonly scanInflight = new Map<string, Promise<DiscoveredService[]>>();
   private readonly projectIndex: ProjectIndexStore;
@@ -334,6 +336,7 @@ export class ServiceManager {
         projectName: this.getProjectName(resolved),
         name: this.getProjectName(resolved),
         addedAt: new Date().toISOString(),
+        ...readinessCounts(services),
         totalServices: services.length,
         running: 0,
         starting: 0,
@@ -381,6 +384,7 @@ export class ServiceManager {
     }
 
     const existed = this.registeredProjects.delete(resolved);
+    this.projectLogs.delete(resolved);
     this.discoveryCache.delete(resolved);
     await this.projectIndex.remove(resolved);
     this.middlewareProbe.clear(resolved);
@@ -522,22 +526,22 @@ export class ServiceManager {
     return toMiddlewareWarnings(snap.items);
   }
 
-  private createLogBuffer(inst: ManagedInstance): RingLogBuffer {
+  private createLogBuffer(service: Pick<DiscoveredService, "projectRoot" | "name">): RingLogBuffer {
     return new RingLogBuffer(2000, (entry) => {
-      const projectName = this.getProjectName(inst.service.projectRoot);
-      this.logStore?.append(projectName, inst.service.name, entry);
+      const projectName = this.getProjectName(service.projectRoot);
+      this.logStore?.append(projectName, service.name, entry);
       this.callbacks.onLogEntry?.({
-        projectRoot: inst.service.projectRoot,
+        projectRoot: service.projectRoot,
         projectName,
-        serviceName: inst.service.name,
-        serviceId: `${projectName}/${inst.service.name}`,
+        serviceName: service.name,
+        serviceId: `${projectName}/${service.name}`,
         entry,
       });
     });
   }
 
   private logs(inst: ManagedInstance): RingLogBuffer {
-    if (!inst.logBuffer) inst.logBuffer = this.createLogBuffer(inst);
+    if (!inst.logBuffer) inst.logBuffer = this.createLogBuffer(inst.service);
     return inst.logBuffer;
   }
 
@@ -756,6 +760,7 @@ export class ServiceManager {
         projectName,
         name: projectName,
         addedAt: meta?.addedAt ?? new Date().toISOString(),
+        ...readinessCounts(services),
         totalServices: services.length,
         running: services.filter((s) => s.status === "running").length,
         starting: services.filter((s) => s.status === "starting").length,
@@ -917,8 +922,16 @@ export class ServiceManager {
         : undefined;
 
     const identityProjectName = this.getProjectName(service.projectRoot);
+    const readiness = await inspectReadiness(service);
+    if (readiness.readinessIssues.length) {
+      const env = await this.envManager?.resolveEffectiveEnv(service);
+      for (const issue of readiness.readinessIssues) {
+        const commands = await resolveBuildCommands(service, issue.action, false, {}, env);
+        issue.commandPreview = commands.map(cmd => [cmd.bin,...cmd.args].join(" ")).join(" && ");
+      }
+    }
     const envWarnings: string[] = [];
-    if (service.kind === "frontend" && service.hasNodeModules === false) {
+    if (service.kind === "frontend" && readiness.missingDependencies) {
       envWarnings.push("缺少 node_modules");
     }
     const storedOverride = await this.overrideStore.get(service.projectRoot, service.name);
@@ -968,7 +981,7 @@ export class ServiceManager {
       scripts: service.scripts,
       defaultScript: service.defaultScript,
       activeScript: service.kind === "frontend" ? (inst.activeProfile ?? service.defaultScript) : undefined,
-      hasNodeModules: service.hasNodeModules,
+      ...readiness,
       requiredJavaVersion: service.requiredJavaVersion,
       requiredNodeVersion: service.requiredNodeVersion,
       pythonFramework: service.pythonFramework,
@@ -1020,6 +1033,72 @@ export class ServiceManager {
     }
 
     return this.attachProjectIdentity(results);
+  }
+
+  public async runBuild(projectRoot: string, serviceName: string | undefined, action: BuildAction, options: BuildRequest, signal: AbortSignal) {
+    const targets = serviceName ? [await this.resolveService(projectRoot, serviceName)] : await this.loadDiscovered(projectRoot);
+    if (!targets.length) throw new Error("项目中没有可操作的服务");
+    const logName = serviceName ?? "@project";
+    let buffer = serviceName ? this.logs(this.getOrCreateInstance(targets[0])) : this.projectLogs.get(projectRoot);
+    if (!buffer) {
+      buffer = this.createLogBuffer({ projectRoot, name: logName });
+      this.projectLogs.set(projectRoot, buffer);
+    }
+    const log = (line: string, stream: "stdout" | "stderr" = "stdout") => buffer.push(`[${buildLabels[action]}] ${line}`, stream);
+    const completed = new Set<string>();
+    let message = "已完成";
+    try {
+      for (const service of targets) {
+        signal.throwIfAborted();
+        const env = await this.envManager?.resolveEffectiveEnv(service);
+        if (action === "incremental_build" && service.buildTool === "maven" && (serviceName || service.modulePath === ".")) {
+          const plan = await this.fastCompiler.planIncrementalJavac(service.moduleDir, env?.javaHome, env?.mavenSettingsPath, env?.mavenLocalRepo);
+          if (plan.changedFiles) {
+            if (!plan.changedFiles.length) {
+              log(service.name + " 没有修改的 Java 文件");
+              continue;
+            }
+            try {
+              log(plan.bin + " " + plan.args.join(" "));
+              await executeBuildCommand({ cwd: service.moduleDir, bin: plan.bin, args: plan.args }, env?.env ?? process.env, signal, log);
+              continue;
+            } catch (error) {
+              signal.throwIfAborted();
+              log("快速编译失败，改用 Maven：" + String(error), "stderr");
+            }
+          }
+        }
+        const commands = await resolveBuildCommands(service, action, !serviceName, options, env);
+        if (!commands.length) {
+          message = service.kind === "frontend" && action === "full_build" ? "无 build 脚本，已跳过" : "当前技术栈不支持此操作，已跳过";
+          log(service.name + " " + message);
+        }
+        for (const command of commands) {
+          const key = JSON.stringify(command);
+          if (completed.has(key)) continue;
+          log(command.bin + " " + command.args.join(" "));
+          await executeBuildCommand(command, env?.env ?? process.env, signal, log);
+          completed.add(key);
+        }
+      }
+      signal.throwIfAborted();
+      if (completed.size) message = "已完成";
+      log(message);
+      return { projectRoot, serviceName: logName, message };
+    } catch (error) {
+      log(String(error), "stderr");
+      throw error;
+    } finally {
+      this.emitProjects();
+      for (const service of targets) {
+        const info = await this.buildRuntimeInfo(service);
+        this.callbacks.onStatusChange?.({
+          projectRoot, projectName: info.projectName, serviceId: info.serviceId, serviceName: service.name, status: info.status,
+          pid: info.pid, port: info.port, needsBuild: info.needsBuild, missingDependencies: info.missingDependencies,
+          readinessIssues: info.readinessIssues,
+        });
+      }
+    }
   }
 
   private async resolveMavenExecutable(projectRoot: string, moduleDir: string, overrideBin?: string): Promise<string> {
@@ -1618,6 +1697,14 @@ export class ServiceManager {
 
     const onLine = (line: string) => {
       if (settled) return;
+      if (inst.child === child && /APPLICATION FAILED TO START|Application run failed|Web server failed to start|Port .* was already in use|java\.lang\.(?:NoSuchMethodError|ClassNotFoundException):/i.test(line)) {
+        inst.status = "failed";
+        inst.lastError = line.trim();
+        this.emitStatus(inst);
+        finishReady(false, inst.lastError);
+        if (child.pid) void killProcessTree(child.pid);
+        return;
+      }
       const customMatched = service.readiness?.logPattern ? readyPattern.test(line) : false;
       const adapterMatch = !service.readiness?.logPattern
         ? this.languageRegistry.detectReadiness(service, line)
@@ -1907,6 +1994,12 @@ export class ServiceManager {
   public async getLogs(
     options: LogQueryOptions & { errorsOnly?: boolean }
   ): Promise<LogQueryResult & { fileStats?: LogFileStats }> {
+    if (options.serviceName === "@project") {
+      const projectRoot = this.resolveProjectRef(options.projectRoot);
+      const projectName = this.getProjectName(projectRoot);
+      const entries = this.projectLogs.get(projectRoot)?.query(options) ?? { totalBuffered: 0, matchedCount: 0, entries: [] };
+      return { projectRoot, projectName, serviceName: "@project", serviceId: projectName + "/@project", ...entries };
+    }
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const inst = this.getOrCreateInstance(service);
     const res = inst.logBuffer
@@ -2076,6 +2169,9 @@ export class ServiceManager {
 
     const healthProjectName = this.getProjectName(service.projectRoot);
     return {
+      missingDependencies: runtime.missingDependencies,
+      needsBuild: runtime.needsBuild,
+      readinessIssues: runtime.readinessIssues,
       serviceName: service.name,
       projectName: healthProjectName,
       serviceId: `${healthProjectName}/${service.name}`,

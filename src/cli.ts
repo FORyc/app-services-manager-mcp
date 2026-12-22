@@ -160,7 +160,7 @@ function spawnDetached(bin: string, args: string[], onError: () => void): void {
     const child = spawn(bin, args, {
       detached: true,
       stdio: "ignore",
-      windowsHide: false,
+      windowsHide: true,
     });
     child.once("error", onError);
     child.unref();

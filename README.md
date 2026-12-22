@@ -162,6 +162,23 @@
 - **按需探测、绝不后台轮询**：仅在 `GET /api/middleware`（`?projectRoot=`、`?refresh=1`）、MCP `check_middleware_status`、启动服务/启动组前探测。原生 `net.createConnection` TCP，单端口超时 ≤300ms、并发限流；Nacos 可选附加 HTTP `/nacos/v1/console/health/readiness`。结果内存缓存 8 秒。Daemon **不新增**任何定时轮询器。
 - **启动前轻提醒、不硬阻断**：`start_service` / `start_launch_group`（HTTP 与 MCP）在有未启动本机依赖时仍正常启动，并返回 `middlewareWarnings`。
 - **桌面端超轻量 UI**：不加一级导航、不加新弹窗。底部 24px 状态栏在「队列」旁显示「中间件 2/3」（无依赖时隐藏）；存在未启动项时琥珀色「⚠ 中间件 1/3」，点击向上弹出 320×300 Popover。服务行仅在缺依赖时显示「缺 MySQL」/「缺 N 项依赖」微徽标。概览 Tab 并排胶囊 + 刷新。启动成功且有警告时右下角 6 秒琥珀色 Toast，带「查看依赖」。
+
+### 24. 全技术栈「从 0 到运行」一键安装依赖与全量编译（v0.9.0）
+- **就绪状态自动检测**：导入项目后按技术栈自动识别就绪状态（Java Maven/Gradle 的本地仓库/编译产物、前端 Node.js 的 `node_modules`、Python 的 `.venv`/uv/poetry、Go 的 `go.mod`），发现未安装依赖或未编译时在顶部呈现轻量化就绪横幅与单服务快捷操作胶囊，支持「一键安装并编译」「安装项目依赖」「全量编译项目」。
+- **任务队列与实时日志流**：新增 `install_dependencies`、`build_project`、`build_service` 三个 MCP 工具与对应 Daemon HTTP 接口，所有安装/构建任务均受任务队列并发控制并支持随时取消（`cancel_queued_task` / 取消按钮），输出实时汇聚至底部日志抽屉并展示完成/失败状态徽标。
+
+### 25. Tauri 桌面端 38px 一体化自定义标题栏与单一 220px 侧边栏（v0.9.0）
+- **无边框自定义标题栏**：移除传统系统标题栏与多余菜单占位，重构为 38px 一体化自定义标题栏（拖拽区、项目上下文、主题/MCP/设置/日志快捷入口及窗口最小化/最大化/关闭控制），兼顾 macOS / Windows / Linux 视觉一致与 4 套主题皮肤适配。
+- **单一 220px 可折叠侧边栏**：移除左侧 48px 二级图标导航栏，收口为单一 220px 项目与服务侧边栏，显著扩大服务主视图与日志区域。
+
+### 26. 整页通用 MCP 接入中心与真实 stdio 握手自检（v0.9.0）
+- **7 大主流客户端 + 通用字段 + 自定义无损合并**：统一支持 Cursor、Claude Code、Claude Desktop、Codex CLI（TOML）、VS Code、Windsurf、Cline 的探测、自动备份与增量无损写入，同时提供 Pi / 通用客户端独立字段一键复制，以及任意路径 JSON/TOML 配置文件的无损合并写入（`POST /api/mcp/clients/custom`）。
+- **真实 stdio 握手自检**：通过 `POST /api/mcp/selftest` 实际拉起 MCP `stdio` 子进程完成协议握手与 `tools/list` 校验，直观反馈握手耗时与暴露工具清单。
+
+### 27. Java Classpath 依赖树排序、精准服务发现与 Windows 稳定性加固（v0.9.0）
+- **Classpath DFS 依赖树排序与致命错误快速失败**：`FastCompiler` 按 Maven `dependency:tree` 深度优先顺序（对齐 IDEA / Maven 声明序）组织 `java -cp` / Manifest 类路径，避免类冲突；启动期命中致命异常（如 `ClassNotFoundException` / `NoSuchMethodError` / `UnsupportedClassVersionError` 等）立即快速失败并清理残留子进程。
+- **IDEA 临时配置与工具类误识别过滤**：扫描器精准过滤 IDEA 临时运行配置、纯工具类及非服务入口类，降低误识别与噪音。
+- **Windows 稳定性加固**：修复 Windows 下子进程清理、路径/编码处理与并发构建取消等边界问题，全平台桌面构建与运行更稳健。
 ---
 
 ## 核心特性
@@ -212,7 +229,7 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 
 ---
 
-## 暴露的 16 个 MCP 工具
+## 暴露的 19 个 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -232,6 +249,9 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `start_launch_group` | 按拓扑序启动一组服务；环检测失败返回环路路径；上游失败则短路下游。本机中间件未启动时不阻断，附加 `middlewareWarnings` |
 | `stop_launch_group` | 按逆序停止一组受管服务（拒绝杀外部进程） |
 | `check_middleware_status` | 按需探测本机中间件在线状态（可选 `projectRoot` / `refresh`），返回清单、端口、来源文件与汇总；8 秒缓存，无后台轮询 |
+| `install_dependencies` | 按项目或服务自动安装依赖（Java Maven/Gradle、Node.js npm/pnpm/yarn/bun、Python uv/pip/poetry、Go），接入任务队列与实时日志流 |
+| `build_project` | 对指定项目执行全量编译/构建，接入任务队列、支持取消并实时输出构建日志 |
+| `build_service` | 对指定服务执行全量编译/构建，接入任务队列、支持取消并实时输出构建日志 |
 
 ---
 

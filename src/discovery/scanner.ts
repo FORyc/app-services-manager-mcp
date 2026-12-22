@@ -240,8 +240,9 @@ function ideaConfigMatchesCandidate(
 }
 
 async function ideaMainClassFileExists(
-  candidate: CandidateModule,
-  mainClass: string
+  candidate: Pick<CandidateModule, "moduleDir">,
+  mainClass: string,
+  requireSpring = false
 ): Promise<boolean> {
   const rel = mainClass.replace(/\./g, path.sep);
   for (const src of [
@@ -249,8 +250,10 @@ async function ideaMainClassFileExists(
     path.join("src", "main", "kotlin"),
   ]) {
     for (const ext of [".java", ".kt"]) {
-      if (await fileExists(path.join(candidate.moduleDir, src, `${rel}${ext}`))) {
-        return true;
+      const source = path.join(candidate.moduleDir, src, `${rel}${ext}`);
+      if (await fileExists(source)) {
+        if (!requireSpring) return true;
+        if (/@SpringBootApplication\b|\bSpringApplication\s*\.\s*run\s*\(/.test(await fs.readFile(source, "utf8"))) return true;
       }
     }
   }
@@ -268,13 +271,14 @@ async function pickIdeaMainClassForModule(
 ): Promise<string | undefined> {
   for (const cfg of ideaConfigs) {
     if (!cfg.mainClass) continue;
-    if (ideaConfigMatchesCandidate(cfg, candidate, projectRoot)) {
+    if (ideaConfigMatchesCandidate(cfg, candidate, projectRoot) &&
+        (cfg.type !== "Application" || await ideaMainClassFileExists(candidate, cfg.mainClass, true))) {
       return cfg.mainClass;
     }
   }
   for (const cfg of ideaConfigs) {
     if (!cfg.mainClass) continue;
-    if (await ideaMainClassFileExists(candidate, cfg.mainClass)) {
+    if (await ideaMainClassFileExists(candidate, cfg.mainClass, cfg.type === "Application")) {
       return cfg.mainClass;
     }
   }
@@ -576,6 +580,7 @@ export async function discoverJavaServices(projectRootInput: string): Promise<Di
     for (const cfg of ideaConfigs) {
       const matched = matchIdeaToService(cfg);
       if (!matched) continue;
+      if (cfg.type === "Application" && (!cfg.mainClass || !await ideaMainClassFileExists(matched, cfg.mainClass, true))) continue;
 
       if (!claimedBaseServices.has(matched)) {
         claimedBaseServices.add(matched);

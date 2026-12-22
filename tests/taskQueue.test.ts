@@ -56,6 +56,17 @@ afterEach(async () => {
 });
 
 describe("TaskQueue unit", () => {
+  it.each(["install", "full_build", "incremental_build"] as const)("取消运行中的 %s 并保留目标信息", async (kind) => {
+    const queue = new TaskQueue();
+    const target = { kind, projectRoot: ".", projectName: "项目", serviceName: "服务", serviceId: "web" };
+    const work = queue.enqueue(target, signal => new Promise<void>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }));
+    queue.cancel(queue.snapshot().running[0]!.id);
+    await expect(work).rejects.toBeInstanceOf(TaskQueueCancelledError);
+    expect(queue.snapshot().recent[0]).toMatchObject({ ...target, status: "cancelled", durationMs: expect.any(Number) });
+  });
+
   it("clamps concurrency and queue size to supported ranges", () => {
     expect(clampQueueConcurrency(undefined)).toBe(DEFAULT_QUEUE_CONCURRENCY);
     expect(clampQueueConcurrency(0)).toBe(1);

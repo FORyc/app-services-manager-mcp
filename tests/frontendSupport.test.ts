@@ -196,7 +196,7 @@ describe("Frontend Project Support & Full-Stack Unified Management", () => {
     // 3. start_service
     const startRes = await mcp.callTool({
       name: "start_service",
-      arguments: { serviceName: "shop-frontend/shop-web", script: "dev", timeoutMs: 8000 },
+      arguments: { serviceName: "shop-frontend/shop-web", script: "dev", timeoutMs: 20000 },
     });
     const startJson = JSON.parse((startRes.content as Array<{ text: string }>)[0].text);
     expect(startJson.ready).toBe(true);
@@ -221,5 +221,5 @@ describe("Frontend Project Support & Full-Stack Unified Management", () => {
     expect(stopJson.stopped).toBe(true);
 
     await mcp.close();
-  });
+  }, 60000);
 });

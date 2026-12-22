@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawnManagedProcess, killProcessTree } from "../runtime/processTree.js";
 import type { EnvManager } from "../runtime/envManager.js";
 import { sanitizeRuntimeClasspath, splitClasspath } from "./directJavaLaunch.js";
 import type {
@@ -44,23 +44,17 @@ function defaultCommandRunner(
     const useShell =
       process.platform === "win32" &&
       (command.endsWith(".cmd") || command.endsWith(".bat") || command === "mvn" || command === "mvnd" || command === "gradle");
-    const child = spawn(command, args, {
+    const child = spawnManagedProcess(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       shell: useShell,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
     });
 
     let stdout = "";
     let stderr = "";
     const timeoutMs = options.timeoutMs ?? 180000;
     const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      if (child.pid) void killProcessTree(child.pid);
       reject(new Error(`Command "${command} ${args.join(" ")}" timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     timer.unref?.();
@@ -308,9 +302,9 @@ export class FastCompiler {
   ): Promise<{ mtimeMs: number; hash: string } | null> {
     const rawPomFingerprint = await this.readPomFingerprint(pomPath);
     if (!rawPomFingerprint) return null;
-    if (!mavenSettingsPath && !mavenLocalRepo) return rawPomFingerprint;
+    
     const h = crypto.createHash("sha256");
-    h.update(rawPomFingerprint.hash);
+    h.update("dfs-v2:" + rawPomFingerprint.hash);
     if (mavenSettingsPath) {
       h.update("\0settings:" + mavenSettingsPath);
       try {
@@ -531,6 +525,22 @@ export class FastCompiler {
     };
   }
 
+  public async planIncrementalJavac(moduleDir: string, javaHome?: string, settingsPath?: string, localRepo?: string,
+    files?: string[], fingerprint?: { mtimeMs: number; hash: string } | null) {
+    const classesDir = path.join(moduleDir, "target", "classes");
+    if (!await pathExists(classesDir)) return { reason: "target/classes does not exist yet (initial compile required)" } as const;
+    const pom = fingerprint ?? await this.fingerprintPomForClasspath(path.join(moduleDir, "pom.xml"), settingsPath, localRepo);
+    const cache = pom && await this.loadValidClasspathCache(moduleDir, pom);
+    if (!cache) return { reason: "pom.xml changed or classpath cache not yet initialized" } as const;
+    const changedFiles = await this.detectChangedJavaFiles(moduleDir, classesDir, files);
+    if (changedFiles.length > MAX_FAST_JAVAC_FILES) {
+      return { reason: `${changedFiles.length} Java files changed (exceeds javac-fast threshold of ${MAX_FAST_JAVAC_FILES})` } as const;
+    }
+    const cp = cache.classpath ? classesDir + path.delimiter + cache.classpath : classesDir;
+    return { changedFiles, bin: this.resolveJavacBinary(javaHome),
+      args: ["-g", "-encoding", "UTF-8", "-cp", cp, "-d", classesDir, ...changedFiles] };
+  }
+
   private async compileMavenHybrid(
     service: DiscoveredService,
     serviceId: string,
@@ -554,18 +564,12 @@ export class FastCompiler {
       mavenSettingsPath,
       mavenLocalRepo
     );
-    const hasClassesDir = await pathExists(classesDir);
-
     let fallbackReason: string | undefined;
-
-    // Attempt zero-resident-memory javac-fast path when eligible
-    if (mode !== "full" && pomFingerprint && hasClassesDir) {
-      const cache = await this.loadValidClasspathCache(moduleDir, pomFingerprint);
-      const changedFiles = await this.detectChangedJavaFiles(moduleDir, classesDir, explicitFiles);
-
-      if (!cache) {
-        fallbackReason = "pom.xml changed or classpath cache not yet initialized";
-      } else if (changedFiles.length === 0) {
+    if (mode !== "full") {
+      const plan = await this.planIncrementalJavac(moduleDir, javaHome, mavenSettingsPath, mavenLocalRepo, explicitFiles, pomFingerprint);
+      if (!plan.changedFiles) {
+        fallbackReason = plan.reason;
+      } else if (plan.changedFiles.length === 0) {
         return {
           ok: true,
           serviceId,
@@ -577,16 +581,10 @@ export class FastCompiler {
           stderr: "",
           message: `No modified .java files detected for ${serviceId}; classes are already up to date.`,
         };
-      } else if (changedFiles.length > MAX_FAST_JAVAC_FILES) {
-        fallbackReason = `${changedFiles.length} Java files changed (exceeds javac-fast threshold of ${MAX_FAST_JAVAC_FILES})`;
       } else {
-        const javacBin = this.resolveJavacBinary(javaHome);
-        const cp = cache.classpath
-          ? `${classesDir}${path.delimiter}${cache.classpath}`
-          : classesDir;
-        const javacArgs = ["-g", "-encoding", "UTF-8", "-cp", cp, "-d", classesDir, ...changedFiles];
+        const changedFiles = plan.changedFiles;
         try {
-          const javacRes = await this.runCommand(javacBin, javacArgs, { cwd: moduleDir, env });
+          const javacRes = await this.runCommand(plan.bin, plan.args, { cwd: moduleDir, env });
           if (javacRes.exitCode === 0) {
             const compiledClasses = await collectClassesForJavaFiles(
               srcMainJava,
@@ -612,10 +610,8 @@ export class FastCompiler {
           fallbackReason = `javac-fast unavailable (${err instanceof Error ? err.message : String(err)})`;
         }
       }
-    } else if (mode === "full") {
+    } else {
       fallbackReason = "full compile explicitly requested";
-    } else if (!hasClassesDir) {
-      fallbackReason = "target/classes does not exist yet (initial compile required)";
     }
 
     // Fallback: prefer mvnd (with 10m idle timeout) if installed, else mvn / ./mvnw
@@ -799,6 +795,9 @@ export class FastCompiler {
     if (mavenLocalRepo) args.push(`-Dmaven.repo.local=${mavenLocalRepo}`);
     if (service.modulePath !== ".") args.push("-pl", service.modulePath);
     args.push(
+      "dependency:tree",
+      "-Dscope=runtime",
+      `-DoutputFile=${tmpOut}.tree`,
       "dependency:build-classpath",
       `-Dmdep.outputFile=${tmpOut}`,
       "-DincludeScope=runtime",
@@ -813,9 +812,30 @@ export class FastCompiler {
       });
       if (res.exitCode === 0 && (await pathExists(tmpOut))) {
         const cp = (await fsp.readFile(tmpOut, "utf8")).trim();
-        await this.saveClasspathCache(moduleDir, pomPath, pomFingerprint, cp);
+        const tree = await fsp.readFile(tmpOut + ".tree", "utf8").catch(() => "");
+        const remaining = new Set(splitClasspath(cp).sort());
+        const ordered: string[] = [];
+        for (const line of tree.split(/\r?\n/)) {
+          const coordinate = /(?:\+-|\\-)\s+([^ ()]+)/.exec(line)?.[1].split(":");
+          if (!coordinate || !["compile", "runtime"].includes(coordinate.pop() ?? "")) continue;
+          const version = coordinate.pop();
+          const [group, artifact, , classifier] = coordinate;
+          const filename = artifact + "-" + version + (classifier ? "-" + classifier : "") + ".jar";
+          const suffix = "/" + group.replace(/\./g, "/") + "/" + artifact + "/" + version + "/" + filename;
+          const entry = [...remaining].find(value => value.replace(/\\/g, "/").endsWith(suffix))
+            ?? [...remaining].find(value => path.basename(value) === filename
+              && path.basename(path.dirname(value)) === "target"
+              && !path.relative(service.projectRoot, value).startsWith("..")
+              && !path.isAbsolute(path.relative(service.projectRoot, value)));
+          if (entry) {
+            ordered.push(entry);
+            remaining.delete(entry);
+          }
+        }
+        await this.saveClasspathCache(moduleDir, pomPath, pomFingerprint, [...ordered, ...remaining].join(path.delimiter));
       }
     } finally {
+      await fsp.unlink(tmpOut + ".tree").catch(() => undefined);
       await fsp.unlink(tmpOut).catch(() => undefined);
     }
   }

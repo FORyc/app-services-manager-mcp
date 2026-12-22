@@ -170,7 +170,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.8.0",
+    version: "0.9.0",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -280,6 +280,22 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     return originalTool(...toolArgs);
   };
 
+  const projectFields = { projectRoot: z.string().optional(), projectName: z.string().optional() };
+  const serviceFields = { serviceId: z.string().optional(), serviceName: z.string().optional() };
+  const buildFields = { mode: z.enum(["full", "incremental"]).optional(), clean: z.boolean().optional(), skipTests: z.boolean().optional() };
+  server.tool("install_dependencies", "安装项目或服务依赖", { ...projectFields, ...serviceFields }, async args => {
+    await ensureDefaultProjectsRegistered();
+    return formatJsonResult(await client.runBuild(args.serviceId || args.serviceName ? "services" : "projects", "install", args));
+  });
+  server.tool("build_project", "全量或增量编译项目", { ...projectFields, ...buildFields }, async args => {
+    await ensureDefaultProjectsRegistered();
+    return formatJsonResult(await client.runBuild("projects", "build", args));
+  });
+  server.tool("build_service", "全量或增量编译服务", { ...projectFields, ...serviceFields, ...buildFields }, async args => {
+    await ensureDefaultProjectsRegistered();
+    return formatJsonResult(await client.runBuild("services", "build", args));
+  });
+
   // 1. list_services
   server.tool(
     "list_services",
@@ -315,6 +331,9 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
             projectName: p.projectName,
             projectRoot: p.path,
             alias: p.alias,
+            unreadyCount: p.unreadyCount,
+            missingDepsCount: p.missingDepsCount,
+            unbuiltCount: p.unbuiltCount,
             totalServices: p.totalServices,
             running: p.running,
             starting: p.starting,
@@ -968,7 +987,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 12. cancel_queued_task — cancel a waiting (not yet running) queue item
   server.tool(
     "cancel_queued_task",
-    "Cancel a waiting task in the compile/start call queue. Running tasks cannot be cancelled this way (use stop_service). Omit taskId to cancel every waiting task.",
+    "取消指定的排队任务或正在运行的安装、构建任务。省略任务 ID 时取消所有排队任务。",
     {
       taskId: z
         .string()

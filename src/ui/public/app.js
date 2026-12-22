@@ -176,6 +176,9 @@ async function api(url, options) {
 }
 
 const QUEUE_KIND_LABELS = {
+  install: "依赖安装",
+  full_build: "全量编译",
+  incremental_build: "增量编译",
   start: "启动",
   restart: "重启",
   compile: "编译",
@@ -201,7 +204,11 @@ function renderQueueChrome() {
   }
   const cap = q ? q.config.queueMaxSize : 32;
   const countEl = document.getElementById("queueSidebarCount");
-  if (countEl) countEl.textContent = queued + "/" + cap;
+  if (countEl) {
+    const builds = [...(q?.running || []), ...(q?.queued || [])].filter(t => ["install","full_build","incremental_build"].includes(t.kind));
+    countEl.textContent = [...new Set(builds.map(t => QUEUE_KIND_LABELS[t.kind]))].join(" · ") + (builds.length ? " " : "") + active + "/" + cap;
+    countEl.classList.toggle("queue-active", active > 0);
+  }
   const kpiQueue = document.getElementById("kpiQueue");
   if (kpiQueue) kpiQueue.textContent = queued + "/" + cap;
   const hint = document.getElementById("queueSidebarHint");
@@ -378,6 +385,11 @@ function renderSidebar() {
   const nav = document.getElementById("projectNav");
   const totalAll = state.projects.reduce((sum, p) => sum + p.totalServices, 0);
   const runningAll = state.projects.reduce((sum, p) => sum + p.running, 0);
+  const context = state.projects.find(project => project.path === state.selectedProject);
+  const hint = document.getElementById("titleContext");
+  if (hint) hint.textContent = context
+    ? (context.projectName || context.name) + " · " + context.running + "/" + context.totalServices + " 运行中"
+    : "全部项目 · " + runningAll + "/" + totalAll + " 运行中";
 
   let html = `
     <div class="project-item ${state.selectedProject === null ? "active" : ""}" data-select-project="">
@@ -386,14 +398,14 @@ function renderSidebar() {
         <span class="project-name">全部项目</span>
       </div>
       <div class="project-meta">
-        <span class="pill-count">${totalAll}</span>
+        <span class="pill-count">${runningAll}/${totalAll}</span>
       </div>
     </div>
   `;
 
   for (const p of state.projects) {
     const active = state.selectedProject === p.path ? "active" : "";
-    const dotCls = p.running > 0 ? "dot-online" : "dot-idle";
+    const dotCls = p.unreadyCount ? "dot-unready" : p.running > 0 ? "dot-online" : "dot-idle";
     html += `
       <div class="project-item ${active}" data-select-project="${escapeHtml(p.path)}" title="${escapeHtml(p.path)}">
         <div class="project-item-main">
@@ -439,6 +451,7 @@ function renderSidebar() {
   const stopGroup = document.getElementById("btnStopGroup");
   const inProject = Boolean(state.selectedProject) && !selectedGroup;
   const inGroup = Boolean(selectedGroup);
+  document.getElementById("projectBuildMenu").classList.toggle("hidden", !inProject);
   if (startAll) {
     startAll.classList.toggle("hidden", !inProject);
     if (inProject) startAll.setAttribute("data-root", state.selectedProject);
@@ -483,8 +496,44 @@ function findServiceByKey(key) {
   return state.services.find((s) => serviceKey(s) === key) || null;
 }
 
+function buildButton(action,label,svc) {
+  const preview = svc?.readinessIssues?.find(issue=>issue.action === (action === "build" ? "full_build" : action))?.commandPreview || label;
+  return '<button class="btn btn-xs readiness-action" title="'+escapeHtml(preview)+'" data-build="'+action+'" data-service="'+escapeHtml(svc ? serviceKey(svc) : "")+'">'+label+'</button>';
+}
+function readinessActions(svc) {
+  const task = findQueueTaskForService(svc.projectRoot,svc.name);
+  if (task && ["install","full_build","incremental_build"].includes(task.kind)) {
+    return buildButton("logs",QUEUE_KIND_LABELS[task.kind]+"中 · 查看日志",svc) + buildButton("cancel","取消",svc);
+  }
+  const recent = state.queue?.recent?.find(t=>t.serviceName === svc.name && t.projectRoot === svc.projectRoot && ["install","full_build","incremental_build"].includes(t.kind));
+  if (recent?.status === "failed" && (svc.missingDependencies || svc.needsBuild)) return buildButton("logs",QUEUE_KIND_LABELS[recent.kind]+"失败 · 查看日志",svc);
+  return (svc.missingDependencies ? buildButton("install","缺依赖 · 点击安装",svc) : "") + (svc.needsBuild ? buildButton("build","未编译 · 点击构建",svc) : "");
+}
+document.addEventListener("click", event => {
+  const btn = event.target.closest("[data-build]");
+  if (!btn) return;
+  event.stopPropagation();
+  const svc = btn.dataset.service ? findServiceByKey(btn.dataset.service) : null;
+  if (btn.dataset.build === "dismiss") {
+    state.dismissedReadiness = state.selectedProject;
+    document.getElementById("readinessBanner").hidden = true;
+    return;
+  }
+  if (btn.dataset.build === "initialize") {
+    const project = state.selectedProject;
+    void queueTitleBuild("install",project).then(()=>queueTitleBuild("build",project)).catch(e=>showToast(e.message));
+    return;
+  }
+  if (btn.dataset.build === "logs" && svc) return openLogDrawer(svc.projectRoot,svc.name);
+  if (btn.dataset.build === "cancel" && svc) {
+    const task = findQueueTaskForService(svc.projectRoot,svc.name);
+    if (task) void api("/api/queue/"+encodeURIComponent(task.id)+"/cancel",{method:"POST"}).catch(e=>showToast(e.message));
+    return;
+  }
+  void queueTitleBuild(btn.dataset.build, svc?.projectRoot || state.selectedProject, svc).catch(e=>showToast(e.message));
+},true);
 function warnAndQueueBadges(svc) {
-  const warnBadges = (svc.envWarnings || [])
+  const warnBadges = (svc.envWarnings || []).filter(w => !(svc.missingDependencies && w === "缺少 node_modules"))
     .map((w) => `<span class="badge badge-warn badge-must" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
     .join("");
   const qt = findQueueTaskForService(svc.projectRoot, svc.name);
@@ -511,7 +560,7 @@ function warnAndQueueBadges(svc) {
     svc.status === "external_running" || svc.portOccupant
       ? `<span class="badge badge-port-busy badge-must" data-open-conflict="1">端口被占</span>`
       : "";
-  return warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + mwBadge + portBusy;
+  return readinessActions(svc) + warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + mwBadge + portBusy;
 }
 
 function renderServiceCard(svc) {
@@ -684,6 +733,7 @@ function renderDetailDrawer() {
       ? `<button class="btn btn-sm btn-primary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">立即重启</button>`
       : "";
   body.innerHTML = `
+    ${svc.missingDependencies || svc.needsBuild ? '<div class="readiness-guide">'+readinessActions(svc)+(svc.readinessIssues || []).map(issue=>'<small class="mono">'+escapeHtml(issue.commandPreview || issue.label)+'</small>').join("")+'</div>' : ""}
     <div class="service-badges">${warnAndQueueBadges(svc)}</div>
     <div class="service-specs">
       <span class="spec-item">端口: <strong>${portHtml}</strong></span>
@@ -697,6 +747,7 @@ function renderDetailDrawer() {
     ${renderLocalDepsBlock(svc)}
     <select class="select select-sm" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
     <div class="service-actions" style="flex-wrap:wrap">
+      ${buildButton("install","安装依赖",svc)} ${svc.kind !== "python" ? buildButton("build","全量编译",svc) : ""}
       ${restartNow}
       ${
         !isRunning && !isStarting && !isExternal
@@ -711,8 +762,8 @@ function renderDetailDrawer() {
           : ""
       }
       ${
-        !isFrontend
-          ? `<button class="btn btn-sm btn-ghost" ${busy ? "disabled" : ""} data-action="compile" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">增量编译</button>` +
+        ["maven","gradle"].includes(svc.buildTool)
+          ? buildButton("incremental","增量编译",svc) +
             (isRunning
               ? ` <button class="btn btn-sm btn-accent" ${busy ? "disabled" : ""} data-action="hot-reload" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">热发布</button>`
               : "") +
@@ -903,6 +954,11 @@ function paramChipsFor(svc) {
 
 function renderServices() {
   renderLogServiceTabs();
+  const banner = document.getElementById("readinessBanner");
+  const count = state.services.filter(s=>s.projectRoot === state.selectedProject && (s.missingDependencies || s.needsBuild)).length;
+  if (!count || state.dismissedReadiness !== state.selectedProject) state.dismissedReadiness = null;
+  banner.hidden = !count || state.dismissedReadiness === state.selectedProject;
+  banner.innerHTML = count ? "检测到 "+count+" 个服务缺少依赖或未编译 "+buildButton("initialize","一键安装并编译")+buildButton("install","安装项目依赖")+buildButton("build","全量编译项目")+buildButton("dismiss","收起") : "";
   const container = document.getElementById("servicesContainer");
   const query = (document.getElementById("serviceSearch").value || "").trim().toLowerCase();
   const filtered = state.services.filter((s) => {
@@ -1450,7 +1506,7 @@ function renderLogServiceTabs() {
         logTabStatusDot(tab) +
         '"></span>' +
         '<span class="log-svc-tab-name">' +
-        escapeHtml(tab.serviceName) +
+        escapeHtml((tab.buildLabel || "") + tab.serviceName) +
         "</span>" +
         '<span class="log-svc-tab-close" data-log-svc-close="' +
         escapeHtml(tab.key) +
@@ -1740,10 +1796,10 @@ async function loadVersionInfo(forceCheck = false) {
 }
 
 // Import Modal & Directory Browser
-async function openImportModal() {
+async function openImportModal(targetPath) {
   document.getElementById("importModal").classList.remove("hidden");
   document.getElementById("importFeedback").classList.add("hidden");
-  await browseDir();
+  await browseDir(typeof targetPath === "string" ? targetPath : undefined);
 }
 
 function closeImportModal() {
@@ -2054,6 +2110,7 @@ function connectSse() {
         renderQueueChrome();
         if (typeof window.__renderQueueModal === "function") window.__renderQueueModal();
         renderServices();
+        if (state.detailTab === "overview") renderDetailDrawer();
       }
     } catch {}
   });
@@ -2170,6 +2227,7 @@ document.getElementById("projectNav").addEventListener("click", async (e) => {
   const item = e.target.closest("[data-select-project]");
   if (item) {
     const val = item.getAttribute("data-select-project");
+    setActivityView("services");
     state.selectedProject = val ? val : null;
     state.selectedLaunchGroupId = null;
     state.editingLaunchGroup = null;
@@ -2180,6 +2238,7 @@ document.getElementById("projectNav").addEventListener("click", async (e) => {
 document.getElementById("launchGroupNav").addEventListener("click", async (e) => {
   const item = e.target.closest("[data-select-group]");
   if (!item) return;
+  setActivityView("groups");
   state.selectedLaunchGroupId = item.getAttribute("data-select-group");
   state.selectedProject = null;
   state.editingLaunchGroup = null;
@@ -3739,6 +3798,7 @@ function switchSettingsTab(tab) {
 }
 
 function setActivityView(view) {
+  closeMcpModal();
   state.activityView = view || "services";
   const shell = document.querySelector(".app-shell");
   if (shell) {
@@ -3746,9 +3806,6 @@ function setActivityView(view) {
     shell.classList.toggle("is-logs", state.activityView === "logs");
     shell.classList.toggle("is-groups", state.activityView === "groups");
   }
-  document.querySelectorAll("[data-activity]").forEach((btn) => {
-    btn.classList.toggle("active", btn.getAttribute("data-activity") === state.activityView);
-  });
   const settings = document.getElementById("settingsModal");
   if (settings) settings.classList.toggle("hidden", state.activityView !== "settings");
   if (state.activityView === "settings") switchSettingsTab(state.settingsTab || "theme");
@@ -3775,6 +3832,7 @@ function openSettings(tab) {
 function openMcpModal() {
   const modal = document.getElementById("mcpModal");
   if (!modal) return;
+  setActivityView("services");
   modal.classList.remove("hidden");
   void loadMcpClients();
 }
@@ -3800,12 +3858,8 @@ async function loadMcpClients() {
     state.mcpClients = data;
     const clients = data.clients || [];
     const cmd = data.serveCommand || {};
+    renderMcpFields();
     box.innerHTML =
-      '<div class="mcp-client-hint mono">将写入 command: ' +
-      escapeHtml(cmd.command || "node") +
-      " " +
-      escapeHtml((cmd.args || []).join(" ")) +
-      "</div>" +
       clients
         .map((c) => {
           const status = c.alreadyConfigured
@@ -3816,16 +3870,16 @@ async function loadMcpClients() {
           const others = (c.otherServers || []).length
             ? "其他服务: " + c.otherServers.map(escapeHtml).join(", ")
             : "尚无其他 MCP 服务";
-          const action = c.alreadyConfigured ? "重新写入" : "备份并接入";
+          const action = c.alreadyConfigured ? "更新配置" : "一键写入";
           const installDisabled = c.jsonInvalid ? " disabled" : "";
           return (
             '<div class="mcp-client-card">' +
             '<div class="mcp-client-head"><strong>' +
             escapeHtml(c.name) +
             "</strong>" +
-            status +
+            '<small class="badge">' + (c.id === "codex" ? "TOML" : c.id === "claude-code" ? "JSON / CLI" : "JSON") + "</small>" + status +
             "</div>" +
-            '<div class="mcp-client-path mono">' +
+            '<div class="mcp-client-path mono" title="' + escapeHtml(c.configPath) + '">' +
             escapeHtml(c.configPath) +
             "</div>" +
             '<div class="mcp-client-hint">' +
@@ -3834,7 +3888,7 @@ async function loadMcpClients() {
             others +
             "</div>" +
             '<div class="mcp-client-actions">' +
-            '<button class="btn btn-sm btn-primary" data-mcp-install="' +
+            '<button class="btn btn-sm btn-secondary" data-mcp-install="' +
             escapeHtml(c.id) +
             '"' +
             installDisabled +
@@ -3843,34 +3897,80 @@ async function loadMcpClients() {
             "</button>" +
             '<button class="btn btn-sm btn-secondary" data-mcp-test="' +
             escapeHtml(c.id) +
-            '">测试连通性</button>' +
+            '">检查配置</button>' +
             '<button class="btn btn-sm btn-ghost" data-mcp-copy="' +
             escapeHtml(c.id) +
-            '">手动复制 JSON</button>' +
+            '">复制配置</button>' +
+            (c.id === "vscode" && state.selectedProject ? '<button class="btn btn-sm" data-workspace-mcp>写入工作区</button>' : "") +
+            (c.id === "claude-code" ? '<button class="btn btn-sm" data-claude-cli>复制 CLI</button>' : "") +
             "</div></div>"
           );
         })
-        .join("");
+        .join("") + '<div class="mcp-client-card"><strong>Pi / 通用客户端</strong><div id="genericFields"></div></div>';
+    showCopyFields("genericFields", runtimeFields(cmd));
   } catch (e) {
     box.textContent = "探测失败: " + (e && e.message ? e.message : e);
   }
 }
 
-async function copyMcpSnippet() {
-  const cmd = (state.mcpClients && state.mcpClients.serveCommand) || {};
-  const snippet = JSON.stringify(
-    { mcpServers: { "app-services-manager": { command: cmd.command, args: cmd.args || [] } } },
-    null,
-    2
-  );
-  try {
-    await navigator.clipboard.writeText(snippet);
-    showToast("已复制 MCP JSON", 3000);
-  } catch {
-    showToast("复制失败，请手动选择文本", 3500);
+function runtimeFields(cmd) {
+  return [["Command",cmd.command],["Args",JSON.stringify(cmd.args)],["Env",JSON.stringify(cmd.env || {})]];
+}
+function mcpFields(format) {
+  const cmd = state.mcpClients.serveCommand;
+  const key = "app-services-manager";
+  if (format === "绝对路径") return [["Node",cmd.command],["入口",cmd.args[0]]];
+  if (format === "TOML") return [["TOML","[mcp_servers."+key+"]\ncommand = "+JSON.stringify(cmd.command)+"\nargs = "+JSON.stringify(cmd.args)]];
+  if (format === "CLI 命令") {
+    const quote = value => "'" + value.replaceAll("'", navigator.platform.includes("Win") ? "''" : "'\\''") + "'";
+    return ["claude","codex"].map(cli => [cli,cli+" mcp add "+key+" -- "+[cmd.command,...cmd.args].map(quote).join(" ")]);
+  }
+  return [[format,JSON.stringify({[format === "VS Code JSON" ? "servers":"mcpServers"]:{[key]:cmd}},null,2)]];
+}
+async function copyText(value) {
+  try { await navigator.clipboard.writeText(value); showToast("已复制",1800); } catch { showToast("复制失败，请手动选择文本"); }
+}
+function showCopyFields(id, fields) {
+  const box = document.getElementById(id);
+  box.replaceChildren();
+  for (const [label,value] of fields) {
+    const row = document.createElement("div"), code = document.createElement("pre"), button = document.createElement("button");
+    code.textContent = value;
+    button.className = "btn btn-xs"; button.textContent = "复制 "+label; button.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(value);
+        button.textContent = "已复制";
+        setTimeout(()=>button.textContent = "复制 "+label,1800);
+      } catch {showToast("复制失败，请手动选择文本");}
+    };
+    row.append(button,code); box.append(row);
   }
 }
-
+function renderMcpFields() {
+  const cmd = state.mcpClients.serveCommand;
+  showCopyFields("runtimeFields",[["Node",cmd.command],["入口",cmd.args[0]]]);
+  showCopyFields("snippetFields",mcpFields(document.getElementById("snippetFormat").value));
+}
+document.getElementById("snippetFormat").onchange = renderMcpFields;
+document.getElementById("selfTest").onclick = async event => {
+  const btn = event.currentTarget, output = document.getElementById("selfResult");
+  btn.disabled = true; output.textContent = "握手中…";
+  try {
+    const result = await api("/api/mcp/selftest",{method:"POST"});
+    output.textContent = result.ok ? "握手通过 · "+result.toolCount+" 个工具 · "+result.latencyMs+" ms" : "握手失败 · "+result.error+" "+(result.stderr || "");
+    output.dataset.status = result.ok ? "ok" : "error";
+    if (!result.ok && result.stderr) { const copy = document.createElement("button"); copy.textContent = "复制错误输出"; copy.onclick = ()=>copyText(result.stderr); output.append(copy); }
+    if (result.ok) { const details = document.createElement("details"), summary = document.createElement("summary"); summary.textContent = "工具清单"; details.append(summary,result.tools.join("、")); output.append(details); }
+  } catch (e) { output.textContent = e.message; } finally { btn.disabled = false; }
+};
+document.getElementById("customBrowse").onclick = () => openFsPicker({mode:"file",ext:".json,.toml",onSelect:path => document.getElementById("customPath").value = path});
+document.getElementById("customWrite").onclick = async () => {
+  const output = document.getElementById("customResult");
+  try {
+    const {result} = await api("/api/mcp/clients/custom",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({configPath:document.getElementById("customPath").value,serverName:document.getElementById("customName").value,format:document.getElementById("customFormat").value})});
+    output.textContent = result.backupPath ? "已写入，备份位于 "+result.backupPath : "配置已就绪";
+  } catch(e) {output.textContent = e.message;}
+};
 async function testMcpClientFromUi(client) {
   try {
     const data = await api("/api/mcp/clients/test?client=" + encodeURIComponent(client));
@@ -3891,21 +3991,11 @@ async function installMcpClientFromUi(client) {
     });
     const r = res.result || {};
     const actionLabel = r.action === "created" ? "已创建配置" : r.action === "merged" ? "已增量合并" : "已是最新，无需改写";
-    showToast(actionLabel + (r.backupPath ? "（已备份）" : ""), 4000);
-    void loadMcpClients();
-  } catch (e) {
-    showToast("接入失败: " + e.message + "（可手动复制 JSON）", 5000);
-    try {
-      const snippet = JSON.stringify(
-        { mcpServers: { "app-services-manager": (state.mcpClients && state.mcpClients.serveCommand) || {} } },
-        null,
-        2
-      );
-      await navigator.clipboard.writeText(snippet);
-      showToast("已复制 MCP JSON，可手动粘贴到客户端配置", 4000);
-    } catch {
-      // ignore
-    }
+    await loadMcpClients();
+    const card = document.querySelector('[data-mcp-install="'+client+'"]').closest(".mcp-client-card");
+    card.querySelector(".mcp-client-hint").textContent = actionLabel+" · 保留其余 "+r.otherServers.length+" 项"+(r.backupPath ? " · 已备份至 "+r.backupPath : "");
+  } catch(e) {
+    document.querySelector('[data-mcp-install="'+client+'"]').closest(".mcp-client-card").querySelector(".mcp-client-hint").textContent = "接入失败："+e.message;
   }
 }
 
@@ -3926,12 +4016,18 @@ async function installMcpClientFromUi(client) {
   const mcpBox = document.getElementById("mcpClientsBox");
   if (mcpBox) {
     mcpBox.addEventListener("click", (e) => {
+      if (e.target.closest("[data-claude-cli]")) void copyText(mcpFields("CLI 命令")[0][1]);
+      if (e.target.closest("[data-workspace-mcp]")) {
+        document.getElementById("customPath").value = state.selectedProject + "/.vscode/mcp.json";
+        document.getElementById("customFormat").value = "auto";
+        document.getElementById("customWrite").click();
+      }
       const installBtn = e.target.closest("[data-mcp-install]");
       if (installBtn) void installMcpClientFromUi(installBtn.getAttribute("data-mcp-install"));
       const testBtn = e.target.closest("[data-mcp-test]");
       if (testBtn) void testMcpClientFromUi(testBtn.getAttribute("data-mcp-test"));
       const copyBtn = e.target.closest("[data-mcp-copy]");
-      if (copyBtn) void copyMcpSnippet();
+      if (copyBtn) { const id = copyBtn.dataset.mcpCopy; void copyText(mcpFields(id === "codex" ? "TOML" : id === "vscode" ? "VS Code JSON" : "JSON")[0][1]); }
     });
   }
   const btnMcp = document.getElementById("btnOpenMcp");
@@ -4489,7 +4585,7 @@ async function loadQueueSnapshot() {
     const active = [...(q.running || []), ...(q.queued || [])];
     if (activeList) {
       activeList.innerHTML = active.length
-        ? active.map((t) => renderTask(t, t.status === "queued")).join("")
+        ? active.map((t) => renderTask(t, t.status === "queued" || ["install","full_build","incremental_build"].includes(t.kind))).join("")
         : '<div class="queue-empty">当前没有运行或排队中的任务</div>';
     }
     if (recentList) {
@@ -4607,7 +4703,7 @@ async function loadQueueSnapshot() {
         const res = await api("/api/queue/" + encodeURIComponent(id) + "/cancel", { method: "POST" });
         if (res.queue) state.queue = res.queue;
         renderModal();
-        showToast("已取消排队任务");
+        showToast("已请求取消任务");
       } catch (err) {
         showToast("取消失败: " + err.message);
       }
@@ -5273,6 +5369,24 @@ async function loadQueueSnapshot() {
 
 function handleNativeMenu(action) {
   switch (String(action || "")) {
+    case "sidebar": document.body.classList.toggle("sidebar-folded"); break;
+    case "mcp": openMcpModal(); break;
+    case "theme": openSettings("theme"); break;
+    case "rescan":
+      if (state.selectedProject) document.querySelector('[data-rescan="' + CSS.escape(state.selectedProject) + '"]')?.click();
+      else showToast("请先选择项目");
+      break;
+    case "install":
+    case "build":
+    case "incremental": {
+      const service = action === "incremental" && findServiceByKey(state.selectedServiceKey);
+      if (action === "incremental" && !service) return showToast("请先选择服务");
+      void queueTitleBuild(action, service?.projectRoot || state.selectedProject, service).catch(err => showToast(err.message));
+      break;
+    }
+    case "drawer": document.getElementById("logDrawer").classList.toggle("hidden"); break;
+    case "quit": if (desktopWindow) void window.__TAURI__.core.invoke("quit_app"); else showToast("请关闭当前浏览器标签页"); break;
+    case "log-dir": if (desktopWindow) void window.__TAURI__.core.invoke("open_log_dir"); else showToast("请在桌面端打开日志目录"); break;
     case "import":
       if (typeof window.openImportModal === "function") window.openImportModal();
       break;
@@ -5337,15 +5451,123 @@ function handleNativeMenu(action) {
   }
 }
 
-const activityBar = document.getElementById("activityBar");
-if (activityBar) {
-  activityBar.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-activity]");
-    if (!btn) return;
-    const view = btn.getAttribute("data-activity");
-    if (view === "settings") openSettings(state.settingsTab || "theme");
-    else setActivityView(view);
+const titleMenus = {
+  文件: [["导入项目","import"], ["重新扫描","rescan"], ["刷新","refresh"], ["设置","settings"], ["退出","quit"]],
+  服务: [["启动选中","start-selected"], ["停止选中","stop-selected"], ["重启选中","restart-selected"], ["全部启动","start-all"], ["全部停止","stop-all"], ["安装项目依赖","install"], ["全量编译项目","build"], ["增量编译选中服务","incremental"]],
+  启动组: [["按序启动","group-start"], ["全部停止","group-stop"], ["新建启动组","group-new"]],
+  视图: [["切换侧边栏　Ctrl+B","sidebar"], ["打开/收起日志抽屉","drawer"], ["MCP 接入中心","mcp"], ["活动与系统日志","view-logs"], ["切换主题","theme"]],
+  帮助: [["检查更新","check-update"], ["打开日志目录","log-dir"], ["关于","about"]]
+};
+async function queueTitleBuild(action, projectRoot, service) {
+  if (!projectRoot) return showToast("请先选择项目或服务");
+  const pending = api("/api/" + (service ? "services" : "projects") + "/" + (action === "install" ? "install" : "build"), {
+    method:"POST", headers:{"content-type":"application/json"},
+    body:JSON.stringify({projectRoot, serviceName:service?.name, mode:action === "incremental" ? "incremental" : "full"})
   });
+  openLogDrawer(projectRoot, service?.name || "@project");
+  const tabKey = state.activeLogServiceKey;
+  const updateTab = label => {
+    const current = state.logServiceTabs.find(t=>t.key === tabKey);
+    if (current) current.buildLabel = label;
+    renderLogServiceTabs();
+  };
+  const started = Date.now();
+  const prefix = action === "install" ? "[安装]" : action === "incremental" ? "[增量编译]" : "[全量编译]";
+  updateTab(prefix);
+  try { await pending; updateTab(prefix+"✓ 完成 ("+((Date.now()-started)/1000).toFixed(1)+"s) "); }
+  catch (error) { updateTab(prefix+"✕ 失败 "); throw error; }
+  finally { renderLogServiceTabs(); await refreshAll(); }
+}
+document.getElementById("projectBuildMenu").onchange = event => {
+  const action = event.target.value;
+  event.target.selectedIndex = 0;
+  if (action) void queueTitleBuild(action, state.selectedProject).catch(err => showToast(err.message));
+};
+const desktopWindow = window.__TAURI__?.window?.getCurrentWindow();
+const macTitle = desktopWindow && /Mac/.test(navigator.platform);
+const menuNav = document.getElementById("titleMenus");
+function closeTitleMenu() {
+  menuNav.querySelector(".title-menu-panel")?.remove();
+  menuNav.querySelector('[aria-expanded="true"]')?.setAttribute("aria-expanded","false");
+}
+function showTitleMenu(button, group) {
+  closeTitleMenu();
+  button.setAttribute("aria-expanded","true");
+  const panel = document.createElement("div");
+  panel.className = "title-menu-panel";
+  panel.style.left = button.offsetLeft + "px";
+  for (const name of group ? [group] : Object.keys(titleMenus)) {
+    if (!group) {
+      const heading = document.createElement("strong");
+      heading.textContent = name;
+      panel.append(heading);
+    }
+    for (const [label, action] of titleMenus[name]) {
+      const item = document.createElement("button");
+      const [caption, shortcut] = label.split("　");
+      item.textContent = caption;
+      if (shortcut) {
+        const key = document.createElement("kbd");
+        key.textContent = shortcut;
+        item.append(key);
+      }
+      if (["install","build","rescan"].includes(action)) item.disabled = !state.selectedProject;
+      if (action.endsWith("-selected") || action === "incremental") item.disabled = !state.selectedServiceKey;
+      if (["group-start","group-stop"].includes(action)) item.disabled = !state.selectedLaunchGroupId;
+      if (["quit","log-dir"].includes(action)) item.disabled = !desktopWindow;
+      item.onclick = () => { closeTitleMenu(); handleNativeMenu(action); };
+      panel.append(item);
+    }
+  }
+  menuNav.append(panel);
+}
+if (macTitle) {
+  document.querySelector(".titlebar").classList.add("mac-title");
+  document.getElementById("titleHome").hidden = true;
+  document.querySelector(".title-drag").textContent = "App Services Manager";
+} else {
+  for (const group of [...Object.keys(titleMenus), ""]) {
+    const button = document.createElement("button");
+    button.textContent = group || "☰";
+    button.setAttribute("aria-expanded","false");
+    if (!group) button.className = "compact-menu";
+    button.onclick = () => button.getAttribute("aria-expanded") === "true" ? closeTitleMenu() : showTitleMenu(button, group);
+    button.onmouseenter = () => { if (menuNav.querySelector(".title-menu-panel")) showTitleMenu(button, group); };
+    menuNav.append(button);
+  }
+}
+document.addEventListener("pointerdown", e => { if (!menuNav.contains(e.target)) closeTitleMenu(); });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") closeTitleMenu();
+  if (e.ctrlKey && e.key.toLowerCase() === "b") { e.preventDefault(); handleNativeMenu("sidebar"); }
+});
+document.getElementById("toggleSidebar").onclick = () => handleNativeMenu("sidebar");
+document.getElementById("titleHome").onclick = () => {
+  closeMcpModal();
+  setActivityView("services");
+  document.querySelector('[data-select-project=""]')?.click();
+};
+if (desktopWindow && !macTitle) {
+  const controls = document.getElementById("windowControls");
+  controls.classList.remove("hidden");
+  for (const [label, path, method] of [["最小化","M0 5h10","minimize"],["最大化","M1 1h8v8H1z","toggleMaximize"],["关闭","M1 1l8 8M9 1L1 9","close"]]) {
+    const button = document.createElement("button");
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = `<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="${path}" fill="none" stroke="currentColor" stroke-width="1.15"/></svg>`;
+    button.onclick = () => desktopWindow[method]();
+    controls.append(button);
+    if (method === "toggleMaximize") {
+      const sync = async () => {
+        const maximized = await desktopWindow.isMaximized();
+        button.title = maximized ? "还原" : "最大化";
+        button.setAttribute("aria-label",button.title);
+        button.firstElementChild.firstElementChild.setAttribute("d", maximized ? "M3 1h6v6M1 3h6v6H1z" : path);
+      };
+      window.addEventListener("resize", sync);
+      void sync();
+    }
+  }
 }
 
 function hideCtxMenu() {
@@ -5398,7 +5620,7 @@ function showCtxMenu(x, y, items) {
       state.pendingTwoStep = null;
     }
     hideCtxMenu();
-    void item.run();
+    void Promise.resolve().then(() => item.run()).catch(err => showToast(err.message));
   };
 }
 
@@ -5428,6 +5650,7 @@ document.addEventListener("contextmenu", (e) => {
         run: () => handleServiceAction("stop", svc.projectRoot, svc.name),
       },
       { id: "svc-restart:" + serviceKey(svc), label: "重启", run: () => handleServiceAction("restart", svc.projectRoot, svc.name) },
+      ...[["install","安装依赖"],...(svc.kind === "python" ? [] : [["build","全量编译"]]),...(["maven","gradle"].includes(svc.buildTool) ? [["incremental","增量编译"]] : [])].map(([action,label]) => ({id:action,label,run:()=>queueTitleBuild(action,svc.projectRoot,svc)})),
       { id: "svc-logs:" + serviceKey(svc), label: "日志", run: () => handleServiceAction("logs", svc.projectRoot, svc.name) },
     ]);
     return;
@@ -5451,6 +5674,10 @@ document.addEventListener("contextmenu", (e) => {
           await refreshAll();
         },
       },
+      ...[["install","安装项目依赖"],["build","全量编译项目"],["incremental","增量编译"]].map(([action,label]) => ({
+        id: action + ":" + p, label, run: () => queueTitleBuild(action, p)
+      })),
+      { id: "proj-directory:" + p, label: "打开目录", run: () => openImportModal(p) },
       { id: "proj-start:" + p, label: "全部启动", run: () => handleProjectBatchAction("start-all", p) },
       {
         id: "proj-stop:" + p,
@@ -5491,6 +5718,17 @@ document.addEventListener("contextmenu", (e) => {
         run: () => {
           state.selectedLaunchGroupId = gid;
           document.getElementById("btnStopGroup")?.click();
+        },
+      },
+      {
+        id: "lg-edit:" + gid,
+        label: "编辑",
+        run: () => {
+          setActivityView("groups");
+          state.selectedLaunchGroupId = gid;
+          state.selectedProject = null;
+          renderServices();
+          document.querySelector('[data-edit-group="' + CSS.escape(gid) + '"]')?.click();
         },
       },
       {

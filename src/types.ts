@@ -137,6 +137,9 @@ export interface ExternalProcessInfo {
 }
 
 export interface ServiceRuntimeInfo {
+  missingDependencies?: boolean;
+  needsBuild?: boolean;
+  readinessIssues?: Array<{ code: "missing_dependencies" | "needs_build"; label: string; commandPreview?: string; action: "install" | "full_build" }>;
   name: string;
   kind: ServiceKind;
   /** Unique display/lookup name of the owning project (alias or auto-disambiguated folder name) */
@@ -368,7 +371,7 @@ export interface LogQueryResult {
   entries: LogEntry[];
 }
 
-export interface HealthCheckResult {
+export interface HealthCheckResult extends Pick<ServiceRuntimeInfo, "needsBuild" | "missingDependencies" | "readinessIssues"> {
   serviceName: string;
   projectName?: string;
   serviceId?: string;
@@ -404,6 +407,9 @@ export interface ProjectRegistryFile {
 }
 
 export interface ProjectSummary {
+  unreadyCount?: number;
+  missingDepsCount?: number;
+  unbuiltCount?: number;
   path: string;
   projectRoot: string;
   alias?: string;
@@ -630,7 +636,8 @@ export interface EnvInventory {
   installJobs: EnvInstallJob[];
 }
 
-export type QueueTaskKind = "start" | "restart" | "compile" | "hot_reload";
+export type QueueTaskKind = "start" | "restart" | "compile" | "hot_reload"
+  | "install" | "full_build" | "incremental_build";
 
 export type QueueTaskStatus =
   | "queued"
@@ -699,6 +706,9 @@ export type DaemonEvent =
   | { type: "projects_changed"; timestamp: string; projects: string[] }
   | {
       type: "service_status";
+      needsBuild?: boolean;
+      missingDependencies?: boolean;
+      readinessIssues?: ServiceRuntimeInfo["readinessIssues"];
       timestamp: string;
       projectRoot: string;
       projectName?: string;

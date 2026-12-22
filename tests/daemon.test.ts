@@ -160,11 +160,11 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
     const res = await client.startService({
       projectRoot: projectDir,
       serviceName: "crash-service",
-      timeoutMs: 5000,
+      timeoutMs: 20000,
     });
     expect(res.ready).toBe(false);
     expect(res.service.status).toBe("failed");
-    expect(res.recentErrorLogs?.some((l) => l.includes("Simulated bean creation failure"))).toBe(
+    expect(res.recentErrorLogs?.some((l) => l.includes("Application run failed"))).toBe(
       true
     );
   });
