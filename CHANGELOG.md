@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-22
+
+v0.7.1 承接 v0.7.0 首个正式全平台安装包，修复 Windows 重启时序与桌面菜单/右键。
+
+### Fixed
+- **Windows 重启时序**：`serviceManager` 子进程 `exit` 监听若 `inst.child` 已换新则忽略迟到 exit，避免把新进程标失败。`restartService` 在 `startService` 返回 `ready: false` 且为端口冲突/暂占或进程早退时，`waitForPortIdle` 后再重试一次。`daemon.test.ts` 为 `DaemonServer` 使用独立临时 `stateDir`，`afterAll` 清理。
+- **桌面菜单与右键**：项目右键「全部停止」已有二次确认，`handleProjectBatchAction("stop-all")` 可 `skipConfirm` 跳过再确认；工具栏「全部停止」仍两步。文件→设置保留 `CmdOrCtrl+,`，查看→设置去掉重复 accelerator。
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

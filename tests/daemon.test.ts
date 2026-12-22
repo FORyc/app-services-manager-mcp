@@ -24,10 +24,20 @@ function getFreePort(): Promise<number> {
   });
 }
 
+async function rmDir(dir: string): Promise<void> {
+  await fs.rm(dir, {
+    recursive: true,
+    force: true,
+    maxRetries: process.platform === "win32" ? 10 : 0,
+    retryDelay: 100,
+  });
+}
+
 describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
   let daemon: DaemonServer;
   let client: DaemonClient;
   let projectDir: string;
+  let stateDir: string;
   let demoPort: number;
   let crashPort: number;
 
@@ -35,6 +45,7 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
     demoPort = await getFreePort();
     crashPort = await getFreePort();
     projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "spring-mcp-daemon-test-"));
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "spring-mcp-daemon-state-"));
 
     const configYaml = `services:
   demo-service:
@@ -57,19 +68,23 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
 
     daemon = new DaemonServer({
       port: 0,
+      stateDir,
       writeStateFile: false,
+      persistProjects: false,
       initialProjects: [projectDir],
     });
     const state = await daemon.start();
     client = new DaemonClient({
       port: state.port,
       autoStart: false,
+      stateDir,
     });
   });
 
   afterAll(async () => {
     await daemon.stop();
-    await fs.rm(projectDir, { recursive: true, force: true }).catch(() => undefined);
+    await rmDir(projectDir);
+    await rmDir(stateDir);
   });
 
   it("manages full start -> health -> logs -> restart -> stop lifecycle", async () => {
@@ -127,7 +142,10 @@ describe("Daemon HTTP API & Real Subprocess Lifecycle", () => {
       serviceName: "demo-service",
       timeoutMs: 10000,
     });
-    expect(restarted.ready).toBe(true);
+    expect(
+      restarted.ready,
+      `restart failed: ${restarted.message}\n${(restarted.recentErrorLogs ?? []).join("\n")}`
+    ).toBe(true);
     expect(restarted.service.pid).toBeGreaterThan(0);
     expect(restarted.service.pid).not.toBe(firstPid);
 

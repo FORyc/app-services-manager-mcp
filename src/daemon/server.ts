@@ -70,7 +70,7 @@ import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
-export const DAEMON_VERSION = "0.7.0";
+export const DAEMON_VERSION = "0.7.1";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();

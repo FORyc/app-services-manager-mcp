@@ -133,6 +133,8 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(jsText).toContain("function setActivityView");
       expect(jsText).toContain("pendingTwoStep");
       expect(jsText).toContain("showCtxMenu");
+      expect(jsText).toContain("skipConfirm");
+      expect(jsText).toContain('handleProjectBatchAction("stop-all", p, { skipConfirm: true })');
       expect(jsText).toContain("contextmenu");
       expect(jsText).not.toContain("asm-menu");
       expect(jsText).toContain("/api/queue");
@@ -281,6 +283,9 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
     expect(rust).toContain("tray-template-32.png");
     expect(rust).toContain("tray-light-32.png");
     expect(rust).toContain("CmdOrCtrl+O");
+    expect([...rust.matchAll(/CmdOrCtrl\+,/g)]).toHaveLength(1);
+    expect(rust).toContain('MenuItemBuilder::with_id("settings", "设置")');
+    expect(rust).toContain('MenuItemBuilder::with_id("view-settings", "设置")');
     expect(rust).toContain("TrayIconBuilder");
     expect(rust).toContain("TRAY_AVAILABLE");
     expect(rust).toContain("window.handleNativeMenu");

@@ -95,6 +95,17 @@ const FRONTEND_READY_REGEX =
 const DEFAULT_START_TIMEOUT_MS = 90_000;
 const BASE_DEBUG_PORT = 5005;
 
+function isTransientRestartStartFailure(result: StartServiceResult): boolean {
+  if (result.ready) return false;
+  if (result.portConflict) return true;
+  const haystack = [result.message, ...(result.recentErrorLogs ?? [])].join("\n");
+  if (/already (?:running|starting)/i.test(haystack)) return false;
+  return (
+    /occupied|EADDRINUSE|address already in use|port \d+ is already/i.test(haystack) ||
+    /exited prematurely|exited before staying ready/i.test(haystack)
+  );
+}
+
 interface ManagedInstance {
   key: string;
   service: DiscoveredService;
@@ -1559,6 +1570,7 @@ export class ServiceManager {
     child.stderr?.on("data", (buf: Buffer) => this.wireOutputStream(inst, "stderr", buf, onLine));
 
     child.once("error", (err) => {
+      if (inst.child !== child) return;
       inst.status = "failed";
       inst.lastError = err.message;
       inst.pid = undefined;
@@ -1569,6 +1581,8 @@ export class ServiceManager {
     });
 
     child.once("exit", (code, signal) => {
+      // Restart/replace: ignore a late exit from the previous child.
+      if (inst.child !== child) return;
       if (inst.stdoutRemainder) {
         this.logs(inst).push(inst.stdoutRemainder, "stdout");
         inst.stdoutRemainder = "";
@@ -1786,7 +1800,7 @@ export class ServiceManager {
     if (current.status === "external_running" && !hadManagedChild) {
       if (inst.lastPid && !isProcessAlive(inst.lastPid)) {
         await waitForPortIdle(service.port);
-        return this.startService(options);
+        return this.startServiceRetryingPortLinger(options, service.port);
       }
       return {
         service: current,
@@ -1800,7 +1814,20 @@ export class ServiceManager {
       await waitForPortIdle(service.port);
     }
 
-    return this.startService(options);
+    return this.startServiceRetryingPortLinger(options, service.port);
+  }
+
+  /** After stop, one extra start if the first hit port linger or a premature exit. */
+  private async startServiceRetryingPortLinger(
+    options: StartServiceOptions,
+    port: number
+  ): Promise<StartServiceResult> {
+    let started = await this.startService(options);
+    if (!started.ready && isTransientRestartStartFailure(started)) {
+      await waitForPortIdle(port);
+      started = await this.startService(options);
+    }
+    return started;
   }
 
   public async getLogs(
