@@ -58,6 +58,7 @@ import {
   isProcessAlive,
   isWindows,
   killProcessTree,
+  liveManagedPid,
   spawnManagedProcess,
 } from "./processTree.js";
 import {
@@ -98,6 +99,8 @@ interface ManagedInstance {
   service: DiscoveredService;
   child?: ChildProcess;
   pid?: number;
+  /** Last managed PID after the child exits. Only used to briefly waitForPortIdle — never a kill target. */
+  lastPid?: number;
   status: ServiceStatus;
   activeProfile?: string;
   debugPort?: number;
@@ -332,8 +335,7 @@ export class ServiceManager {
     for (const inst of this.instances.values()) {
       if (
         inst.service.projectRoot === resolved &&
-        inst.pid &&
-        isProcessAlive(inst.pid) &&
+        liveManagedPid(inst) &&
         (inst.status === "running" || inst.status === "starting")
       ) {
         activeInstances.push(inst);
@@ -689,9 +691,8 @@ export class ServiceManager {
   private getManagedPids(): Set<number> {
     const pids = new Set<number>();
     for (const inst of this.instances.values()) {
-      if (inst.pid && (inst.status === "running" || inst.status === "starting")) {
-        pids.add(inst.pid);
-      }
+      const pid = liveManagedPid(inst);
+      if (pid) pids.add(pid);
     }
     return pids;
   }
@@ -752,9 +753,10 @@ export class ServiceManager {
   ): Promise<ServiceRuntimeInfo> {
     const inst = this.getOrCreateInstance(service);
 
-    // Reconcile managed process liveness
+    // Reconcile managed process liveness from the ChildProcess, not a reused OS pid.
     if (inst.status === "running" || inst.status === "starting") {
-      if (!inst.pid || !isProcessAlive(inst.pid)) {
+      if (!liveManagedPid(inst)) {
+        if (inst.pid) inst.lastPid = inst.pid;
         inst.status = inst.status === "starting" ? "failed" : "stopped";
         inst.pid = undefined;
         inst.child = undefined;
@@ -1291,34 +1293,47 @@ export class ServiceManager {
     }
 
     if (current.status === "external_running") {
-      const occupant = await diagnosePort(service.port);
-      const wantsKill = Boolean(options.killOccupant && options.confirmPid);
-      if (wantsKill && occupant) {
-        const released = await releasePort({
-          port: service.port,
-          pid: options.confirmPid as number,
-          confirm: true,
-        });
-        if (!released.ok) {
+      const instForPort = this.getOrCreateInstance(service);
+      let occupant = await diagnosePort(service.port);
+      // Windows: taskkill can report our PID dead while the listen socket is still bound.
+      // That leftover is not a foreign process — wait for the port instead of refusing.
+      const leftoverOurs =
+        Boolean(instForPort.lastPid) &&
+        !isProcessAlive(instForPort.lastPid) &&
+        (!occupant?.pid || occupant.pid === instForPort.lastPid);
+      if (leftoverOurs && (await waitForPortIdle(service.port))) {
+        occupant = undefined;
+      }
+      if (occupant || (await checkPortListening(service.port))) {
+        if (!occupant) occupant = await diagnosePort(service.port);
+        const wantsKill = Boolean(options.killOccupant && options.confirmPid);
+        if (wantsKill && occupant) {
+          const released = await releasePort({
+            port: service.port,
+            pid: options.confirmPid as number,
+            confirm: true,
+          });
+          if (!released.ok) {
+            return {
+              service: current,
+              ready: false,
+              portConflict: { port: service.port, occupant: released.occupant ?? occupant },
+              message: released.message,
+            };
+          }
+        } else {
+          const pidNote = occupant?.pid ?? current.externalProcess?.pid;
           return {
-            service: current,
+            service: { ...current, portOccupant: occupant },
             ready: false,
-            portConflict: { port: service.port, occupant: released.occupant ?? occupant },
-            message: released.message,
+            portConflict: { port: service.port, occupant },
+            message: `Refusing to start "${service.name}": port ${service.port} is already occupied by an external process${
+              occupant?.processName ? ` (${occupant.processName}` : ""
+            }${pidNote ? `${occupant?.processName ? ", " : " ("}PID ${pidNote}` : ""}${
+              occupant?.processName || pidNote ? ")" : ""
+            }. Pass killOccupant=true and confirmPid to release after explicit confirmation.`,
           };
         }
-      } else {
-        const pidNote = occupant?.pid ?? current.externalProcess?.pid;
-        return {
-          service: { ...current, portOccupant: occupant },
-          ready: false,
-          portConflict: { port: service.port, occupant },
-          message: `Refusing to start "${service.name}": port ${service.port} is already occupied by an external process${
-            occupant?.processName ? ` (${occupant.processName}` : ""
-          }${pidNote ? `${occupant?.processName ? ", " : " ("}PID ${pidNote}` : ""}${
-            occupant?.processName || pidNote ? ")" : ""
-          }. Pass killOccupant=true and confirmPid to release after explicit confirmation.`,
-        };
       }
     }
 
@@ -1453,6 +1468,7 @@ export class ServiceManager {
 
     inst.child = child;
     inst.pid = child.pid;
+    if (child.pid) inst.lastPid = child.pid;
     inst.startedAt = new Date().toISOString();
     this.emitStatus(inst);
     void this.pluginManager?.emitHook("afterServiceStart", {
@@ -1626,6 +1642,7 @@ export class ServiceManager {
     const service = await this.resolveService(projectRootInput, serviceName);
     const current = await this.buildRuntimeInfo(service);
     const inst = this.getOrCreateInstance(service);
+    const targetPid = liveManagedPid(inst);
 
     if (current.status === "external_running") {
       return {
@@ -1639,11 +1656,12 @@ export class ServiceManager {
       };
     }
 
-    if (!inst.pid || !isProcessAlive(inst.pid)) {
+    if (!targetPid) {
       inst.status = "stopped";
       inst.pid = undefined;
       inst.child = undefined;
-      if (current.status === "running" || current.status === "starting") {
+      // lastPid is never a kill target; it only gates a brief wait for socket linger.
+      if (current.status === "running" || current.status === "starting" || inst.lastPid) {
         await waitForPortIdle(service.port);
       }
       this.emitStatus(inst);
@@ -1657,20 +1675,16 @@ export class ServiceManager {
         message: `Service "${service.name}" is already stopped.`,
       };
     }
-
-    const targetPid = inst.pid;
     inst.status = "stopped";
     inst.logBuffer.push(`[asm-mcp] Stopping process tree for PID ${targetPid}...`, "stdout");
 
     await this.arthasManager.onServiceStopped(service.projectRoot, service.name);
     const killed = await killProcessTree(targetPid);
+    if (inst.pid) inst.lastPid = inst.pid;
     inst.pid = undefined;
     inst.child = undefined;
-    // Windows taskkill can report the PID dead while the listen socket is still bound.
-    if (!(await waitForPortIdle(service.port))) {
-      await killProcessTree(targetPid);
-      await waitForPortIdle(service.port);
-    }
+    // Wait for socket linger only — never kill lastPid (OS may reuse it).
+    await waitForPortIdle(service.port);
     this.emitStatus(inst);
     void this.pluginManager?.emitHook("serviceStop", {
       projectRoot: service.projectRoot,
@@ -1694,9 +1708,21 @@ export class ServiceManager {
 
   public async restartService(options: StartServiceOptions): Promise<StartServiceResult> {
     const service = await this.resolveService(options.projectRoot, options.serviceName);
+    const inst = this.getOrCreateInstance(service);
+    // Snapshot before buildRuntimeInfo: liveness reconciliation clears pid and may
+    // relabel a dying managed process as external_running (Windows port linger).
+    const hadManagedChild =
+      inst.status === "running" ||
+      inst.status === "starting" ||
+      Boolean(liveManagedPid(inst));
+
     const current = await this.buildRuntimeInfo(service);
 
-    if (current.status === "external_running") {
+    if (current.status === "external_running" && !hadManagedChild) {
+      if (inst.lastPid && !isProcessAlive(inst.lastPid)) {
+        await waitForPortIdle(service.port);
+        return this.startService(options);
+      }
       return {
         service: current,
         ready: false,
@@ -1704,8 +1730,9 @@ export class ServiceManager {
       };
     }
 
-    if (current.status === "running" || current.status === "starting") {
+    if (hadManagedChild || current.status === "running" || current.status === "starting") {
       await this.stopService(options.projectRoot, options.serviceName);
+      await waitForPortIdle(service.port);
     }
 
     return this.startService(options);
@@ -2250,11 +2277,21 @@ export class ServiceManager {
     await this.arthasManager.shutdownAll().catch(() => undefined);
     const stops: Promise<unknown>[] = [];
     for (const inst of this.instances.values()) {
-      if (inst.pid && isProcessAlive(inst.pid)) {
-        stops.push(killProcessTree(inst.pid, 2000));
-        inst.pid = undefined;
-        inst.child = undefined;
-        inst.status = "stopped";
+      const pid = liveManagedPid(inst);
+      const port = inst.service.port;
+      const waitPort = Boolean(pid || inst.lastPid);
+      inst.pid = undefined;
+      inst.child = undefined;
+      inst.status = "stopped";
+      if (pid) {
+        stops.push(
+          (async () => {
+            await killProcessTree(pid, isWindows() ? 4000 : 2000);
+            await waitForPortIdle(port);
+          })()
+        );
+      } else if (waitPort) {
+        stops.push(waitForPortIdle(port));
       }
     }
     await Promise.allSettled(stops);

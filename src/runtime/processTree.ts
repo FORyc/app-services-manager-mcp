@@ -16,6 +16,26 @@ export function isProcessAlive(pid: number | undefined): boolean {
   }
 }
 
+/** True only while this ChildProcess has not exited (not a reused OS pid). */
+export function isLiveChildProcess(child: ChildProcess | undefined | null): boolean {
+  if (!child) return false;
+  return child.exitCode === null && child.signalCode === null;
+}
+
+/**
+ * PID of the currently live managed child. Never returns a stale `lastPid`:
+ * after the ChildProcess exits, the OS may reuse that pid for an unrelated tree.
+ */
+export function liveManagedPid(inst: {
+  child?: ChildProcess;
+  pid?: number;
+}): number | undefined {
+  if (!isLiveChildProcess(inst.child)) return undefined;
+  const pid = inst.child?.pid ?? inst.pid;
+  if (!pid || pid <= 0) return undefined;
+  return pid;
+}
+
 /**
  * Spawn a managed child process with cross-platform process-group isolation.
  * On POSIX, detached: true gives the child its own process group (pgid === pid)

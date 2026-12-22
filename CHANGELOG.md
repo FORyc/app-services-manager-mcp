@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-22
+
+v0.5.1 是承接 v0.5.0 全部新特性的**首个正式全平台安装包版本**（v0.5.0 因 Windows 打包测试未通过而未发 Release）。
+
+### Fixed
+- **Windows 打包 `npm test`**：`service-overrides.json` 断言改为解析 JSON 后比对 `projectRoot`（Windows 下 `JSON.stringify` 会把 `\` 转义成 `\\`，原始 `toContain(path.resolve(...))` 误报）。
+- **增强 Windows 下 `restart_service` 端口释放等待与诊断日志**：restart 失败时打印 `message` 与 `recentErrorLogs`；对受管进程退出后的端口残留先 `waitForPortIdle` 再启动。`lastPid` 仅用于短暂等待，**绝不用作 `killProcessTree` 目标**，也不能绕过 `external_running` 去杀外部进程。
+- **Windows 测试 `afterAll` `fs.rm` `EBUSY`**：`Daemon.stop()` 结束仍存活的受管子进程并等待端口空闲；`mcp.test.ts` 使用隔离 `stateDir`，Windows 上 `fs.rm` 带 `maxRetries` / `retryDelay`，失败仍抛出以便暴露进程泄漏。
+
 ## [0.5.0] - 2026-12-21
 
 ### Added
