@@ -30,8 +30,8 @@
   --topbar-height: 38px;
   --statusbar-height: 24px;
   --drawer-width: 380px;
-  --service-row-min: 52px;
-  --service-row-max: 58px;
+  --service-row-min: 48px;
+  --service-row-max: 52px;
 
   --bg-elev: var(--bg-elevated);
   --bg-card: var(--panel);
@@ -2454,3 +2454,31 @@ body.sidebar-folded { --sidebar-width:0px; }
 #selfResult[data-status="error"] { color:var(--danger); }
 .mcp-page-inner input,.mcp-page-inner select { max-width:100%; min-width:0; box-sizing:border-box; color:var(--text); background:var(--bg-elevated); border:1px solid var(--border); border-radius:5px; padding:5px; }
 .mcp-client-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.target-project { color:var(--text-muted); }
+.target-service { color:var(--text); font-weight:500; }
+.op-pill { font:11px var(--font-mono); padding:1px 6px; border-radius:5px; background:var(--bg-elevated); border:1px solid var(--border); color:var(--text-muted); cursor:pointer; }
+.op-pill:hover { border-color:var(--accent-border); color:var(--text); }
+#scopeChip { background:var(--accent-soft); border-color:var(--accent-border); }
+.operation-controls, #operationLines, .operation-active #logBody, .operation-active #logControlsLive > :not(#btnCloseLogs) { display:none; }
+.operation-active .operation-controls, .operation-active #operationLines { display:block; }
+.ready-diagnostics { font:12px var(--font-mono); font-variant-numeric:tabular-nums; line-height:1.6; }
+.readiness-ready { background:var(--green-bg); color:var(--success); }
+.readiness-port_listening { background:color-mix(in srgb,var(--cyan) 16%,transparent); color:var(--cyan); }
+.readiness-pending,.queue-item.status-running .queue-status-pill { background:var(--accent-soft); color:var(--accent); }
+.readiness-pending .dot { background:var(--accent); animation:pulse 1.5s infinite; }
+.ownership-warning,.readiness-ownership_suspect,.queue-item.status-cancelling .queue-status-pill { background:var(--amber-bg); color:var(--warning); }
+.readiness-ownership_suspect .dot { background:var(--warning); }
+.failure-link,.failure-card { background:var(--red-bg); color:var(--danger); }
+.failure-link { height:22px; }
+.failure-card { border:1px solid color-mix(in srgb,var(--danger) 38%,transparent); border-radius:8px; padding:10px 12px; }
+.failure-card pre { background:var(--log-bg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font:11.5px var(--font-mono); white-space:pre-wrap; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
+#readyTimeoutSec { width:80px; box-sizing:border-box; }
+
+@keyframes readiness-pulse { 50% { opacity:.5; } }
+@media (prefers-reduced-motion:no-preference) { .readiness-pending .dot,.queue-item.status-running .queue-status-pill { animation: readiness-pulse 1.5s infinite; } }
+.queue-item.outcome-completed .queue-status-pill { background:var(--green-bg); color:var(--success); }
+.queue-item.outcome-failed .queue-status-pill { background:var(--red-bg); color:var(--danger); }
+.queue-item.outcome-cancelled .queue-status-pill { color:var(--text-muted); }
+.queue-item.status-cancelling .queue-status-pill::before { content:""; display:inline-block; width:.65em; height:.65em; margin-right:4px; border:1px solid currentColor; border-right-color:transparent; border-radius:50%; }
+@keyframes queue-spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion:no-preference) { .queue-item.status-cancelling .queue-status-pill::before { animation:queue-spin 1s linear infinite; } }

@@ -16,6 +16,7 @@ import type {
   PortOccupant,
   ProjectSummary,
   ResolvedServiceRef,
+  TargetSelector,
   LogQueryResult,
   SaveOverrideResult,
   ServiceParamOverride,
@@ -199,7 +200,7 @@ export class DaemonClient {
     });
     const data = (await res.json()) as T & { error?: string };
     if (!res.ok) {
-      throw new Error(data.error || `Daemon HTTP ${res.status} on ${method} ${endpoint}`);
+      throw Object.assign(new Error(data.error || `Daemon HTTP ${res.status} on ${method} ${endpoint}`), data);
     }
     return data;
   }
@@ -221,11 +222,7 @@ export class DaemonClient {
     return res.projects;
   }
 
-  public async resolveService(input: {
-    serviceName: string;
-    project?: string;
-    projectRoot?: string;
-  }): Promise<ResolvedServiceRef> {
+  public async resolveService(input: TargetSelector): Promise<ResolvedServiceRef> {
     return this.requestJson<ResolvedServiceRef>("POST", "/api/resolve", input);
   }
 
@@ -242,8 +239,9 @@ export class DaemonClient {
     return this.requestJson<StartServiceResult>("POST", "/services/start", options);
   }
 
-  public async stopService(projectRoot: string, serviceName: string): Promise<StopServiceResult> {
+  public async stopService(projectRoot: string, serviceName: string, idempotencyKey?: string): Promise<StopServiceResult> {
     return this.requestJson<StopServiceResult>("POST", "/services/stop", {
+      idempotencyKey,
       projectRoot,
       serviceName,
     });
@@ -251,6 +249,11 @@ export class DaemonClient {
 
   public async restartService(options: StartServiceOptions): Promise<StartServiceResult> {
     return this.requestJson<StartServiceResult>("POST", "/services/restart", options);
+  }
+
+  public async getOperationLogs(projectRoot: string, serviceName: string, opId: string | undefined, cursor = 0, limit = 80) {
+    const params = new URLSearchParams({ projectRoot, serviceName, ...(opId ? { opId } : {}), cursor: String(cursor), limit: String(limit) });
+    return this.requestJson("GET", `/services/logs?${params}`);
   }
 
   public async getLogs(

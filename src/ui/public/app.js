@@ -172,6 +172,14 @@ async function api(url, options) {
   const res = await fetch(url, { ...(options || {}), headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || data.message || "HTTP " + res.status);
+  if (data.deduplicated === true && data.opId) {
+    reusedOperations.add(data.opId);
+    if (reusedOperations.size > 100) reusedOperations.delete(reusedOperations.values().next().value);
+    setTimeout(() => {
+      showToast("相同操作正在执行，已复用 #" + data.opId.slice(0,9), 3000);
+      document.getElementById("toast").insertAdjacentHTML("beforeend", opPill(data.opId,"查看进度"));
+    }, 0);
+  }
   return data;
 }
 
@@ -503,7 +511,7 @@ function buildButton(action,label,svc) {
 function readinessActions(svc) {
   const task = findQueueTaskForService(svc.projectRoot,svc.name);
   if (task && ["install","full_build","incremental_build"].includes(task.kind)) {
-    return buildButton("logs",QUEUE_KIND_LABELS[task.kind]+"中 · 查看日志",svc) + buildButton("cancel","取消",svc);
+    return buildButton("logs",QUEUE_KIND_LABELS[task.kind]+"中 · 查看日志",svc) + (task.cancellable === true ? buildButton("cancel","取消",svc) : '<button disabled title="为避免误杀外部进程，当前任务不支持中途取消">不可取消</button>');
   }
   const recent = state.queue?.recent?.find(t=>t.serviceName === svc.name && t.projectRoot === svc.projectRoot && ["install","full_build","incremental_build"].includes(t.kind));
   if (recent?.status === "failed" && (svc.missingDependencies || svc.needsBuild)) return buildButton("logs",QUEUE_KIND_LABELS[recent.kind]+"失败 · 查看日志",svc);
@@ -527,7 +535,7 @@ document.addEventListener("click", event => {
   if (btn.dataset.build === "logs" && svc) return openLogDrawer(svc.projectRoot,svc.name);
   if (btn.dataset.build === "cancel" && svc) {
     const task = findQueueTaskForService(svc.projectRoot,svc.name);
-    if (task) void api("/api/queue/"+encodeURIComponent(task.id)+"/cancel",{method:"POST"}).catch(e=>showToast(e.message));
+    if (task?.cancellable === true) void api("/api/queue/"+encodeURIComponent(task.id)+"/cancel",{method:"POST"}).catch(e=>showToast(e.message));
     return;
   }
   void queueTitleBuild(btn.dataset.build, svc?.projectRoot || state.selectedProject, svc).catch(e=>showToast(e.message));
@@ -546,7 +554,7 @@ function warnAndQueueBadges(svc) {
   const pendingBadge = svc.pendingRestart
     ? `<span class="badge badge-pending badge-must">重启后生效</span>`
     : "";
-  const waitBadge = svc.waitingOn
+  const waitBadge = svc.waitingForService ? `<span class="badge badge-waiting">等待 ${escapeHtml(svc.waitingForService)} 就绪 (<span data-wait-start="${Date.now() - (svc.waitElapsedSec || 0) * 1000}" data-wait-limit="${Number(svc.waitTimeoutSec)}">${escapeHtml(svc.waitElapsedSec)}</span>s/${escapeHtml(svc.waitTimeoutSec)}s)</span>` : svc.waitingOn
     ? `<span class="badge badge-waiting badge-must">等待依赖 · ${escapeHtml(svc.waitingOn)}</span>`
     : "";
   const mwMiss = offlineMiddlewareForService(svc);
@@ -649,11 +657,12 @@ function renderServiceCard(svc) {
         <div class="service-card service-row${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
           <div class="service-top">
             <div class="service-id">
-              <span class="status-pill status-${svc.status}">
+              <span class="status-pill status-${svc.status} readiness-${escapeHtml(svc.readinessState)}" title="${escapeHtml([svc.readinessDetail,svc.readinessCheckedAt].filter(Boolean).join(" · "))}">
                 <span class="dot ${isRunning ? "dot-online" : svc.status === "failed" ? "dot-offline" : "dot-idle"}"></span>
-                ${statusLabel}
+                ${statusLabel}${(isRunning || svc.readinessState === "ownership_suspect") && readinessLabels[svc.readinessState] ? " · " + readinessLabels[svc.readinessState] : ""}
               </span>
               <span class="service-name">${escapeHtml(svc.name)}</span>
+              ${svc.lastFailure ? `<button class="failure-link" data-failure-key="${escapeHtml(key)}">${failureLabels[svc.lastFailure.stage]} · 看摘要</button>` : ""}
               ${feBadge}
               ${isPython || isGo ? "" : `<span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>`}
               ${ideaBadge}
@@ -680,6 +689,24 @@ function renderServiceCard(svc) {
       `;
     }
 
+const readinessLabels = { ready:"已就绪", port_listening:"端口已监听", pending:"就绪中", ownership_suspect:"进程归属存疑", unknown:"就绪状态未知" };
+const failureLabels = { install:"依赖安装失败", build:"构建失败", start:"启动失败", unknown:"操作失败" };
+let operationView;
+let operationRequest = 0;
+const reusedOperations = new Set();
+function breadcrumb(s) {
+  return `<span class="target-project">${escapeHtml(s.projectName || projectLabel(s.projectRoot))} / </span><strong class="target-service">${escapeHtml(s.serviceName || s.name)}</strong>`;
+}
+function opPill(id, label) {
+  return id ? `<button class="op-pill" title="${escapeHtml(id)}" data-operation="${escapeHtml(id)}">${escapeHtml(label || "#" + id.slice(0,9))}</button>` : "";
+}
+function failureCard(f) {
+  if (!f) return "";
+  const exit = f.exitCode == null ? "退出码未知" : "exit " + f.exitCode;
+  return `<section class="failure-card" tabindex="-1"><strong>${failureLabels[f.stage]}</strong> · ${escapeHtml(exit)} ${opPill(f.opId)}
+    <pre title="${escapeHtml(f.firstFatalError)}">${escapeHtml(f.firstFatalError || "未提取到明确致命错误行，请查看本次完整日志")}</pre>
+    ${f.suggestion ? "<p>" + escapeHtml(f.suggestion) + "</p>" : ""}${opPill(f.opId,"查看本次日志")} <button data-copy-summary="${escapeHtml([f.opId,failureLabels[f.stage],exit,f.firstFatalError].filter(Boolean).join("\n"))}">复制摘要</button></section>`;
+}
 function renderDetailDrawer() {
   const drawer = document.getElementById("detailDrawer");
   const body = document.getElementById("detailBody");
@@ -697,7 +724,7 @@ function renderDetailDrawer() {
   const isStarting = svc.status === "starting";
   const isExternal = svc.status === "external_running";
   document.getElementById("detailTitle").textContent = svc.name;
-  document.getElementById("detailSubtitle").textContent = svc.serviceId || key;
+  document.getElementById("detailSubtitle").innerHTML = breadcrumb(svc) + (svc.lastOperation ? " · 最近操作 " + opPill(svc.lastOperation.opId) + ` <button data-copy-summary="${escapeHtml(svc.lastOperation.opId)}">复制</button>` : "");
   const headBadges = document.getElementById("detailHeadBadges");
   if (headBadges) {
     headBadges.innerHTML =
@@ -733,6 +760,11 @@ function renderDetailDrawer() {
       ? `<button class="btn btn-sm btn-primary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">立即重启</button>`
       : "";
   body.innerHTML = `
+    ${failureCard(operationView && operationView.targetId === svc.targetId ? operationView.failureSummary : svc.lastFailure)}
+    <div class="ready-diagnostics"><div>进程状态　${escapeHtml(STATUS_LABELS[svc.processState || svc.status])} · PID ${escapeHtml(svc.pid ?? "未知")} · ${formatUptime(svc.uptimeSeconds)}</div>
+    <div>就绪状态　${readinessLabels[svc.readinessState] || "未知"} · ${escapeHtml(svc.readinessDetail)}</div>
+    <div>检测时间　${svc.readinessCheckedAt ? fmtTime(svc.readinessCheckedAt) : "未知"} <button data-recheck title="重新检测">↻</button></div>
+    ${svc.readinessState === "ownership_suspect" ? `<div class="ownership-warning">受管 PID ${escapeHtml(svc.managedPid ?? "未知")} · 监听 PID ${escapeHtml(svc.listenerPid ?? "未知")}</div>` : ""}</div>
     ${svc.missingDependencies || svc.needsBuild ? '<div class="readiness-guide">'+readinessActions(svc)+(svc.readinessIssues || []).map(issue=>'<small class="mono">'+escapeHtml(issue.commandPreview || issue.label)+'</small>').join("")+'</div>' : ""}
     <div class="service-badges">${warnAndQueueBadges(svc)}</div>
     <div class="service-specs">
@@ -1100,6 +1132,12 @@ function topoOrderMembers(members) {
   return order.length === names.length ? order : names;
 }
 
+setInterval(() => {
+  document.querySelectorAll("[data-wait-start]").forEach(el => {
+    el.textContent = String(Math.min(Number(el.dataset.waitLimit), Math.floor((Date.now() - Number(el.dataset.waitStart)) / 1000)));
+  });
+}, 1000);
+
 function renderLaunchGroupMain() {
   if (state.editingLaunchGroup) {
     const group =
@@ -1169,6 +1207,7 @@ function renderLaunchGroupEditor(group) {
     })
     .join("");
   return `<div class="lg-editor">
+    <label>就绪等待 (秒) <input id="readyTimeoutSec" type="number" min="0" step="1" value="${draft.readyTimeoutSec ?? 0}"></label>
     <div class="ov-field"><label>名称</label><input class="input" id="lgNameInput" value="${escapeHtml(draft.name || "")}" /></div>
     <div class="ov-field"><label>项目</label><select class="select" id="lgProjectInput">${projectOpts}</select></div>
     ${cycle ? `<div class="lg-cycle-msg">循环依赖: ${escapeHtml(cycle)}</div>` : ""}
@@ -1520,12 +1559,14 @@ function renderLogServiceTabs() {
 function ensureLogPoller() {
   clearInterval(state.logTimer);
   state.logTimer = setInterval(() => {
-    if (state.activeLogTab === "live") void fetchLogs();
+    if (operationView?.follow && !operationView.hasMore) void loadOperation(operationView.id,true);
+    else if (state.activeLogTab === "live" && !operationView) void fetchLogs();
     else if (state.activeLogTab === "errors") void fetchLogErrors();
   }, 4000);
 }
 
 function applyActiveLogService(key) {
+  resetOperationView();
   const tab = state.logServiceTabs.find((t) => t.key === key);
   if (!tab) {
     closeLogDrawer();
@@ -1576,6 +1617,7 @@ function closeOneLogServiceTab(key) {
 }
 
 function setLogTab(tab) {
+  if (tab !== "live" && operationView) resetOperationView();
   state.activeLogTab = tab;
   if (tab === "live" || tab === "errors") persistActiveLogFilters();
   const live = tab === "live";
@@ -1642,6 +1684,7 @@ function openLogDrawer(projectRoot, serviceName, initialTab = "live") {
 }
 
 function closeLogDrawer() {
+  resetOperationView();
   state.activeLogService = null;
   state.activeLogServiceKey = null;
   state.logServiceTabs = [];
@@ -1947,7 +1990,7 @@ function findServiceForActivity(ev) {
     );
     if (hit) return hit;
   }
-  return named[0] || byId || null;
+  return byId || (!project && named.length === 1 ? named[0] : null);
 }
 
 function openLogsForActivity(tab) {
@@ -1979,7 +2022,14 @@ function renderAgentActivityBar() {
   const summaryText = document.getElementById("agentActivitySummaryText") || summary;
   if (summaryText) {
     const text = formatAgentActivityLine(latest);
-    summaryText.textContent = text;
+    const id = latest?.opId || latest?.resultSummary?.match(/opId=(op_[\w-]+)/)?.[1];
+    const targetId = latest?.targetId || latest?.resultSummary?.match(/targetId=([^\s·,]+)/)?.[1];
+    const svc = state.services.find(s => targetId && s.targetId === targetId) || (latest && findServiceForActivity(latest));
+    if (svc) summaryText.innerHTML = escapeHtml(latest.tool) + " " + breadcrumb(svc) + " " + opPill(id);
+    else if (id) summaryText.innerHTML = escapeHtml(latest.tool) + " " + opPill(id);
+    else summaryText.textContent = text;
+    if (id) summaryText.dataset.operation = id;
+    else delete summaryText.dataset.operation;
     if (summary) summary.title = text;
   }
   const btnDismiss = document.getElementById("btnAgentDismiss");
@@ -2106,6 +2156,8 @@ function connectSse() {
     try {
       const data = JSON.parse(ev.data);
       if (data.queue) {
+        if (data.queue.recent?.[0]?.opId && data.queue.recent[0].opId !== state.queue?.recent?.[0]?.opId)
+          void refreshAll().catch(e => console.warn(e.message));
         state.queue = data.queue;
         renderQueueChrome();
         if (typeof window.__renderQueueModal === "function") window.__renderQueueModal();
@@ -2339,6 +2391,7 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
       state.editingLaunchGroup = {
         id: g.source === "yaml" ? "" : g.id,
         name: g.name,
+        readyTimeoutSec: g.readyTimeoutSec,
         projectRoot: g.projectRoot,
         members: (g.members || []).map((m) => ({ serviceName: m.serviceName, dependsOn: [...(m.dependsOn || [])] })),
       };
@@ -2688,6 +2741,7 @@ function renderSystemLogs() {
     .slice()
     .reverse()
     .map((e) => {
+      const target = state.services.find(s => s.targetId === (e.targetId || e.meta?.targetId));
       const hasDetail = e.stack || (e.meta && Object.keys(e.meta).length);
       return (
         '<div class="syslog-row lvl-' + escapeHtml(e.level) + (e.level === "ERROR" && e.stack ? " open" : "") + '">' +
@@ -2695,6 +2749,7 @@ function renderSystemLogs() {
         '<span class="syslog-time mono">' + escapeHtml(fmtTime(e.timestamp)) + "</span>" +
         '<span class="syslog-tag tag-' + escapeHtml(e.level) + '">' + escapeHtml(e.level) + "</span>" +
         '<span class="syslog-tag src-tag">' + escapeHtml(e.source) + "</span>" +
+        (target ? breadcrumb(target) : "") + opPill(e.opId || e.meta?.opId) +
         '<span class="syslog-event">' + escapeHtml(e.event) + "</span>" +
         '<span class="syslog-msg">' + escapeHtml(e.message) + "</span>" +
         (hasDetail ? '<span class="syslog-time">详情 ▾</span>' : "") +
@@ -2717,6 +2772,7 @@ function renderAgentCalls() {
     .slice()
     .reverse()
     .map((c) => {
+      const target = state.services.find(s => s.targetId === c.targetId);
       const argsText = JSON.stringify(c.args ?? {});
       return (
         '<div class="syslog-row ' + (c.ok ? "" : "call-error") + (!c.ok ? " open" : "") + '">' +
@@ -2725,6 +2781,7 @@ function renderAgentCalls() {
         '<span class="syslog-tag ' + (c.ok ? "tag-ok" : "tag-ERROR") + '">' + (c.ok ? "成功" : "失败") + "</span>" +
         '<span class="syslog-tag tool-tag">' + escapeHtml(c.tool) + "</span>" +
         '<span class="syslog-tag src-tag">' + escapeHtml(c.client) + "</span>" +
+        (target ? breadcrumb(target) : "") + opPill(c.opId) +
         '<span class="syslog-msg mono">' + escapeHtml(argsText) + " → " + escapeHtml(c.ok ? c.resultSummary : c.error || c.resultSummary) + "</span>" +
         '<span class="syslog-tag dur-badge">' + escapeHtml(String(c.durationMs)) + " ms</span>" +
         "</div>" +
@@ -4328,6 +4385,7 @@ async function saveLaunchGroupFromEditor() {
       body: JSON.stringify({
         name: draft.name,
         projectRoot: draft.projectRoot,
+        readyTimeoutSec: draft.readyTimeoutSec ?? 0,
         members: draft.members || [],
       }),
     });
@@ -4508,6 +4566,7 @@ async function loadQueueSnapshot() {
   const STATUS = {
     queued: "排队中",
     running: "执行中",
+    completed: "已完成",
     succeeded: "成功",
     failed: "失败",
     cancelled: "已取消",
@@ -4538,21 +4597,20 @@ async function loadQueueSnapshot() {
     if (btnPause) btnPause.textContent = q.config.paused ? "恢复调度" : "暂停调度";
   }
 
-  function renderTask(task, canCancel) {
-    const sid = task.serviceId || task.serviceName;
+  function renderTask(task) {
     const kind = KIND[task.kind] || task.kind;
     const pos = task.position ? " · 第 " + task.position + " 位" : "";
     const dur = task.durationMs != null ? " · " + task.durationMs + "ms" : "";
     const msg = task.error || task.message || "";
     return (
       '<div class="queue-item status-' +
-      escapeHtml(task.status) +
+      escapeHtml(task.state) + " outcome-" + escapeHtml(task.outcome || "") + '" data-queue-op="' + escapeHtml(task.opId) +
       '">' +
       '<div class="queue-item-main">' +
       '<div class="queue-item-title">' +
       escapeHtml(kind) +
       " · " +
-      escapeHtml(sid) +
+      breadcrumb(task) + " " + opPill(task.opId) + (task.deduplicated === true || reusedOperations.has(task.opId) ? ' <span class="badge">复用已有操作</span>' : "") +
       "</div>" +
       '<div class="queue-item-meta mono">' +
       escapeHtml(SOURCE[task.source] || task.source) +
@@ -4563,13 +4621,13 @@ async function loadQueueSnapshot() {
       "</div>" +
       '<div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">' +
       '<span class="queue-status-pill">' +
-      escapeHtml(STATUS[task.status] || task.status) +
+      escapeHtml(({queued:"等待中",running:"运行中",cancelling:"正在取消",finished:"已结束"})[task.state] || task.status) + (task.outcome ? " · " + escapeHtml(STATUS[task.outcome] || task.outcome) : "") +
       "</span>" +
-      (canCancel
+      (task.cancellable === true
         ? '<button class="btn btn-xs btn-ghost danger-text" data-cancel-task="' +
           escapeHtml(task.id) +
           '">取消</button>'
-        : "") +
+        : task.state === "finished" ? opPill(task.opId,"看日志") : `<button disabled title="为避免误杀外部进程，当前任务不支持中途取消">${task.state === "cancelling" ? "清理中…" : "不可取消"}</button>`) +
       "</div></div>"
     );
   }
@@ -4585,13 +4643,13 @@ async function loadQueueSnapshot() {
     const active = [...(q.running || []), ...(q.queued || [])];
     if (activeList) {
       activeList.innerHTML = active.length
-        ? active.map((t) => renderTask(t, t.status === "queued" || ["install","full_build","incremental_build"].includes(t.kind))).join("")
+        ? active.map(renderTask).join("")
         : '<div class="queue-empty">当前没有运行或排队中的任务</div>';
     }
     if (recentList) {
       const recent = q.recent || [];
       recentList.innerHTML = recent.length
-        ? recent.map((t) => renderTask(t, false)).join("")
+        ? recent.map(renderTask).join("")
         : '<div class="queue-empty">暂无最近完成记录</div>';
     }
   }
@@ -5778,3 +5836,86 @@ document.addEventListener("keydown", (e) => {
 
 window.handleNativeMenu = handleNativeMenu;
 window.setActivityView = setActivityView;
+
+function resetOperationView() {
+  operationRequest++;
+  document.querySelector("#logDrawer > .failure-card")?.remove();
+  operationView = null;
+  document.getElementById("logDrawer").classList.remove("operation-active");
+}
+async function loadOperation(id, more = false) {
+  if (!more && operationView) operationView.follow = false;
+  const request = more ? operationView : {id,cursor:0};
+  if (!request || request.loading) return;
+  const sequence = ++operationRequest;
+  request.loading = true;
+  try {
+    const page = await api("/api/operations/" + encodeURIComponent(id) + "/logs?cursor=" + request.cursor + "&limit=80");
+    if (sequence !== operationRequest) return;
+    if (!more) {
+      let svc = state.services.find(s => s.targetId === page.targetId);
+      if (!svc) {
+        state.selectedProject = null;
+        await refreshAll();
+        if (sequence !== operationRequest) return;
+        svc = state.services.find(s => s.targetId === page.targetId);
+      }
+      if (!svc && page.serviceName === "@project" && page.projectId)
+        svc = { projectRoot:page.projectId, name:"@project" };
+      if (!svc) throw new Error("找不到操作对应的服务");
+      setActivityView("services");
+      state.selectedLaunchGroupId = null;
+      state.selectedProject = svc.projectRoot;
+      state.collapsedProjects.delete(svc.projectRoot);
+      state.listFilter = "all";
+      state.statusFilter = null;
+      document.getElementById("serviceSearch").value = "";
+      renderSidebar();
+      state.selectedServiceKey = svc.name === "@project" ? null : serviceKey(svc);
+      state.detailTab = "overview";
+      openLogDrawer(svc.projectRoot,svc.name);
+      operationView = request;
+      document.getElementById("queueModal").classList.add("hidden");
+      document.getElementById("logDrawer").classList.add("operation-active");
+      document.getElementById("scopeChip").textContent = "仅看 #" + id.slice(0,9) + " ×";
+      document.getElementById("operationLines").textContent = "";
+    }
+    Object.assign(request,{follow:page.state !== "finished",hasMore:page.hasMore,cursor:page.nextCursor,targetId:page.targetId,failureSummary:page.failureSummary});
+    const output = document.getElementById("operationLines");
+    if (!more && page.serviceName === "@project") output.insertAdjacentHTML("beforebegin", failureCard(page.failureSummary));
+    for (const line of page.lines) {
+      if (page.failureSummary?.firstFatalError && line.includes(page.failureSummary.firstFatalError)) {
+        const mark = document.createElement("mark");
+        mark.textContent = line + "\n";
+        output.append(mark);
+        mark.scrollIntoView({block:"nearest"});
+      } else output.append(document.createTextNode(line + "\n"));
+    }
+    document.getElementById("operationMore").hidden = !page.hasMore;
+    renderServices();
+    renderDetailDrawer();
+  } catch (error) { showToast(error.message); }
+  finally { request.loading = false; }
+}
+document.addEventListener("input", e => {
+  if (e.target.id === "readyTimeoutSec" && state.editingLaunchGroup)
+    state.editingLaunchGroup.readyTimeoutSec = Math.max(0, Math.floor(Number(e.target.value) || 0));
+});
+document.addEventListener("click", e => {
+  const el = e.target.closest("[data-operation],[data-queue-op],[data-copy-summary],[data-recheck],[data-failure-key],#scopeChip,#operationMore");
+  if (!el || e.target.closest("[data-cancel-task],button:disabled")) return;
+  e.stopPropagation();
+  if (el.dataset.copySummary !== undefined) navigator.clipboard.writeText(el.dataset.copySummary).catch(err => showToast(err.message));
+  else if (el.id === "scopeChip") { resetOperationView(); renderDetailDrawer(); }
+  else if (el.id === "operationMore") void loadOperation(operationView.id,true);
+  else if (el.hasAttribute("data-recheck")) {
+    const svc = findServiceByKey(state.selectedServiceKey);
+    void api("/services/health?" + new URLSearchParams({projectRoot:svc.projectRoot,serviceName:svc.name})).then(refreshAll).catch(err => showToast(err.message));
+  } else if (el.dataset.failureKey) {
+    resetOperationView();
+    state.selectedServiceKey = el.dataset.failureKey;
+    state.detailTab = "overview";
+    renderDetailDrawer();
+    document.querySelector(".failure-card")?.focus();
+  } else void loadOperation(el.dataset.operation || el.dataset.queueOp);
+}, true);

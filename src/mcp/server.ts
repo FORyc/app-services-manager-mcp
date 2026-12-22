@@ -7,7 +7,7 @@ import type { PluginMcpTool } from "../plugins/types.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DaemonClient } from "../daemon/client.js";
-import type { LogLevel, ServiceRuntimeInfo } from "../types.js";
+import type { LogLevel, ServiceRuntimeInfo, TargetSelector } from "../types.js";
 import {
   appendAgentCallToDisk,
   appendSystemLogToDisk,
@@ -41,7 +41,7 @@ function formatErrorResult(err: unknown) {
     content: [
       {
         type: "text" as const,
-        text: `Error: ${message}`,
+        text: err instanceof Error && "opId" in err ? JSON.stringify({ ...err, error: message }) : err instanceof Error && "candidates" in err ? JSON.stringify({ code: "AMBIGUOUS_TARGET", candidates: err.candidates, error: message }) : `Error: ${message}`,
       },
     ],
   };
@@ -63,6 +63,9 @@ function summarizeToolResult(result: ToolResultLike | undefined): { ok: boolean;
   try {
     const data = JSON.parse(text) as Record<string, unknown>;
     const parts: string[] = [];
+    if (typeof data.opId === "string" && data.resolvedTarget) {
+      parts.push("opId=" + data.opId, "targetId=" + (data.resolvedTarget as { targetId: string }).targetId);
+    }
     if (typeof data.count === "number") parts.push(`services=${data.count}`);
     if (typeof data.projectCount === "number") parts.push(`projects=${data.projectCount}`);
     const svc = data.service as Record<string, unknown> | undefined;
@@ -154,23 +157,18 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     }
   }
 
-  async function resolveTarget(args: {
-    serviceName: string;
-    project?: string;
-    projectRoot?: string;
-  }): Promise<{ projectRoot: string; serviceName: string }> {
+  async function resolveTarget(args: TargetSelector): Promise<{ projectRoot: string; serviceName: string }> {
     await ensureDefaultProjectsRegistered();
     const ref = await client.resolveService({
-      serviceName: args.serviceName,
-      project: args.project,
-      projectRoot: args.projectRoot,
+      targetId: args.targetId, projectId: args.projectId, project: args.project, projectRoot: args.projectRoot,
+      serviceId: args.serviceId, serviceName: args.serviceName, service: args.service, name: args.name,
     });
     return { projectRoot: ref.projectRoot, serviceName: ref.serviceName };
   }
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.9.0",
+    version: "0.10.0",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -208,8 +206,10 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           args: sanitizedArgs,
           status: "running",
         }).catch(() => undefined);
+        let receipt: Pick<AgentCallInput, "opId" | "targetId"> = {};
         const finish = (ok: boolean, summary: string, error?: string, stack?: string) => {
           const entry: AgentCallInput = {
+            ...receipt,
             timestamp,
             tool: toolName,
             client: resolveClientName(),
@@ -256,6 +256,15 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         }, timeoutMs);
         try {
           const result = (await (handler as (...a: unknown[]) => Promise<ToolResultLike>)(...callArgs)) as ToolResultLike;
+          const payload = result.content?.[0]?.text;
+          if (typeof payload === "string" && payload.includes('"opId"')) {
+            try {
+              const data = JSON.parse(payload);
+              if (typeof data.opId === "string" && typeof data.resolvedTarget?.targetId === "string") {
+                receipt = { opId: data.opId, targetId: data.resolvedTarget.targetId };
+              }
+            } catch { /* 普通文本结果不含操作回执 */ }
+          }
           const s = summarizeToolResult(result);
           await guardedFinish(s.ok, s.summary, s.error);
           await waitForAudit();
@@ -271,7 +280,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
             stack: e.stack,
             meta: { tool: toolName },
           });
-          throw err;
+          return formatErrorResult(err);
         } finally {
           clearTimeout(timer);
         }
@@ -280,14 +289,14 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     return originalTool(...toolArgs);
   };
 
-  const projectFields = { projectRoot: z.string().optional(), projectName: z.string().optional() };
-  const serviceFields = { serviceId: z.string().optional(), serviceName: z.string().optional() };
+  const projectFields = { idempotencyKey: z.string().min(1).optional(), requestId: z.string().optional(), projectId: z.string().optional(), project: z.string().optional(), projectRoot: z.string().optional(), projectName: z.string().optional() };
+  const serviceFields = { targetId: z.string().optional(), service: z.string().optional(), name: z.string().optional(), serviceId: z.string().optional(), serviceName: z.string().optional() };
   const buildFields = { mode: z.enum(["full", "incremental"]).optional(), clean: z.boolean().optional(), skipTests: z.boolean().optional() };
   server.tool("install_dependencies", "安装项目或服务依赖", { ...projectFields, ...serviceFields }, async args => {
     await ensureDefaultProjectsRegistered();
-    return formatJsonResult(await client.runBuild(args.serviceId || args.serviceName ? "services" : "projects", "install", args));
+    return formatJsonResult(await client.runBuild(args.targetId || args.service || args.name || args.serviceId || args.serviceName ? "services" : "projects", "install", args));
   });
-  server.tool("build_project", "全量或增量编译项目", { ...projectFields, ...buildFields }, async args => {
+  server.tool("build_project", "全量或增量编译项目", { ...projectFields, targetId: z.string().optional(), ...buildFields }, async args => {
     await ensureDefaultProjectsRegistered();
     return formatJsonResult(await client.runBuild("projects", "build", args));
   });
@@ -301,6 +310,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "list_services",
     "List local application services (Java/Spring Boot, frontend, Python, Go) grouped by project. Every service carries projectName, projectRoot and a unique serviceId '<projectName>/<serviceName>' so identically named services in different projects are never confused. Optionally filter by project (projectName, alias, or project root path).",
     {
+      projectId: z.string().optional(),
       project: z
         .string()
         .optional()
@@ -310,10 +320,10 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         .optional()
         .describe("Backward-compatible alias of 'project' (project root path)."),
     },
-    async ({ project, projectRoot }) => {
+    async ({ projectId, project, projectRoot }) => {
       try {
         await ensureDefaultProjectsRegistered();
-        const filter = project ?? projectRoot;
+        const filter = projectId ?? project ?? projectRoot;
         const [summaries, services] = await Promise.all([
           client.getProjectSummaries(),
           client.listServices(filter),
@@ -358,8 +368,11 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "start_service",
     "Start a local application service (Spring Boot, frontend dev server, etc.) managed by the persistent daemon. Waits in the Daemon task queue (desktop-configured concurrency / queue size; see list_task_queue). Waits for startup readiness by default, detects port conflicts with external processes, and optionally enables JDWP debug or upstream Maven build.",
     {
+      idempotencyKey: z.string().min(1).optional(),
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name, either bare ('user-service') or full serviceId ('mall-cloud/user-service'). Bare names that exist in several projects are rejected as ambiguous."),
       project: z
         .string()
@@ -424,6 +437,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
       try {
         const { projectRoot, serviceName } = await resolveTarget(args);
         const result = await client.startService({
+          idempotencyKey: args.idempotencyKey,
           projectRoot,
           serviceName,
           profile: args.profile,
@@ -449,8 +463,11 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "stop_service",
     "Safely stop a managed local application service by terminating its process tree. Refuses to kill external processes not started by app-services-manager-mcp.",
     {
+      idempotencyKey: z.string().min(1).optional(),
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name, either bare ('user-service') or full serviceId ('mall-cloud/user-service'). Bare names that exist in several projects are rejected as ambiguous."),
       project: z
         .string()
@@ -464,7 +481,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     async (args) => {
       try {
         const { projectRoot, serviceName } = await resolveTarget(args);
-        const result = await client.stopService(projectRoot, serviceName);
+        const result = await client.stopService(projectRoot, serviceName, args.idempotencyKey);
         return formatJsonResult(result);
       } catch (err) {
         return formatErrorResult(err);
@@ -477,8 +494,11 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "restart_service",
     "Restart a managed local application service cleanly (stops managed process tree if running, then starts again with options).",
     {
+      idempotencyKey: z.string().min(1).optional(),
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name, either bare ('user-service') or full serviceId ('mall-cloud/user-service'). Bare names that exist in several projects are rejected as ambiguous."),
       project: z
         .string()
@@ -503,6 +523,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
       try {
         const { projectRoot, serviceName } = await resolveTarget(args);
         const result = await client.restartService({
+          idempotencyKey: args.idempotencyKey,
           projectRoot,
           serviceName,
           profile: args.profile,
@@ -520,13 +541,14 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     }
   );
 
-  // 5. get_logs
-  server.tool(
-    "get_logs",
+  for (const toolName of ["get_logs", "get_service_logs"]) server.tool(
+    toolName,
     "Fetch filtered, token-compact logs from a service's ring buffer (supports tail lines, log level, keyword/regex, and startup-only phase).",
     {
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name, either bare ('user-service') or full serviceId ('mall-cloud/user-service'). Bare names that exist in several projects are rejected as ambiguous."),
       project: z
         .string()
@@ -536,6 +558,9 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         .string()
         .optional()
         .describe("Project root path (optional if a single default project is configured)."),
+      opId: z.string().optional(),
+      cursor: z.number().int().nonnegative().optional(),
+      limit: z.number().int().positive().optional(),
       lines: z
         .number()
         .int()
@@ -563,6 +588,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     async (args) => {
       try {
         const { projectRoot, serviceName } = await resolveTarget(args);
+        if (args.opId || args.cursor !== undefined || args.limit !== undefined) return formatJsonResult(await client.getOperationLogs(projectRoot, serviceName, args.opId, args.cursor, args.limit));
         const [result, errorReport] = await Promise.all([
           client.getLogs({
             projectRoot,
@@ -612,8 +638,10 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "check_health",
     "Check process liveness, TCP port reachability, and Spring Boot Actuator /health endpoint (or HTTP root for frontend services).",
     {
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name, either bare ('user-service') or full serviceId ('mall-cloud/user-service'). Bare names that exist in several projects are rejected as ambiguous."),
       project: z
         .string()
@@ -694,8 +722,10 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "debug_java_service",
     "Run Agent-friendly Java diagnostics against a running Java service via on-demand Arthas MCP (zero resident memory when unused; auto-detaches after idle timeout). Supports status, attach, detach, watch, trace, stack, thread, ognl, jad, sc, sm, list_tools.",
     {
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name or composite serviceId '<projectName>/<serviceName>'."),
       project: z
         .string()
@@ -784,8 +814,11 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "compile_service",
     "Fast incremental compile for a Java (Maven/Gradle) service. Uses zero-resident-memory javac-fast when 1-5 Java files changed and pom.xml is unchanged, automatically falling back to mvnd/mvn or Gradle incremental compile. Returns structured compiler diagnostics and compiled .class files.",
     {
+      idempotencyKey: z.string().min(1).optional(),
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name or composite serviceId '<projectName>/<serviceName>'."),
       project: z.string().optional().describe("Optional projectName to disambiguate."),
       projectRoot: z.string().optional().describe("Optional project root path."),
@@ -802,6 +835,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
       try {
         const target = await resolveTarget(args);
         const result = await client.compileService(args.serviceName, {
+          idempotencyKey: args.idempotencyKey,
           projectRoot: target.projectRoot,
           serviceName: target.serviceName,
           mode: args.mode,
@@ -819,8 +853,11 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     "hot_reload_service",
     "Hot-reload modified Java classes into a running service without a full restart. Compiles changes by default, then uses Standard JVM JDWP RedefineClasses if debugPort is active, or falls back to Arthas retransform. Detects structural changes (add/delete method/field) and returns requiresRestart=true with guidance.",
     {
+      idempotencyKey: z.string().min(1).optional(),
+      targetId: z.string().optional(), projectId: z.string().optional(), serviceId: z.string().optional(),
+      service: z.string().optional(), name: z.string().optional(),
       serviceName: z
-        .string()
+        .string().default("")
         .describe("Service name or composite serviceId '<projectName>/<serviceName>'."),
       project: z.string().optional().describe("Optional projectName to disambiguate."),
       projectRoot: z.string().optional().describe("Optional project root path."),
@@ -845,6 +882,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
       try {
         const target = await resolveTarget(args);
         const result = await client.hotReloadService(args.serviceName, {
+          idempotencyKey: args.idempotencyKey,
           projectRoot: target.projectRoot,
           serviceName: target.serviceName,
           compile: args.compile,

@@ -1,6 +1,8 @@
 import type { LogEntry, LogErrorGroup, LogLevel, LogPhase, LogStream } from "../types.js";
 import { parseLogErrorGroups } from "./errorParser.js";
 
+import { redactSecrets } from "./redactSecrets.js";
+
 const LEVEL_PATTERNS: Array<{ level: LogLevel; regex: RegExp }> = [
   { level: "ERROR", regex: /\b(ERROR|FATAL|SEVERE)\b|Exception:|Error:|Caused by:/ },
   { level: "WARN", regex: /\b(WARN|WARNING)\b/ },
@@ -26,7 +28,9 @@ export interface LogFilterOptions {
 
 export class RingLogBuffer {
   private readonly capacity: number;
+  private count = 0;
   private entries: LogEntry[] = [];
+  private readonly privateKeyStreams = new Set<LogStream>();
   private phase: LogPhase = "startup";
   private onEntry?: (entry: LogEntry) => void;
 
@@ -49,10 +53,15 @@ export class RingLogBuffer {
 
   public clear(): void {
     this.entries = [];
+    this.privateKeyStreams.clear();
     this.phase = "startup";
   }
 
   public push(message: string, stream: LogStream = "stdout", phase?: LogPhase): LogEntry {
+    const insideKey = this.privateKeyStreams.has(stream);
+    if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(message)) this.privateKeyStreams.add(stream);
+    if (/-----END [A-Z ]*PRIVATE KEY-----/.test(message)) this.privateKeyStreams.delete(stream);
+    message = insideKey ? "[REDACTED]" : redactSecrets(message);
     const entry: LogEntry = {
       timestamp: new Date().toISOString(),
       stream,
@@ -64,6 +73,7 @@ export class RingLogBuffer {
     if (this.entries.length >= this.capacity) {
       this.entries.shift();
     }
+    this.count++;
     this.entries.push(entry);
     this.onEntry?.(entry);
     return entry;
@@ -77,6 +87,23 @@ export class RingLogBuffer {
       added.push(this.push(line, stream));
     }
     return added;
+  }
+
+  public page(cursor: number, limit: number) {
+    const oldest = this.count - this.entries.length;
+    const offset = Math.max(oldest, Math.min(cursor, this.count));
+    const lines: string[] = [];
+    let bytes = 0;
+    let clipped = false;
+    for (const entry of this.entries.slice(offset - oldest, offset - oldest + Math.min(200, limit))) {
+      const line = entry.message.slice(0, 8192);
+      bytes += Buffer.byteLength(line) + 1;
+      if (bytes > 32768) break;
+      clipped ||= line.length < entry.message.length;
+      lines.push(line);
+    }
+    const nextCursor = offset + lines.length;
+    return { lines, nextCursor, hasMore: nextCursor < this.count, truncated: clipped || cursor < oldest || nextCursor < this.count };
   }
 
   public size(): number {

@@ -174,6 +174,7 @@ function sanitizeUiGroup(raw: unknown, fallbackRoot?: string): LaunchGroup | und
     id,
     name,
     projectRoot,
+    readyTimeoutSec: typeof rec.readyTimeoutSec === "number" && Number.isFinite(rec.readyTimeoutSec) && rec.readyTimeoutSec > 0 ? rec.readyTimeoutSec : undefined,
     members: normalizeMembers(rec.members),
     source: "ui",
     readonly: false,
@@ -201,8 +202,10 @@ export class LaunchGroupStore {
     id?: string;
     name: string;
     projectRoot: string;
+    readyTimeoutSec?: number;
     members: LaunchGroupMember[];
   }): Promise<LaunchGroup> {
+    if (group.readyTimeoutSec !== undefined && (!Number.isFinite(group.readyTimeoutSec) || group.readyTimeoutSec < 0)) throw new Error("就绪等待时间无效");
     const members = normalizeMembers(group.members);
     const cycle = findDependencyCycle(members);
     if (cycle) {
@@ -214,6 +217,7 @@ export class LaunchGroupStore {
       id,
       name: group.name.trim(),
       projectRoot: path.resolve(group.projectRoot),
+      readyTimeoutSec: group.readyTimeoutSec,
       members,
       source: "ui",
       readonly: false,

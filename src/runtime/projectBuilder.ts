@@ -3,17 +3,15 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import type { spawn } from "node:child_process";
-import type { DiscoveredService, ServiceRuntimeInfo } from "../types.js";
+import type { DiscoveredService, ServiceRuntimeInfo, TargetSelector } from "../types.js";
 import type { EffectiveServiceEnv } from "./envManager.js";
 import { killProcessTree } from "./processTree.js";
 
 const spawnCommand: typeof spawn = createRequire(import.meta.url)("cross-spawn");
 export type BuildAction = "install" | "full_build" | "incremental_build";
-export interface BuildRequest {
-  projectRoot?: string;
+export interface BuildRequest extends TargetSelector {
+  requestId?: string;
   projectName?: string;
-  serviceName?: string;
-  serviceId?: string;
   mode?: "full" | "incremental";
   clean?: boolean;
   skipTests?: boolean;
@@ -180,13 +178,14 @@ export async function resolveBuildCommands(service: DiscoveredService, action: B
 }
 
 export async function executeBuildCommand(command: BuildCommand, env: NodeJS.ProcessEnv, signal: AbortSignal,
-  log: (line: string, stream: "stdout" | "stderr") => void) {
+  log: (line: string, stream: "stdout" | "stderr") => void, setCancellable?: (enabled: boolean) => void) {
   signal.throwIfAborted();
   const child = spawnCommand(command.bin, command.args, { cwd: command.cwd, env, windowsHide: true,
     detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
   let killing: Promise<boolean> | undefined;
   const cancel = () => { if (child.pid) killing = killProcessTree(child.pid); };
   signal.addEventListener("abort", cancel, { once: true });
+  if (child.pid) setCancellable?.(true);
   try {
     for (const stream of ["stdout", "stderr"] as const) {
       createInterface({ input: child[stream]!, crlfDelay: Infinity }).on("line", line => log(line, stream));
@@ -197,8 +196,9 @@ export async function executeBuildCommand(command: BuildCommand, env: NodeJS.Pro
     });
     await killing;
     signal.throwIfAborted();
-    if (code !== 0) throw new Error(command.bin + " 退出码 " + code);
+    if (code !== 0) throw Object.assign(new Error(command.bin + " 退出码 " + code), { exitCode: code });
   } finally {
+    setCancellable?.(false);
     signal.removeEventListener("abort", cancel);
   }
 }

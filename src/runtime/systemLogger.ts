@@ -1,3 +1,4 @@
+import { redactSecrets } from "./redactSecrets.js";
 import { resolveStateDir } from "./appPaths.js";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -29,6 +30,8 @@ export interface SystemLogInput {
 }
 
 export interface AgentCallEntry {
+  opId?: string;
+  targetId?: string;
   id: string;
   timestamp: string;
   tool: string;
@@ -42,6 +45,8 @@ export interface AgentCallEntry {
 }
 
 export interface AgentCallInput {
+  opId?: string;
+  targetId?: string;
   timestamp?: string;
   tool?: string;
   client?: string;
@@ -526,9 +531,9 @@ export class SystemLogger {
       level: normalizeLevel(input.level),
       source: normalizeSource(input.source),
       event: clip(input.event || "log", 120),
-      message: clip(input.message ?? "", 4000),
+      message: clip(redactSecrets(input.message ?? ""), 4000),
     };
-    if (input.stack) entry.stack = clip(input.stack, 12000);
+    if (input.stack) entry.stack = clip(redactSecrets(input.stack), 12000);
     if (input.meta && typeof input.meta === "object") {
       entry.meta = sanitizeForLog(input.meta) as Record<string, unknown>;
     }
@@ -557,6 +562,8 @@ export class SystemLogger {
   public recordAgentCall(input: AgentCallInput): AgentCallEntry {
     const entry: AgentCallEntry = {
       id: newId("call"),
+      ...(input.opId && { opId: clip(input.opId, 100) }),
+      ...(input.targetId && { targetId: clip(input.targetId, 4096) }),
       timestamp:
         input.timestamp && !Number.isNaN(Date.parse(input.timestamp)) ? input.timestamp : new Date().toISOString(),
       tool: clip(input.tool || "unknown", 120),
@@ -567,7 +574,7 @@ export class SystemLogger {
       resultSummary: clip(input.resultSummary ?? "", 1000),
     };
     if (input.error) entry.error = clip(input.error, 4000);
-    if (input.stack) entry.stack = clip(input.stack, 12000);
+    if (input.stack) entry.stack = clip(redactSecrets(input.stack), 12000);
     this.agentFile.append(entry);
     this.emit("agent", entry);
     return entry;
@@ -623,9 +630,9 @@ export function appendSystemLogToDisk(stateDir: string, input: SystemLogInput): 
     level: normalizeLevel(input.level),
     source: normalizeSource(input.source ?? "mcp"),
     event: clip(input.event || "log", 120),
-    message: clip(input.message ?? "", 4000),
+    message: clip(redactSecrets(input.message ?? ""), 4000),
   };
-  if (input.stack) entry.stack = clip(input.stack, 12000);
+  if (input.stack) entry.stack = clip(redactSecrets(input.stack), 12000);
   if (input.meta) entry.meta = sanitizeForLog(input.meta) as Record<string, unknown>;
   RotatingJsonlFile.appendToDisk(path.join(stateDir, "system-logs"), "system", entry);
   return entry;
@@ -644,7 +651,7 @@ export function appendAgentCallToDisk(stateDir: string, input: AgentCallInput): 
     resultSummary: clip(input.resultSummary ?? "", 1000),
   };
   if (input.error) entry.error = clip(input.error, 4000);
-  if (input.stack) entry.stack = clip(input.stack, 12000);
+  if (input.stack) entry.stack = clip(redactSecrets(input.stack), 12000);
   RotatingJsonlFile.appendToDisk(path.join(stateDir, "system-logs"), "agent-calls", entry);
 }
 

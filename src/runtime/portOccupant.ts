@@ -309,6 +309,30 @@ async function diagnoseWindows(port: number): Promise<Partial<PortOccupant>> {
   return { pid, ...info };
 }
 
+export async function listeningProcess(port: number, host = "127.0.0.1"): Promise<{ pid?: number } | undefined> {
+  if (!await checkPortListening(port, host)) return undefined;
+  let candidates: Array<number | undefined>;
+  if (process.platform === "win32") {
+    const table = await execFileText("netstat", ["-ano"]);
+    candidates = table.stdout.split(/\r?\n/)
+      .filter(line => /LISTEN/i.test(line) && line.trim().split(/\s+/)[1]?.endsWith(":" + port))
+      .map(line => parseNetstatPid(line, port));
+  } else {
+    const table = process.platform === "linux" ? await execFileText("ss", ["-H", "-ltnp", `sport = :${port}`]) : undefined;
+    if (table?.code === 0 && table.stdout.trim()) {
+      candidates = table.stdout.trim().split(/\r?\n/).flatMap(line => {
+        const matches = [...line.matchAll(/pid=(\d+)/g)];
+        return matches.length ? matches.map(match => Number(match[1])) : [undefined];
+      });
+    } else {
+      const table = await execFileText("lsof", ["-t", "-nP", "-iTCP:" + port, "-sTCP:LISTEN"]);
+      candidates = table.stdout.trim().split(/\s+/).map(Number);
+    }
+  }
+  const pid = candidates[0];
+  return { pid: pid && candidates.every(candidate => candidate === pid) ? pid : undefined };
+}
+
 export async function diagnosePort(
   port: number,
   ctx: KillPolicyContext = defaultKillPolicyContext()
@@ -377,3 +401,33 @@ export async function releasePort(options: {
 }
 
 export { parseSsPid, parseLsofPid, parseNetstatPid };
+
+export async function listenerBelongsTo(managed: number, listener: number): Promise<boolean | undefined> {
+  if (managed === listener) return true;
+  const win = process.platform === "win32";
+  const table = win
+    ? await execFileText("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object { Write-Output ('{0} {1}' -f $_.ProcessId, $_.ParentProcessId) }"], 10000)
+    : await execFileText("ps", ["-eo", "pid=,ppid="]);
+  if (table.code !== 0) return undefined;
+  return belongsToProcessTree(managed, listener, table.stdout);
+}
+
+export function belongsToProcessTree(managed: number, listener: number, processTable: string): boolean | undefined {
+  if (managed === listener) return true;
+  const parents = new Map<number, number>();
+  for (const line of processTable.split(/\r?\n/)) {
+    const pair = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (pair) parents.set(Number(pair[1]), Number(pair[2]));
+  }
+  const seen = new Set<number>();
+  let pid = listener;
+  while (pid > 1 && !seen.has(pid)) {
+    seen.add(pid);
+    const parent = parents.get(pid);
+    if (parent === undefined) return undefined;
+    if (parent === managed) return true;
+    pid = parent;
+  }
+  return pid <= 1 ? false : undefined;
+}

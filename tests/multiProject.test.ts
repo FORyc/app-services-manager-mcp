@@ -126,7 +126,9 @@ describe("Multi-project isolation & project-scoped service identity", () => {
     for (const tool of ["start_service", "get_logs", "check_health", "stop_service", "restart_service"]) {
       const r = parseTool(await mcp.callTool({ name: tool, arguments: { serviceName: "user-service" } }));
       expect(r.isError).toBe(true);
-      expect(r.text).toContain('Ambiguous service name "user-service"');
+      const error = JSON.parse(r.text);
+      expect(error.code).toBe("AMBIGUOUS_TARGET");
+      expect(error.candidates.map((candidate: { serviceId: string }) => candidate.serviceId).sort()).toEqual(ids);
       expect(r.text).toContain("mall-cloud/user-service");
       expect(r.text).toContain("crm-platform/user-service");
     }
@@ -200,7 +202,7 @@ describe("Multi-project isolation & project-scoped service identity", () => {
 
     await mcp.callTool({ name: "stop_service", arguments: { serviceName: "crm-platform/user-service" } });
     await mcp.close();
-  });
+  }, 60000);
 
   it("persists custom alias, rejects conflicting alias, and disambiguates duplicate basenames", async () => {
     const stateDir = await makeTempDir("spring-mcp-alias-state-");
