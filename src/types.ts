@@ -222,6 +222,54 @@ export interface PortConflictInfo {
   occupant?: PortOccupant;
 }
 
+/** Common local middleware kinds extracted from project config (never includes secrets). */
+export type LocalMiddlewareType =
+  | "mysql"
+  | "redis"
+  | "nacos"
+  | "postgresql"
+  | "rabbitmq"
+  | "kafka"
+  | "mongodb"
+  | "docker-compose";
+
+/**
+ * Safe local middleware reference. Only these fields may be persisted or logged.
+ * Never include username, password, token, or a full connection string.
+ */
+export interface LocalMiddlewareRef {
+  type: LocalMiddlewareType;
+  name: string;
+  host: string;
+  port: number;
+  sourceFile: string;
+  serviceName?: string;
+}
+
+export interface MiddlewareWarning {
+  type: LocalMiddlewareType;
+  name: string;
+  host: string;
+  port: number;
+  sourceFile: string;
+}
+
+export interface MiddlewareStatusItem extends LocalMiddlewareRef {
+  online: boolean;
+  /** Present on API snapshots so the UI can scope badges per project. Not persisted. */
+  projectRoot?: string;
+}
+
+export interface MiddlewareStatusSnapshot {
+  projectRoot?: string;
+  items: MiddlewareStatusItem[];
+  online: number;
+  total: number;
+  offline: number;
+  checkedAt: string | null;
+  fromCache: boolean;
+}
+
 export interface LaunchGroupMember {
   serviceName: string;
   dependsOn?: string[];
@@ -251,6 +299,8 @@ export interface LaunchGroupRunResult {
   skipped: LaunchGroupOutcomeItem[];
   cycle?: string;
   message: string;
+  /** Offline local middleware noticed before start. Never blocks the group. */
+  middlewareWarnings?: MiddlewareWarning[];
 }
 
 export interface StartServiceOptions {
@@ -278,6 +328,8 @@ export interface StartServiceResult {
   message: string;
   recentErrorLogs?: string[];
   portConflict?: PortConflictInfo;
+  /** Offline local middleware noticed before start. Never blocks the start. */
+  middlewareWarnings?: MiddlewareWarning[];
 }
 
 export interface SaveOverrideResult {
@@ -753,8 +805,6 @@ export interface VersionInfo {
   checkedAt: string | null;
   checkStatus: "ok" | "unconfigured" | "offline" | "error";
   errorMessage?: string;
-  /** Whether a GitHub token is configured. Never expose the token itself. */
-  hasToken: boolean;
 }
 
 // ---------------------------------------------------------------------------

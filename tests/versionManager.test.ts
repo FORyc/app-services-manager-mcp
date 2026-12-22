@@ -82,12 +82,12 @@ describe("Software Version & Update Management", () => {
     expect(reloaded.updateRepo).toBe("wangxuan/spring-boot-mcp");
   });
 
-  it("sends Authorization Bearer from settings.json githubToken and never returns the raw token", async () => {
+  it("ignores leftover githubToken, never sends Authorization, and strips the field from settings.json", async () => {
     const stateDir = await makeTempDir("spring-mcp-ver-token-");
     const secret = "ghp_unit_test_secret_token_do_not_leak";
     await fs.writeFile(
       path.join(stateDir, "settings.json"),
-      JSON.stringify({ githubToken: secret, updateRepo: "acme/private-app" }, null, 2) + "\n",
+      JSON.stringify({ githubToken: secret, updateRepo: "acme/public-app" }, null, 2) + "\n",
       "utf8"
     );
     const prev = {
@@ -95,9 +95,8 @@ describe("Software Version & Update Management", () => {
       APP_SERVICES_MCP_GITHUB_TOKEN: process.env.APP_SERVICES_MCP_GITHUB_TOKEN,
       SPRING_MCP_GITHUB_TOKEN: process.env.SPRING_MCP_GITHUB_TOKEN,
     };
-    delete process.env.GITHUB_TOKEN;
-    delete process.env.APP_SERVICES_MCP_GITHUB_TOKEN;
-    delete process.env.SPRING_MCP_GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "token_from_github_token";
+    process.env.APP_SERVICES_MCP_GITHUB_TOKEN = "token_from_app_env";
     try {
       const vm = new VersionManager({ stateDir, currentVersion: "0.3.4" });
       let authHeader: string | undefined;
@@ -105,13 +104,13 @@ describe("Software Version & Update Management", () => {
         const headers = new Headers(init?.headers);
         authHeader = headers.get("authorization") ?? undefined;
         return new Response(
-          JSON.stringify({ tag_name: "v0.4.0", html_url: "https://github.com/acme/private-app/releases/tag/v0.4.0" }),
+          JSON.stringify({ tag_name: "v0.4.0", html_url: "https://github.com/acme/public-app/releases/tag/v0.4.0" }),
           { status: 200, headers: { "content-type": "application/json" } }
         );
       }) as unknown as typeof fetch;
       const info = await vm.getVersionInfo({ forceCheck: true, fetchImpl: mockFetch });
-      expect(authHeader).toBe(`Bearer ${secret}`);
-      expect(info.hasToken).toBe(true);
+      expect(authHeader).toBeUndefined();
+      expect((info as { hasToken?: boolean }).hasToken).toBeUndefined();
       expect(info.updateAvailable).toBe(true);
       expect(JSON.stringify(info)).not.toContain(secret);
 
@@ -120,19 +119,15 @@ describe("Software Version & Update Management", () => {
       const st = await daemon.start();
       const settingsRes = await fetch(`http://127.0.0.1:${st.port}/api/settings`);
       const settingsJson = (await settingsRes.json()) as Record<string, unknown>;
-      expect(settingsJson.hasGithubToken).toBe(true);
+      expect(settingsJson.hasGithubToken).toBeUndefined();
       expect(JSON.stringify(settingsJson)).not.toContain(secret);
 
       const tokenRes = await fetch(`http://127.0.0.1:${st.port}/api/version/token`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token: null }),
+        body: JSON.stringify({ token: "should-be-ignored" }),
       });
-      expect(tokenRes.status).toBe(200);
-      const tokenJson = (await tokenRes.json()) as { hasToken: boolean; version: { hasToken: boolean } };
-      expect(tokenJson.hasToken).toBe(false);
-      expect(tokenJson.version.hasToken).toBe(false);
-      expect(JSON.stringify(tokenJson)).not.toContain(secret);
+      expect(tokenRes.status).toBe(404);
       const onDisk = JSON.parse(await fs.readFile(path.join(stateDir, "settings.json"), "utf8")) as Record<
         string,
         unknown
@@ -146,39 +141,27 @@ describe("Software Version & Update Management", () => {
     }
   });
 
-  it("prefers settings.json token over APP_SERVICES_MCP_GITHUB_TOKEN over GITHUB_TOKEN", async () => {
-    const stateDir = await makeTempDir("spring-mcp-ver-token-prio-");
-    const prev = {
-      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
-      APP_SERVICES_MCP_GITHUB_TOKEN: process.env.APP_SERVICES_MCP_GITHUB_TOKEN,
-      SPRING_MCP_GITHUB_TOKEN: process.env.SPRING_MCP_GITHUB_TOKEN,
-    };
-    process.env.GITHUB_TOKEN = "token_from_github_token";
-    process.env.APP_SERVICES_MCP_GITHUB_TOKEN = "token_from_app_env";
-    delete process.env.SPRING_MCP_GITHUB_TOKEN;
-    try {
-      const captured: string[] = [];
-      const mockFetch = (async (_url: string, init?: RequestInit) => {
-        captured.push(new Headers(init?.headers).get("authorization") ?? "");
-        return new Response(JSON.stringify({ tag_name: "v0.3.4" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }) as unknown as typeof fetch;
+  it("returns a friendly message on GitHub 403 rate limit and network errors", async () => {
+    const stateDir = await makeTempDir("spring-mcp-ver-limit-");
+    const vm = new VersionManager({ stateDir, currentVersion: "0.7.1" });
+    const msg = "检查更新受限或网络异常，请稍后重试或直接打开 Releases 页面查看";
 
-      const envOnly = new VersionManager({ stateDir, currentVersion: "0.3.4" });
-      await envOnly.getVersionInfo({ forceCheck: true, fetchImpl: mockFetch });
-      expect(captured[0]).toBe("Bearer token_from_app_env");
+    const limited = await vm.getVersionInfo({
+      forceCheck: true,
+      fetchImpl: (async () => new Response("rate limit", { status: 403 })) as unknown as typeof fetch,
+    });
+    expect(limited.checkStatus).toBe("error");
+    expect(limited.errorMessage).toBe(msg);
+    expect(limited.errorMessage).not.toMatch(/Token|私有仓库/);
 
-      await envOnly.setGithubToken("token_from_settings");
-      await envOnly.getVersionInfo({ forceCheck: true, fetchImpl: mockFetch });
-      expect(captured[1]).toBe("Bearer token_from_settings");
-    } finally {
-      for (const [k, v] of Object.entries(prev)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-    }
+    const offline = await vm.getVersionInfo({
+      forceCheck: true,
+      fetchImpl: (async () => {
+        throw new Error("ENOTFOUND api.github.com");
+      }) as unknown as typeof fetch,
+    });
+    expect(offline.checkStatus).toBe("offline");
+    expect(offline.errorMessage).toBe(msg);
   });
 
   it("exposes GET /api/version on Daemon", async () => {
@@ -193,12 +176,12 @@ describe("Software Version & Update Management", () => {
       currentVersion: string;
       platform: string;
       arch: string;
-      hasToken: boolean;
+      hasToken?: boolean;
     };
     expect(json.currentVersion).toMatch(/^\d+\.\d+\.\d+/);
     expect(json.platform).toBe(process.platform);
     expect(json.arch).toBe(process.arch);
-    expect(typeof json.hasToken).toBe("boolean");
+    expect(json.hasToken).toBeUndefined();
     expect(JSON.stringify(json).toLowerCase()).not.toContain("ghp_");
   });
 

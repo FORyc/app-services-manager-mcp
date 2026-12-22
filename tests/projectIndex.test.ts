@@ -69,6 +69,24 @@ describe("project-index.json cache and mtime invalidation", () => {
     expect(fingerprintsEqual(fp1, fp2)).toBe(false);
   });
 
+  it("includes application.yml docker-compose.yml and .env in fingerprint mtimes", async () => {
+    const project = await makeTempDir("asm-fp-mw-");
+    await fs.writeFile(path.join(project, "pom.xml"), "<project></project>\n", "utf8");
+    await fs.mkdir(path.join(project, "src", "main", "resources"), { recursive: true });
+    const appYml = path.join(project, "src", "main", "resources", "application.yml");
+    await fs.writeFile(appYml, "server:\n  port: 8080\n", "utf8");
+    await fs.writeFile(path.join(project, "docker-compose.yml"), "services: {}\n", "utf8");
+    await fs.writeFile(path.join(project, ".env"), "REDIS_HOST=127.0.0.1\n", "utf8");
+    const fp1 = await collectProjectFingerprint(project);
+    expect(fp1.files["docker-compose.yml"]).toBeGreaterThan(0);
+    expect(fp1.files[".env"]).toBeGreaterThan(0);
+    expect(Object.keys(fp1.files).some((k) => k.replace(/\\/g, "/").endsWith("application.yml"))).toBe(true);
+    const later = new Date(Date.now() + 2000);
+    await fs.utimes(appYml, later, later);
+    const fp2 = await collectProjectFingerprint(project);
+    expect(fingerprintsEqual(fp1, fp2)).toBe(false);
+  });
+
   it("dedupes in-flight scans of the same project", async () => {
     let calls = 0;
     setScanRunnerForTests(async () => {

@@ -15,6 +15,7 @@ import type {
   LaunchGroupMember,
   ServiceParamOverride,
   StartServiceOptions,
+  MiddlewareStatusSnapshot,
   ArthasDebugAction,
   ArthasDebugRequest,
   TaskQueuePublicSnapshot,
@@ -70,7 +71,7 @@ import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
-export const DAEMON_VERSION = "0.7.1";
+export const DAEMON_VERSION = "0.8.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -346,6 +347,7 @@ export class DaemonServer {
       latest: ReturnType<AgentActivityBuffer["latest"]> | null;
     };
     queue: TaskQueuePublicSnapshot;
+    middleware?: MiddlewareStatusSnapshot;
     version: {
       currentVersion: string;
       nodeVersion: string;
@@ -358,6 +360,7 @@ export class DaemonServer {
       this.manager.listServices(projectRoot),
       this.manager.listLaunchGroups(),
     ]);
+    const middleware = await this.snapshotMiddleware(projectRoot);
     return {
       projects,
       services,
@@ -369,12 +372,44 @@ export class DaemonServer {
         latest: this.agentActivity.latest() ?? null,
       },
       queue: this.getPublicQueueSnapshot(),
+      ...(middleware && middleware.total > 0 ? { middleware } : {}),
       version: {
         currentVersion: this.versionManager.version,
         nodeVersion: process.version,
         platform: process.platform,
         arch: process.arch,
       },
+    };
+  }
+
+  /** Reuse 8s cache; if missing, probe concurrently (≤300ms) only when local middleware exists. */
+  private async snapshotMiddleware(projectRoot?: string): Promise<MiddlewareStatusSnapshot | undefined> {
+    const roots = projectRoot
+      ? [path.resolve(projectRoot)]
+      : this.manager.getRegisteredProjects();
+    if (roots.length === 0) return undefined;
+    const snaps: MiddlewareStatusSnapshot[] = [];
+    for (const root of roots) {
+      const refs = await this.manager.getMiddlewareRefs(root);
+      if (refs.length === 0) continue;
+      const cached = this.manager.middlewareProbe.peek(root);
+      if (cached) {
+        snaps.push(cached);
+        continue;
+      }
+      snaps.push(await this.manager.middlewareProbe.probe(refs, { projectRoot: root }));
+    }
+    if (snaps.length === 0) return undefined;
+    if (snaps.length === 1) return snaps[0];
+    const items = snaps.flatMap((s) => s.items);
+    const online = items.filter((i) => i.online).length;
+    return {
+      items,
+      online,
+      total: items.length,
+      offline: items.length - online,
+      checkedAt: new Date().toISOString(),
+      fromCache: snaps.every((s) => s.fromCache),
     };
   }
 
@@ -637,7 +672,6 @@ export class DaemonServer {
         const body = await readJsonBody<{
           stopDaemonOnUiClose?: unknown;
           updateRepo?: unknown;
-          githubToken?: unknown;
           queueConcurrency?: unknown;
           queueMaxSize?: unknown;
         }>(req);
@@ -651,14 +685,6 @@ export class DaemonServer {
           typeof body.updateRepo !== "string"
         ) {
           sendJson(res, 400, { error: "updateRepo must be a string or null" });
-          return;
-        }
-        if (
-          body.githubToken !== undefined &&
-          body.githubToken !== null &&
-          typeof body.githubToken !== "string"
-        ) {
-          sendJson(res, 400, { error: "githubToken must be a string or null" });
           return;
         }
         if (
@@ -678,15 +704,11 @@ export class DaemonServer {
         const patch: SettingsPatch = {};
         if (typeof body.stopDaemonOnUiClose === "boolean") patch.stopDaemonOnUiClose = body.stopDaemonOnUiClose;
         if (body.updateRepo !== undefined) patch.updateRepo = body.updateRepo as string | null;
-        if (body.githubToken !== undefined) patch.githubToken = body.githubToken as string | null;
         if (typeof body.queueConcurrency === "number") patch.queueConcurrency = body.queueConcurrency;
         if (typeof body.queueMaxSize === "number") patch.queueMaxSize = body.queueMaxSize;
         const updated = toPublicSettings(await updateSettingsFile(this.stateDir, patch));
         if (patch.updateRepo !== undefined) {
           await this.versionManager.setUpdateRepo(patch.updateRepo ?? null);
-        }
-        if (patch.githubToken !== undefined) {
-          await this.versionManager.setGithubToken(patch.githubToken ?? null);
         }
         if (patch.queueConcurrency !== undefined || patch.queueMaxSize !== undefined) {
           this.taskQueue.configure({
@@ -699,7 +721,6 @@ export class DaemonServer {
           stopDaemonOnUiClose: updated.stopDaemonOnUiClose,
           queueConcurrency: updated.queueConcurrency,
           queueMaxSize: updated.queueMaxSize,
-          hasGithubToken: updated.hasGithubToken,
         });
         sendJson(res, 200, updated);
         return;
@@ -770,23 +791,12 @@ export class DaemonServer {
         return;
       }
 
-      if (method === "POST" && pathname === "/api/version/token") {
-        const body = await readJsonBody<{ token?: string | null }>(req);
-        if (body.token !== undefined && body.token !== null && typeof body.token !== "string") {
-          sendJson(res, 400, { error: "token must be a string or null" });
-          return;
-        }
-        const hasToken = await this.versionManager.setGithubToken(body.token ?? null);
-        this.systemLogger.info(
-          "daemon",
-          hasToken ? "version.token_saved" : "version.token_cleared",
-          hasToken ? "GitHub token saved for private Release checks" : "GitHub token cleared"
-        );
-        const info = await this.versionManager.getVersionInfo({
-          forceCheck: hasToken,
-          skipRemote: !hasToken,
-        });
-        sendJson(res, 200, { hasToken, version: info });
+      if (method === "GET" && pathname === "/api/middleware") {
+        const mwRoot = reqUrl.searchParams.get("projectRoot") || undefined;
+        const refresh =
+          reqUrl.searchParams.get("refresh") === "1" || reqUrl.searchParams.get("refresh") === "true";
+        const snapshot = await this.manager.probeMiddleware({ projectRoot: mwRoot, refresh });
+        sendJson(res, 200, snapshot);
         return;
       }
 

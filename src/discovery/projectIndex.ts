@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import type { DiscoveredService } from "../types.js";
+import type { DiscoveredService, LocalMiddlewareRef } from "../types.js";
+import { isMiddlewareConfigFile } from "./middlewareFiles.js";
 import { SCAN_FINGERPRINT_MAX_FILES, SCAN_MAX_DEPTH, SCAN_SKIP_DIRS } from "./scanLimits.js";
 
 export const PROJECT_INDEX_FILENAME = "project-index.json";
@@ -40,6 +41,8 @@ export interface ProjectIndexEntry {
   fingerprint: ProjectFingerprint;
   adapterIds?: string[];
   services: DiscoveredService[];
+  /** Local middleware extracted during scan. Never includes secrets. */
+  middleware?: LocalMiddlewareRef[];
 }
 
 export function adapterIdsEqual(a: string[] | undefined, b: string[] | undefined): boolean {
@@ -181,7 +184,7 @@ export async function collectProjectFingerprint(projectRoot: string): Promise<Pr
         continue;
       }
       if (!entry.isFile()) continue;
-      if (!MARKER_FILES.includes(entry.name)) continue;
+      if (!MARKER_FILES.includes(entry.name) && !isMiddlewareConfigFile(entry.name)) continue;
       try {
         const st = await fsp.stat(full);
         files[toPosixRel(root, full)] = Math.floor(st.mtimeMs);
@@ -268,19 +271,25 @@ export class ProjectIndexStore {
   }
 
   public async getIfFresh(projectRoot: string, adapterIds?: string[]): Promise<DiscoveredService[] | undefined> {
+    const entry = await this.getEntryIfFresh(projectRoot, adapterIds);
+    return entry?.services;
+  }
+
+  public async getEntryIfFresh(projectRoot: string, adapterIds?: string[]): Promise<ProjectIndexEntry | undefined> {
     const entry = await this.get(projectRoot);
     if (!entry) return undefined;
     if (adapterIds && !adapterIdsEqual(entry.adapterIds, adapterIds)) return undefined;
     const current = await collectProjectFingerprint(projectRoot);
     if (!fingerprintsEqual(entry.fingerprint, current)) return undefined;
-    return entry.services;
+    return entry;
   }
 
   public async put(
     projectRoot: string,
     services: DiscoveredService[],
     fingerprint?: ProjectFingerprint,
-    adapterIds?: string[]
+    adapterIds?: string[],
+    middleware?: LocalMiddlewareRef[]
   ): Promise<ProjectIndexEntry> {
     const resolved = indexKey(projectRoot);
     const all = await this.load();
@@ -290,6 +299,7 @@ export class ProjectIndexStore {
       fingerprint: fingerprint ?? (await collectProjectFingerprint(resolved)),
       adapterIds: adapterIds ? [...adapterIds].sort() : undefined,
       services,
+      middleware: middleware ?? [],
     };
     all.projects[resolved] = entry;
     this.cache = all;
