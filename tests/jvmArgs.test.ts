@@ -26,10 +26,10 @@ describe("JVM argument splitting (whitespace + quotes + lines)", () => {
     ]);
   });
 
-  it("tokenizes an array of lines (legacy textarea)", () => {
-    expect(parseJvmArgs(["-Xmx256m -Dapp=yes", "-Ddesc=\"Order Dev\""])).toEqual([
+  it("does not re-split an already-tokenized array", () => {
+    expect(parseJvmArgs(["-Xmx256m", "-Dpath=C:\\Program Files\\app", "-Ddesc=Order Dev"])).toEqual([
       "-Xmx256m",
-      "-Dapp=yes",
+      "-Dpath=C:\\Program Files\\app",
       "-Ddesc=Order Dev",
     ]);
   });

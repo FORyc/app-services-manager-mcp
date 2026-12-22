@@ -10,6 +10,8 @@ export const LOG_PREFIX = "[asm-mcp]";
 
 export const STATE_DIR_NAME = ".app-services-manager-mcp";
 export const LEGACY_STATE_DIR_NAME = ".spring-mcp";
+export const DEFAULT_DAEMON_HOST = "127.0.0.1";
+export const DEFAULT_DAEMON_PORT = 47891;
 
 /**
  * Read an environment variable, preferring the new APP_SERVICES_MCP_<suffix>

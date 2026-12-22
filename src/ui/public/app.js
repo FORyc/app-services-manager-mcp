@@ -30,6 +30,8 @@ const state = {
   portKillArmed: null,
   overrideResetArmed: null,
   launchGroupsCollapsed: false,
+  activityView: "services", // services | groups | logs | settings
+  pendingTwoStep: null,
 };
 
 const STATUS_LABELS = {
@@ -165,20 +167,35 @@ function renderQueueChrome() {
 }
 
 async function refreshAll() {
-  const [projRes, svcRes, stats, lgRes] = await Promise.all([
-    api("/api/projects"),
-    api(
-      state.selectedProject
-        ? "/services?projectRoot=" + encodeURIComponent(state.selectedProject)
-        : "/services"
-    ),
-    api("/api/stats"),
-    api("/api/launch-groups").catch(() => ({ groups: [] })),
-  ]);
-  state.launchGroups = lgRes.groups || [];
-  state.projects = projRes.projects || [];
-  state.services = svcRes.services || [];
-  state.stats = stats;
+  const snapUrl = state.selectedProject
+    ? "/api/snapshot?projectRoot=" + encodeURIComponent(state.selectedProject)
+    : "/api/snapshot";
+  let snap;
+  try {
+    snap = await api(snapUrl);
+  } catch {
+    const [projRes, svcRes, stats, lgRes] = await Promise.all([
+      api("/api/projects"),
+      api(
+        state.selectedProject
+          ? "/services?projectRoot=" + encodeURIComponent(state.selectedProject)
+          : "/services"
+      ),
+      api("/api/stats"),
+      api("/api/launch-groups").catch(() => ({ groups: [] })),
+    ]);
+    snap = {
+      projects: projRes.projects,
+      services: svcRes.services,
+      stats,
+      launchGroups: lgRes.groups || [],
+    };
+  }
+  state.launchGroups = snap.launchGroups || [];
+  state.projects = snap.projects || [];
+  state.services = snap.services || [];
+  state.stats = snap.stats;
+  if (snap.queue) state.queue = snap.queue;
 
   if (state.selectedProject && !state.projects.some((p) => p.path === state.selectedProject)) {
     state.selectedProject = null;
@@ -965,7 +982,9 @@ function renderLaunchGroupEditor(group) {
 }
 
 async function handleProjectBatchAction(action, projectRoot) {
-  const svcs = state.services.filter((s) => s.projectRoot === projectRoot);
+  const svcs = projectRoot
+    ? state.services.filter((s) => s.projectRoot === projectRoot)
+    : state.services;
   if (action === "start-all") {
     const targets = svcs.filter((s) => s.status === "stopped" || s.status === "failed");
     if (targets.length === 0) {
@@ -1005,6 +1024,16 @@ async function handleProjectBatchAction(action, projectRoot) {
       showToast("没有可停止的受管服务");
       return;
     }
+    const armKey = "stop-all:" + (projectRoot || "all");
+    if (state.pendingTwoStep !== armKey) {
+      state.pendingTwoStep = armKey;
+      showToast("再点一次确认全部停止", 3500);
+      setTimeout(() => {
+        if (state.pendingTwoStep === armKey) state.pendingTwoStep = null;
+      }, 4000);
+      return;
+    }
+    state.pendingTwoStep = null;
     const results = await Promise.allSettled(
       targets.map((s) =>
         api("/services/stop", {
@@ -1958,6 +1987,22 @@ document.getElementById("projectNav").addEventListener("click", async (e) => {
   if (removeBtn) {
     e.stopPropagation();
     const p = removeBtn.getAttribute("data-remove");
+    const armKey = "remove:" + p;
+    if (state.pendingTwoStep !== armKey) {
+      state.pendingTwoStep = armKey;
+      const prev = removeBtn.getAttribute("data-orig-label") || removeBtn.textContent;
+      removeBtn.setAttribute("data-orig-label", prev);
+      removeBtn.textContent = "确认移除?";
+      showToast("再点一次确认移除项目", 3500);
+      setTimeout(() => {
+        if (state.pendingTwoStep === armKey) {
+          state.pendingTwoStep = null;
+          removeBtn.textContent = prev;
+        }
+      }, 4000);
+      return;
+    }
+    state.pendingTwoStep = null;
     try {
       await api("/api/projects", {
         method: "DELETE",
@@ -2031,11 +2076,28 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
   const removeBtn = e.target.closest("[data-remove]");
   if (removeBtn) {
     e.stopPropagation();
+    const p = removeBtn.getAttribute("data-remove");
+    const armKey = "remove:" + p;
+    if (state.pendingTwoStep !== armKey) {
+      state.pendingTwoStep = armKey;
+      const prev = removeBtn.getAttribute("data-orig-label") || removeBtn.textContent;
+      removeBtn.setAttribute("data-orig-label", prev);
+      removeBtn.textContent = "确认移除?";
+      showToast("再点一次确认移除项目", 3500);
+      setTimeout(() => {
+        if (state.pendingTwoStep === armKey) {
+          state.pendingTwoStep = null;
+          removeBtn.textContent = prev;
+        }
+      }, 4000);
+      return;
+    }
+    state.pendingTwoStep = null;
     try {
       await api("/api/projects", {
         method: "DELETE",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: removeBtn.getAttribute("data-remove") }),
+        body: JSON.stringify({ path: p }),
       });
       showToast("已移除项目");
       await refreshAll();
@@ -3532,11 +3594,38 @@ function switchSettingsTab(tab) {
   }
 }
 
+function setActivityView(view) {
+  state.activityView = view || "services";
+  const shell = document.querySelector(".app-shell");
+  if (shell) {
+    shell.classList.toggle("is-settings", state.activityView === "settings");
+    shell.classList.toggle("is-logs", state.activityView === "logs");
+    shell.classList.toggle("is-groups", state.activityView === "groups");
+  }
+  document.querySelectorAll("[data-activity]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-activity") === state.activityView);
+  });
+  const settings = document.getElementById("settingsModal");
+  if (settings) settings.classList.toggle("hidden", state.activityView !== "settings");
+  if (state.activityView === "settings") switchSettingsTab(state.settingsTab || "theme");
+  if (state.activityView === "logs") {
+    const drawer = document.getElementById("logDrawer");
+    if (drawer) drawer.classList.remove("hidden");
+  }
+  if (state.activityView === "groups" && !state.selectedLaunchGroupId && state.launchGroups[0]) {
+    state.selectedLaunchGroupId = state.launchGroups[0].id;
+    renderServices();
+  }
+  const title = document.getElementById("viewTitle");
+  if (title && !state.selectedProject && !state.selectedLaunchGroupId) {
+    const labels = { services: "全部项目", groups: "启动组", logs: "活动与日志", settings: "设置" };
+    if (labels[state.activityView]) title.textContent = labels[state.activityView];
+  }
+}
+
 function openSettings(tab) {
-  const modal = document.getElementById("settingsModal");
-  if (!modal) return;
-  modal.classList.remove("hidden");
   switchSettingsTab(tab || "theme");
+  setActivityView("settings");
 }
 
 function openMcpModal() {
@@ -3553,8 +3642,7 @@ function closeMcpModal() {
 }
 
 function closeSettings() {
-  const modal = document.getElementById("settingsModal");
-  if (modal) modal.classList.add("hidden");
+  setActivityView("services");
 }
 
 window.openSettings = openSettings;
@@ -5034,3 +5122,273 @@ async function loadQueueSnapshot() {
   // Initial load on page startup
   void loadThemeFromDaemon();
 })();
+
+function handleNativeMenu(action) {
+  switch (String(action || "")) {
+    case "import":
+      if (typeof window.openImportModal === "function") window.openImportModal();
+      break;
+    case "refresh":
+      void refreshAll();
+      break;
+    case "settings":
+    case "view-settings":
+      openSettings(state.settingsTab || "theme");
+      break;
+    case "view-services":
+      setActivityView("services");
+      break;
+    case "view-groups":
+      setActivityView("groups");
+      break;
+    case "view-logs":
+      setActivityView("logs");
+      break;
+    case "start-selected": {
+      const svc = state.services.find((s) => s.projectRoot + "::" + s.name === state.selectedServiceKey);
+      if (svc) void handleServiceAction("start", svc.projectRoot, svc.name);
+      else showToast("请先选择一个服务");
+      break;
+    }
+    case "stop-selected": {
+      const svc = state.services.find((s) => s.projectRoot + "::" + s.name === state.selectedServiceKey);
+      if (svc) void handleServiceAction("stop", svc.projectRoot, svc.name);
+      else showToast("请先选择一个服务");
+      break;
+    }
+    case "restart-selected": {
+      const svc = state.services.find((s) => s.projectRoot + "::" + s.name === state.selectedServiceKey);
+      if (svc) void handleServiceAction("restart", svc.projectRoot, svc.name);
+      else showToast("请先选择一个服务");
+      break;
+    }
+    case "start-all":
+      void handleProjectBatchAction("start-all", state.selectedProject);
+      break;
+    case "stop-all":
+      void handleProjectBatchAction("stop-all", state.selectedProject);
+      break;
+    case "group-start":
+      document.getElementById("btnStartGroup")?.click();
+      break;
+    case "group-stop":
+      document.getElementById("btnStopGroup")?.click();
+      break;
+    case "group-new":
+      document.getElementById("btnNewLaunchGroup")?.click();
+      break;
+    case "check-update":
+      openSettings("version");
+      document.getElementById("btnCheckUpdate")?.click();
+      break;
+    case "about":
+      openSettings("version");
+      break;
+    default:
+      break;
+  }
+}
+
+const activityBar = document.getElementById("activityBar");
+if (activityBar) {
+  activityBar.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-activity]");
+    if (!btn) return;
+    const view = btn.getAttribute("data-activity");
+    if (view === "settings") openSettings(state.settingsTab || "theme");
+    else setActivityView(view);
+  });
+}
+
+function hideCtxMenu() {
+  const el = document.getElementById("ctxMenu");
+  if (!el) return;
+  el.classList.add("hidden");
+  el.hidden = true;
+  el.innerHTML = "";
+  el.onclick = null;
+}
+
+function showCtxMenu(x, y, items) {
+  const el = document.getElementById("ctxMenu");
+  if (!el || !items.length) return;
+  el.innerHTML = items
+    .map(
+      (it) =>
+        `<button type="button" class="ctx-item${it.danger ? " danger" : ""}" data-ctx-id="${escapeHtml(it.id)}">${escapeHtml(it.label)}</button>`
+    )
+    .join("");
+  el.classList.remove("hidden");
+  el.hidden = false;
+  el.style.left = "0px";
+  el.style.top = "0px";
+  const rect = el.getBoundingClientRect();
+  const left = Math.min(x, Math.max(8, window.innerWidth - rect.width - 8));
+  const top = Math.min(y, Math.max(8, window.innerHeight - rect.height - 8));
+  el.style.left = left + "px";
+  el.style.top = top + "px";
+  el.onclick = (ev) => {
+    ev.stopPropagation();
+    const btn = ev.target.closest("[data-ctx-id]");
+    if (!btn) return;
+    const item = items.find((it) => it.id === btn.getAttribute("data-ctx-id"));
+    if (!item) return;
+    if (item.danger) {
+      const armKey = "ctx:" + item.id;
+      if (state.pendingTwoStep !== armKey) {
+        state.pendingTwoStep = armKey;
+        btn.textContent = item.confirm || "再点一次确认";
+        showToast("再点一次确认", 3500);
+        setTimeout(() => {
+          if (state.pendingTwoStep === armKey) {
+            state.pendingTwoStep = null;
+            hideCtxMenu();
+          }
+        }, 4000);
+        return;
+      }
+      state.pendingTwoStep = null;
+    }
+    hideCtxMenu();
+    void item.run();
+  };
+}
+
+async function removeProjectByPath(p) {
+  await api("/api/projects", {
+    method: "DELETE",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path: p }),
+  });
+  showToast("已移除项目");
+  await refreshAll();
+}
+
+document.addEventListener("contextmenu", (e) => {
+  const svcRow = e.target.closest(".service-row[data-key]");
+  if (svcRow) {
+    e.preventDefault();
+    const svc = findServiceByKey(svcRow.getAttribute("data-key"));
+    if (!svc) return;
+    showCtxMenu(e.clientX, e.clientY, [
+      { id: "svc-start:" + serviceKey(svc), label: "启动", run: () => handleServiceAction("start", svc.projectRoot, svc.name) },
+      {
+        id: "svc-stop:" + serviceKey(svc),
+        label: "停止",
+        danger: true,
+        confirm: "确认停止?",
+        run: () => handleServiceAction("stop", svc.projectRoot, svc.name),
+      },
+      { id: "svc-restart:" + serviceKey(svc), label: "重启", run: () => handleServiceAction("restart", svc.projectRoot, svc.name) },
+      { id: "svc-logs:" + serviceKey(svc), label: "日志", run: () => handleServiceAction("logs", svc.projectRoot, svc.name) },
+    ]);
+    return;
+  }
+  const proj = e.target.closest(".project-item[data-select-project]");
+  if (proj) {
+    const p = proj.getAttribute("data-select-project");
+    if (!p) return;
+    e.preventDefault();
+    showCtxMenu(e.clientX, e.clientY, [
+      {
+        id: "proj-rescan:" + p,
+        label: "重新扫描",
+        run: async () => {
+          await api("/api/projects/rescan", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ path: p }),
+          });
+          showToast("重新扫描完成");
+          await refreshAll();
+        },
+      },
+      { id: "proj-start:" + p, label: "全部启动", run: () => handleProjectBatchAction("start-all", p) },
+      {
+        id: "proj-stop:" + p,
+        label: "全部停止",
+        danger: true,
+        confirm: "确认全部停止?",
+        run: () => handleProjectBatchAction("stop-all", p),
+      },
+      {
+        id: "proj-remove:" + p,
+        label: "移除项目",
+        danger: true,
+        confirm: "确认移除?",
+        run: () => removeProjectByPath(p),
+      },
+    ]);
+    return;
+  }
+  const lg = e.target.closest(".lg-item[data-select-group]");
+  if (lg) {
+    const gid = lg.getAttribute("data-select-group");
+    if (!gid) return;
+    e.preventDefault();
+    showCtxMenu(e.clientX, e.clientY, [
+      {
+        id: "lg-start:" + gid,
+        label: "按序启动",
+        run: () => {
+          state.selectedLaunchGroupId = gid;
+          document.getElementById("btnStartGroup")?.click();
+        },
+      },
+      {
+        id: "lg-stop:" + gid,
+        label: "全部停止",
+        danger: true,
+        confirm: "确认全部停止?",
+        run: () => {
+          state.selectedLaunchGroupId = gid;
+          document.getElementById("btnStopGroup")?.click();
+        },
+      },
+      {
+        id: "lg-delete:" + gid,
+        label: "删除启动组",
+        danger: true,
+        confirm: "确认删除?",
+        run: async () => {
+          await api("/api/launch-groups/" + encodeURIComponent(gid), { method: "DELETE" });
+          if (state.selectedLaunchGroupId === gid) state.selectedLaunchGroupId = null;
+          showToast("已删除启动组");
+          await refreshAll();
+        },
+      },
+    ]);
+  }
+});
+
+document.addEventListener("click", () => hideCtxMenu());
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") hideCtxMenu();
+});
+
+document.addEventListener("keydown", (e) => {
+  const meta = e.ctrlKey || e.metaKey;
+  if (!meta) return;
+  if (e.key === "1") {
+    e.preventDefault();
+    setActivityView("services");
+  } else if (e.key === "2") {
+    e.preventDefault();
+    setActivityView("groups");
+  } else if (e.key === "3") {
+    e.preventDefault();
+    setActivityView("logs");
+  } else if (e.key === ",") {
+    e.preventDefault();
+    openSettings(state.settingsTab || "theme");
+  } else if (e.key === "o" || e.key === "O") {
+    e.preventDefault();
+    if (typeof window.openImportModal === "function") window.openImportModal();
+  } else if (e.key === "r" || e.key === "R") {
+    e.preventDefault();
+    void refreshAll();
+  }
+});
+
+window.handleNativeMenu = handleNativeMenu;
+window.setActivityView = setActivityView;

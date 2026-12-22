@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { BuildTool, DiscoveredService, PythonFramework, PythonRuntime } from "../types.js";
+import { SCAN_MAX_FILES } from "./scanLimits.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -79,6 +80,7 @@ async function walkPythonRoots(projectRoot: string, maxDepth = 4): Promise<strin
   const seen = new Set<string>();
 
   while (queue.length) {
+    if (seen.size >= SCAN_MAX_FILES) break;
     const { dir, depth } = queue.shift()!;
     const real = path.resolve(dir);
     if (seen.has(real)) continue;

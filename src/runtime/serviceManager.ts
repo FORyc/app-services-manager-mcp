@@ -31,8 +31,9 @@ import type {
   HotReloadServiceOptions,
   HotReloadServiceResult,
 } from "../types.js";
-import { discoverServices } from "../discovery/scanner.js";
 import { defaultLanguageRegistry, type LanguageAdapterRegistry } from "../languages/registry.js";
+import { ProjectIndexStore } from "../discovery/projectIndex.js";
+import { scanProjectServicesDeduped } from "../discovery/scanCoordinator.js";
 import type { PluginManager } from "../plugins/pluginManager.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
@@ -106,7 +107,7 @@ interface ManagedInstance {
   debugPort?: number;
   startedAt?: string;
   lastError?: string;
-  logBuffer: RingLogBuffer;
+  logBuffer?: RingLogBuffer;
   stdoutRemainder: string;
   stderrRemainder: string;
   pendingRestart?: boolean;
@@ -173,6 +174,8 @@ export class ServiceManager {
   private readonly registeredProjects = new Set<string>();
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly discoveryCache = new Map<string, DiscoveredService[]>();
+  private readonly scanInflight = new Map<string, Promise<DiscoveredService[]>>();
+  private readonly projectIndex: ProjectIndexStore;
   private readonly registry?: ProjectRegistry;
   private readonly logStore?: ServiceLogStore;
   private readonly envManager?: EnvManager;
@@ -205,6 +208,7 @@ export class ServiceManager {
     this.languageRegistry = options?.languageRegistry ?? defaultLanguageRegistry;
     this.pluginManager = options?.pluginManager;
     this.stateDir = options?.stateDir ?? resolveStateDir();
+    this.projectIndex = new ProjectIndexStore(this.stateDir);
     this.callbacks = options?.callbacks ?? {};
     this.overrideStore = new ServiceOverrideStore(this.stateDir);
     this.launchGroupStore = new LaunchGroupStore(this.stateDir);
@@ -301,6 +305,7 @@ export class ServiceManager {
     }
 
     this.discoveryCache.delete(resolved);
+    await this.projectIndex.remove(resolved);
     const services = await this.listServices(resolved);
     const summaries = await this.getProjectSummaries();
     const summary =
@@ -359,6 +364,13 @@ export class ServiceManager {
 
     const existed = this.registeredProjects.delete(resolved);
     this.discoveryCache.delete(resolved);
+    await this.projectIndex.remove(resolved);
+    for (const [key, inst] of [...this.instances.entries()]) {
+      if (path.resolve(inst.service.projectRoot) === resolved) {
+        inst.logBuffer = undefined;
+        this.instances.delete(key);
+      }
+    }
     await this.fastCompiler.clearClasspathCacheForProject(resolved);
     if (this.registry) {
       await this.registry.remove(resolved);
@@ -380,6 +392,7 @@ export class ServiceManager {
   public async rescanProject(projectRootInput: string): Promise<ServiceRuntimeInfo[]> {
     const resolved = path.resolve(projectRootInput);
     this.discoveryCache.delete(resolved);
+    await this.projectIndex.remove(resolved);
     const services = await this.listServices(resolved);
     this.emitProjects();
     return services;
@@ -395,6 +408,59 @@ export class ServiceManager {
 
   public getRegisteredProjects(): string[] {
     return Array.from(this.registeredProjects);
+  }
+
+  public getProjectIndex(): ProjectIndexStore {
+    return this.projectIndex;
+  }
+
+  private currentAdapterIds(): string[] {
+    return this.languageRegistry.list().map((a) => a.id).sort();
+  }
+
+  /** Discover services from project-index.json when mtimes match; otherwise fork a short-lived scanner. */
+  private async loadDiscovered(projectRoot: string, force = false): Promise<DiscoveredService[]> {
+    const resolved = path.resolve(projectRoot);
+    const adapterIds = this.currentAdapterIds();
+    if (!force) {
+      const fresh = await this.projectIndex.getIfFresh(resolved, adapterIds);
+      if (fresh) {
+        this.discoveryCache.set(resolved, fresh);
+        return fresh;
+      }
+    }
+    const inflightKey = resolved + "::" + adapterIds.join(",");
+    const existing = this.scanInflight.get(inflightKey);
+    if (existing) return existing;
+    const p = (async () => {
+      const services = await scanProjectServicesDeduped(resolved, adapterIds);
+      await this.projectIndex.put(resolved, services, undefined, adapterIds);
+      this.discoveryCache.set(resolved, services);
+      return services;
+    })().finally(() => {
+      this.scanInflight.delete(inflightKey);
+    });
+    this.scanInflight.set(inflightKey, p);
+    return p;
+  }
+
+  private createLogBuffer(inst: ManagedInstance): RingLogBuffer {
+    return new RingLogBuffer(2000, (entry) => {
+      const projectName = this.getProjectName(inst.service.projectRoot);
+      this.logStore?.append(projectName, inst.service.name, entry);
+      this.callbacks.onLogEntry?.({
+        projectRoot: inst.service.projectRoot,
+        projectName,
+        serviceName: inst.service.name,
+        serviceId: `${projectName}/${inst.service.name}`,
+        entry,
+      });
+    });
+  }
+
+  private logs(inst: ManagedInstance): RingLogBuffer {
+    if (!inst.logBuffer) inst.logBuffer = this.createLogBuffer(inst);
+    return inst.logBuffer;
   }
 
   /** Ordered list of registered projects (persisted order first, then session-only ones). */
@@ -515,7 +581,7 @@ export class ServiceManager {
 
     const findInProject = async (projectRoot: string, name: string): Promise<ResolvedServiceRef> => {
       this.registeredProjects.add(projectRoot);
-      const { services } = await discoverServices(projectRoot, { registry: this.languageRegistry });
+      const services = await this.loadDiscovered(projectRoot);
       this.discoveryCache.set(projectRoot, services);
       const projectName = this.getProjectName(projectRoot);
       let match = services.find((s) => s.name === name);
@@ -556,8 +622,7 @@ export class ServiceManager {
     for (const proj of identities) {
       let services: DiscoveredService[] = [];
       try {
-        const discovered = await discoverServices(proj.projectRoot, { registry: this.languageRegistry });
-        services = discovered.services;
+        services = await this.loadDiscovered(proj.projectRoot);
         this.discoveryCache.set(proj.projectRoot, services);
       } catch {
         continue;
@@ -596,7 +661,7 @@ export class ServiceManager {
       const projectName = nameMap.get(projPath) ?? path.basename(projPath);
       let services: ServiceRuntimeInfo[] = [];
       try {
-        const { services: discovered } = await discoverServices(projPath, { registry: this.languageRegistry });
+        const discovered = await this.loadDiscovered(projPath);
         this.discoveryCache.set(projPath, discovered);
         for (const svc of discovered) {
           services.push(await this.buildRuntimeInfo(svc, jpsCache));
@@ -670,17 +735,6 @@ export class ServiceManager {
       key,
       service,
       status: "stopped",
-      logBuffer: new RingLogBuffer(2000, (entry) => {
-        const projectName = this.getProjectName(service.projectRoot);
-        this.logStore?.append(projectName, service.name, entry);
-        this.callbacks.onLogEntry?.({
-          projectRoot: service.projectRoot,
-          projectName,
-          serviceName: service.name,
-          serviceId: `${projectName}/${service.name}`,
-          entry,
-        });
-      }),
       stdoutRemainder: "",
       stderrRemainder: "",
     };
@@ -716,7 +770,7 @@ export class ServiceManager {
     serviceName: string
   ): Promise<DiscoveredService> {
     const projectRoot = this.registerProject(projectRootInput);
-    const { services } = await discoverServices(projectRoot, { registry: this.languageRegistry });
+    const services = await this.loadDiscovered(projectRoot);
     this.discoveryCache.set(projectRoot, services);
 
     const found = services.find((s) => s.name === serviceName);
@@ -858,12 +912,7 @@ export class ServiceManager {
     const projects = this.getRegisteredProjects();
     return Promise.all(
       projects.map(async (projectRoot) => {
-        let services = this.discoveryCache.get(projectRoot);
-        if (!services) {
-          const discovered = await discoverServices(projectRoot, { registry: this.languageRegistry });
-          services = discovered.services;
-          this.discoveryCache.set(projectRoot, services);
-        }
+        const services = await this.loadDiscovered(projectRoot);
         return {
           projectRoot,
           projectName: this.getProjectName(projectRoot),
@@ -886,8 +935,7 @@ export class ServiceManager {
     const results: ServiceRuntimeInfo[] = [];
 
     for (const proj of projects) {
-      const { services } = await discoverServices(proj, { registry: this.languageRegistry });
-      this.discoveryCache.set(proj, services);
+      const services = await this.loadDiscovered(proj);
       for (const svc of services) {
         results.push(await this.buildRuntimeInfo(await this.withUiOverride(svc), jpsCache));
       }
@@ -928,7 +976,7 @@ export class ServiceManager {
       mavenSettingsPath: effectiveEnv?.mavenSettingsPath,
       mavenLocalRepo: effectiveEnv?.mavenLocalRepo,
     });
-    inst.logBuffer.push(
+    this.logs(inst).push(
       `[asm-mcp] Building upstream modules: ${mvn} ${args.join(" ")}`,
       "stdout",
       "startup"
@@ -942,15 +990,15 @@ export class ServiceManager {
       });
 
       child.stdout?.on("data", (buf: Buffer) => {
-        inst.logBuffer.pushChunk(buf.toString("utf8"), "stdout");
+        this.logs(inst).pushChunk(buf.toString("utf8"), "stdout");
       });
       child.stderr?.on("data", (buf: Buffer) => {
-        inst.logBuffer.pushChunk(buf.toString("utf8"), "stderr");
+        this.logs(inst).pushChunk(buf.toString("utf8"), "stderr");
       });
       child.once("error", (err) => reject(err));
       child.once("exit", (code) => {
         if (code === 0) {
-          inst.logBuffer.push("[asm-mcp] Upstream build succeeded.", "stdout", "startup");
+          this.logs(inst).push("[asm-mcp] Upstream build succeeded.", "stdout", "startup");
           resolve();
         } else {
           reject(new Error(`Upstream Maven build failed with exit code ${code}`));
@@ -1166,7 +1214,7 @@ export class ServiceManager {
     if (await isMainClassCompiled(moduleDir, mainClass)) return;
 
     const classFile = mainClassToClassFile(moduleDir, mainClass);
-    inst.logBuffer.push(
+    this.logs(inst).push(
       `[asm-mcp] ${mainClass} 尚未编译（缺少 ${classFile}），自动编译该模块后再以 java -cp / Manifest 启动`,
       "stdout",
       "startup"
@@ -1187,7 +1235,7 @@ export class ServiceManager {
         `自动编译后仍缺少 ${classFile}，无法以 java -cp 启动 ${service.name}`
       );
     }
-    inst.logBuffer.push(
+    this.logs(inst).push(
       `[asm-mcp] 自动编译成功（${result.durationMs}ms），继续 java 启动`,
       "stdout",
       "startup"
@@ -1277,7 +1325,7 @@ export class ServiceManager {
     inst[key] = parts.pop() ?? "";
     for (const line of parts) {
       if (line.length === 0) continue;
-      inst.logBuffer.push(line, stream);
+      this.logs(inst).push(line, stream);
       onLine(line);
     }
   }
@@ -1346,7 +1394,7 @@ export class ServiceManager {
       options,
     });
     const inst = this.getOrCreateInstance(service);
-    inst.logBuffer.clear();
+    this.logs(inst).clear();
     inst.stdoutRemainder = "";
     inst.stderrRemainder = "";
     inst.lastError = undefined;
@@ -1360,17 +1408,17 @@ export class ServiceManager {
         const reason = effectiveEnv.preflightErrors.join("；");
         inst.status = "failed";
         inst.lastError = reason;
-        inst.logBuffer.push("[asm-mcp] Pre-flight check failed: " + reason, "stderr", "startup");
+        this.logs(inst).push("[asm-mcp] Pre-flight check failed: " + reason, "stderr", "startup");
         this.emitStatus(inst);
         return {
           service: await this.buildRuntimeInfo(service),
           ready: false,
           message: "运行环境预检失败 (" + service.name + "): " + reason,
-          recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(15),
+          recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(15),
         };
       }
       for (const w of effectiveEnv.warnings) {
-        inst.logBuffer.push("[asm-mcp] Env warning: " + w, "stdout", "startup");
+        this.logs(inst).push("[asm-mcp] Env warning: " + w, "stdout", "startup");
       }
     }
 
@@ -1400,7 +1448,7 @@ export class ServiceManager {
           service: await this.buildRuntimeInfo(service),
           ready: false,
           message: `Failed during upstream build for "${service.name}": ${msg}`,
-          recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(25),
+          recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
         };
       }
     }
@@ -1411,13 +1459,13 @@ export class ServiceManager {
       const msg = err instanceof Error ? err.message : String(err);
       inst.status = "failed";
       inst.lastError = msg;
-      inst.logBuffer.push(`[asm-mcp] ${msg}`, "stderr", "startup");
+      this.logs(inst).push(`[asm-mcp] ${msg}`, "stderr", "startup");
       this.emitStatus(inst);
       return {
         service: await this.buildRuntimeInfo(service),
         ready: false,
         message: msg,
-        recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(25),
+        recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
       };
     }
 
@@ -1434,10 +1482,10 @@ export class ServiceManager {
     });
 
     for (const warning of launchSpec.warnings ?? []) {
-      inst.logBuffer.push(`[asm-mcp] ${warning}`, "stdout", "startup");
+      this.logs(inst).push(`[asm-mcp] ${warning}`, "stdout", "startup");
     }
 
-    inst.logBuffer.push(
+    this.logs(inst).push(
       `[asm-mcp] Starting ${service.name}: ${launchSpec.command} ${launchSpec.args.join(" ")} (cwd: ${launchSpec.cwd})`,
       "stdout",
       "startup"
@@ -1495,7 +1543,7 @@ export class ServiceManager {
         (!this.languageRegistry.findForService(service) && readyPattern.test(line))
       ) {
         inst.status = "running";
-        inst.logBuffer.setPhase("runtime");
+        this.logs(inst).setPhase("runtime");
         this.emitStatus(inst);
         void this.pluginManager?.emitHook("serviceReady", {
           projectRoot: service.projectRoot,
@@ -1515,18 +1563,18 @@ export class ServiceManager {
       inst.lastError = err.message;
       inst.pid = undefined;
       inst.child = undefined;
-      inst.logBuffer.push(`[asm-mcp] Spawn error: ${err.message}`, "stderr");
+      this.logs(inst).push(`[asm-mcp] Spawn error: ${err.message}`, "stderr");
       this.emitStatus(inst);
       finishReady(false, `Process spawn error: ${err.message}`);
     });
 
     child.once("exit", (code, signal) => {
       if (inst.stdoutRemainder) {
-        inst.logBuffer.push(inst.stdoutRemainder, "stdout");
+        this.logs(inst).push(inst.stdoutRemainder, "stdout");
         inst.stdoutRemainder = "";
       }
       if (inst.stderrRemainder) {
-        inst.logBuffer.push(inst.stderrRemainder, "stderr");
+        this.logs(inst).push(inst.stderrRemainder, "stderr");
         inst.stderrRemainder = "";
       }
 
@@ -1539,7 +1587,7 @@ export class ServiceManager {
         const reason = `Process exited prematurely (code=${code}, signal=${signal})`;
         inst.status = "failed";
         inst.lastError = reason;
-        inst.logBuffer.push(`[asm-mcp] ${reason}`, "stderr");
+        this.logs(inst).push(`[asm-mcp] ${reason}`, "stderr");
         this.emitStatus(inst);
         finishReady(false, reason);
       } else if (inst.status === "running") {
@@ -1547,7 +1595,7 @@ export class ServiceManager {
         if (code !== 0) {
           inst.lastError = `Process exited unexpectedly (code=${code}, signal=${signal})`;
         }
-        inst.logBuffer.push(
+        this.logs(inst).push(
           `[asm-mcp] Process exited (code=${code}, signal=${signal})`,
           code === 0 ? "stdout" : "stderr"
         );
@@ -1580,7 +1628,7 @@ export class ServiceManager {
             : res.ok
         ) {
           inst.status = "running";
-          inst.logBuffer.setPhase("runtime");
+          this.logs(inst).setPhase("runtime");
           this.emitStatus(inst);
           void this.pluginManager?.emitHook("serviceReady", {
             projectRoot: service.projectRoot,
@@ -1598,6 +1646,14 @@ export class ServiceManager {
     const timer = setTimeout(() => {
       if (!settled) {
         inst.lastError = `Timed out after ${timeoutMs}ms waiting for readiness`;
+        if (liveManagedPid(inst)) {
+          inst.status = "running";
+          this.logs(inst).setPhase("runtime");
+          this.emitStatus(inst);
+        } else {
+          inst.status = "failed";
+          this.emitStatus(inst);
+        }
         finishReady(false, inst.lastError);
       }
     }, timeoutMs);
@@ -1618,7 +1674,7 @@ export class ServiceManager {
         ready: false,
         startupDurationMs: durationMs,
         message: `Service "${service.name}" did not become ready: ${inst.lastError}`,
-        recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(25),
+        recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
       };
     }
 
@@ -1640,7 +1696,7 @@ export class ServiceManager {
       ready: false,
       startupDurationMs: durationMs,
       message: `Service "${service.name}" did not become ready: ${outcome.reason}`,
-      recentErrorLogs: inst.logBuffer.getRecentErrorExcerpt(25),
+      recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
     };
   }
 
@@ -1685,7 +1741,7 @@ export class ServiceManager {
       };
     }
     inst.status = "stopped";
-    inst.logBuffer.push(`[asm-mcp] Stopping process tree for PID ${targetPid}...`, "stdout");
+    this.logs(inst).push(`[asm-mcp] Stopping process tree for PID ${targetPid}...`, "stdout");
 
     await this.arthasManager.onServiceStopped(service.projectRoot, service.name);
     const killed = await killProcessTree(targetPid);
@@ -1752,13 +1808,15 @@ export class ServiceManager {
   ): Promise<LogQueryResult & { fileStats?: LogFileStats }> {
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const inst = this.getOrCreateInstance(service);
-    const res = inst.logBuffer.query({
-      lines: options.lines,
-      level: options.level,
-      keyword: options.keyword,
-      startupOnly: options.startupOnly,
-      errorsOnly: options.errorsOnly,
-    });
+    const res = inst.logBuffer
+      ? inst.logBuffer.query({
+          lines: options.lines,
+          level: options.level,
+          keyword: options.keyword,
+          startupOnly: options.startupOnly,
+          errorsOnly: options.errorsOnly,
+        })
+      : { totalBuffered: 0, matchedCount: 0, entries: [] };
     const projectName = this.getProjectName(service.projectRoot);
     const fileStats = this.logStore
       ? await this.logStore.getStats(projectName, service.name)
@@ -1779,11 +1837,11 @@ export class ServiceManager {
   ): Promise<LogErrorsResult> {
     const service = await this.resolveService(projectRootInput, serviceName);
     const inst = this.getOrCreateInstance(service);
-    const groups = [...inst.logBuffer.getErrorGroups()];
+    const groups = inst.logBuffer ? [...inst.logBuffer.getErrorGroups()] : [];
     if (this.pluginManager) {
       const parsers = this.pluginManager.getLogParsers();
       if (parsers.length > 0) {
-        const allEntries = inst.logBuffer.query({ lines: 2000 }).entries;
+        const allEntries = inst.logBuffer ? inst.logBuffer.query({ lines: 2000 }).entries : [];
         for (const parser of parsers) {
           try {
             if (parser.matches && !parser.matches(service)) continue;
@@ -1827,7 +1885,7 @@ export class ServiceManager {
   ): Promise<{ cleared: boolean; serviceName: string; projectRoot: string }> {
     const service = await this.resolveService(projectRootInput, serviceName);
     const inst = this.getOrCreateInstance(service);
-    inst.logBuffer.clear();
+    inst.logBuffer?.clear();
     const projectName = this.getProjectName(service.projectRoot);
     if (this.logStore) {
       await this.logStore.clear(projectName, service.name);
@@ -1853,8 +1911,7 @@ export class ServiceManager {
       fileStats = await this.logStore.getStats(projectName, service.name);
     }
     if (!content) {
-      content = inst.logBuffer
-        .getAllEntries()
+      content = (inst.logBuffer?.getAllEntries() ?? [])
         .map((e) => `[${e.timestamp}] [${e.level}] [${e.phase}] ${e.message}`)
         .join("\n");
       if (content) content += "\n";

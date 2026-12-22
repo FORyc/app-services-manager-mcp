@@ -1,7 +1,10 @@
 import type { AgentActivityEvent, AgentActivityInput, AgentActivityStatus } from "../types.js";
-import { sanitizeForLog } from "./systemLogger.js";
+import { redactSecretsInText, sanitizeForLog } from "./systemLogger.js";
+
+export { redactSecretsInText };
 
 export const AGENT_ACTIVITY_CAPACITY = 50;
+const STALE_RUNNING_MS = 5 * 60 * 1000;
 
 function clip(value: unknown, max: number): string {
   const s = value == null ? "" : String(value);
@@ -22,87 +25,6 @@ function normalizeStatus(input: AgentActivityInput): AgentActivityStatus {
   return "ok";
 }
 
-const TEXT_SECRET_KEY = "(pass(?:word)?|secret|token|api[-_]?key|authorization|credential)";
-
-function extractJsonValue(text: string, start: number): { json: string; end: number } | null {
-  const open = text[start];
-  if (open !== "{" && open !== "[") return null;
-  const stack: string[] = [];
-  let inStr = false;
-  let escape = false;
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-    if (inStr) {
-      if (escape) {
-        escape = false;
-        continue;
-      }
-      if (ch === "\\") {
-        escape = true;
-        continue;
-      }
-      if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') {
-      inStr = true;
-      continue;
-    }
-    if (ch === "{" || ch === "[") stack.push(ch);
-    else if (ch === "}" || ch === "]") {
-      stack.pop();
-      if (stack.length === 0) return { json: text.slice(start, i + 1), end: i + 1 };
-    }
-  }
-  return null;
-}
-
-function redactEmbeddedJson(text: string): string {
-  let i = 0;
-  let out = "";
-  while (i < text.length) {
-    if (text[i] === "{" || text[i] === "[") {
-      const extracted = extractJsonValue(text, i);
-      if (extracted) {
-        try {
-          const parsed = JSON.parse(extracted.json) as unknown;
-          out += JSON.stringify(sanitizeForLog(parsed));
-          i = extracted.end;
-          continue;
-        } catch {
-          // not valid JSON; copy the opening char and keep scanning
-        }
-      }
-    }
-    out += text[i];
-    i += 1;
-  }
-  return out;
-}
-
-/** Strip leftover secret-looking assignments from free-form summaries. */
-export function redactSecretsInText(text: string): string {
-  if (!text) return text;
-  let out = text.replace(/Bearer\s+[A-Za-z0-9._\-+=/]+/gi, "Bearer ***");
-  const trimmed = out.trim();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      return JSON.stringify(sanitizeForLog(JSON.parse(trimmed)));
-    } catch {
-      // fall through to embedded / key-value redaction
-    }
-  }
-  out = redactEmbeddedJson(out);
-  const keyRe = new RegExp(`"${TEXT_SECRET_KEY}"\\s*:\\s*("(?:\\\\.|[^"\\\\])*"|[^,}\\s]+)`, "gi");
-  out = out.replace(keyRe, `"$1":"***"`);
-  const assignRe = new RegExp(
-    `${TEXT_SECRET_KEY}\\s*[:=]\\s*("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;]+)`,
-    "gi"
-  );
-  out = out.replace(assignRe, `$1: "***"`);
-  return out;
-}
-
 export class AgentActivityBuffer {
   private readonly items: AgentActivityEvent[] = [];
   private readonly listeners = new Set<(event: AgentActivityEvent) => void>();
@@ -114,6 +36,19 @@ export class AgentActivityBuffer {
     return () => {
       this.listeners.delete(fn);
     };
+  }
+
+  private settleStaleRunning(): void {
+    const now = Date.now();
+    for (const item of this.items) {
+      if (item.status !== "running") continue;
+      const started = Date.parse(item.timestamp);
+      if (!Number.isFinite(started) || now - started < STALE_RUNNING_MS) continue;
+      item.status = "error";
+      item.finishedAt = new Date().toISOString();
+      item.durationMs = Math.max(0, now - started);
+      item.error = item.error || "stale running activity timed out after 5 minutes";
+    }
   }
 
   public upsert(input: AgentActivityInput): AgentActivityEvent {
@@ -164,15 +99,18 @@ export class AgentActivityBuffer {
   }
 
   public list(limit = AGENT_ACTIVITY_CAPACITY): AgentActivityEvent[] {
+    this.settleStaleRunning();
     const n = Math.max(1, Math.min(this.capacity, Math.floor(Number(limit)) || this.capacity));
     return this.items.slice(-n).map((e) => ({ ...e }));
   }
 
   public hasRunning(): boolean {
+    this.settleStaleRunning();
     return this.items.some((e) => e.status === "running");
   }
 
   public latest(): AgentActivityEvent | undefined {
+    this.settleStaleRunning();
     return this.items.length ? { ...this.items[this.items.length - 1] } : undefined;
   }
 }

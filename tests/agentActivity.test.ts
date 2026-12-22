@@ -2,7 +2,13 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { fileURLToPath } from "node:url";
 import { DaemonServer } from "../src/daemon/server.js";
+import { DaemonClient } from "../src/daemon/client.js";
+import { createSpringMcpServer } from "../src/mcp/server.js";
 import { AgentActivityBuffer, redactSecretsInText } from "../src/runtime/agentActivity.js";
 import { sanitizeForLog } from "../src/runtime/systemLogger.js";
 
@@ -44,6 +50,18 @@ describe("Agent activity ring buffer", () => {
     expect(JSON.stringify(list)).not.toContain("secret-value");
   });
 
+  it("converges running events older than 5 minutes to error", () => {
+    const buf = new AgentActivityBuffer();
+    buf.upsert({
+      id: "stale-1",
+      tool: "start_service",
+      status: "running",
+      timestamp: new Date(Date.now() - 6 * 60 * 1000).toISOString(),
+    });
+    expect(buf.hasRunning()).toBe(false);
+    expect(buf.latest()?.status).toBe("error");
+  });
+
   it("updates a running event in place", () => {
     const buf = new AgentActivityBuffer();
     buf.upsert({ id: "a1", tool: "start_service", status: "running", args: { serviceName: "api" } });
@@ -78,6 +96,8 @@ describe("Agent activity ring buffer", () => {
       { input: '{"env":{"SECRET_KEY":"leak-me"}}', leaked: "leak-me" },
       { input: 'password: "abc def"', leaked: "abc def" },
       { input: "Authorization: Bearer abc.def", leaked: "abc.def" },
+      { input: "{'password': 'hunter2', 'token': 'tok-xyz'}", leaked: "hunter2" },
+      { input: "credentials: 'super-secret'", leaked: "super-secret" },
     ];
     for (const c of cases) {
       const out = redactSecretsInText(c.input);
@@ -147,9 +167,97 @@ describe("GET/POST /api/agent-activity + SSE", () => {
       env: { DB_PASSWORD: "hunter2", TOKEN: "abc" },
       githubToken: "ghs_xxx",
       serviceName: "api",
+      note: "credentials: 'leak-me'",
     }) as Record<string, unknown>;
     expect(out.env).toEqual({ DB_PASSWORD: "***", TOKEN: "***" });
     expect(out.githubToken).toBe("***");
     expect(out.serviceName).toBe("api");
+    expect(String(out.note)).not.toContain("leak-me");
   });
+});
+
+describe("MCP start_service ready:false is recorded as activity error", () => {
+  it("marks agent activity error when readiness times out", async () => {
+    const stateDir = await makeTempDir("asm-ready-false-");
+    const projectDir = await makeTempDir("asm-ready-false-proj-");
+    await fs.writeFile(
+      path.join(projectDir, ".spring-mcp.yaml"),
+      `services:
+  hang:
+    modulePath: .
+    port: 19992
+    command: [${JSON.stringify(process.execPath)}, "-e", "setInterval(() => {}, 1000)"]
+    readiness:
+      timeoutMs: 800
+      logPattern: "this-will-never-match"
+`,
+      "utf8"
+    );
+    const daemon = new DaemonServer({ port: 0, stateDir, writeStateFile: false, persistProjects: false });
+    daemons.push(daemon);
+    const st = await daemon.start();
+    const client = new DaemonClient({ port: st.port, autoStart: false, stateDir });
+    const mcpServer = createSpringMcpServer({ client, defaultProjects: [projectDir] });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "ready-false", version: "1.0.0" });
+    await Promise.all([mcpServer.connect(sT), mcpClient.connect(cT)]);
+    const result = await mcpClient.callTool({
+      name: "start_service",
+      arguments: { serviceName: "hang", timeoutMs: 1200 },
+    });
+    const text = (result.content as Array<{ type: string; text?: string }>).find((c) => c.type === "text")?.text ?? "";
+    const parsed = JSON.parse(text) as { ready: boolean };
+    expect(parsed.ready).toBe(false);
+    let startAct: { tool: string; status: string } | undefined;
+    for (let i = 0; i < 25; i++) {
+      const act = (await (await fetch(`http://127.0.0.1:${st.port}/api/agent-activity?limit=10`)).json()) as {
+        activities: Array<{ tool: string; status: string }>;
+      };
+      startAct = [...act.activities].reverse().find((a) => a.tool === "start_service" && a.status !== "running");
+      if (startAct) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(startAct?.status).toBe("error");
+    await mcpClient.close();
+    await client.stopService(projectDir, "hang").catch(() => undefined);
+  });
+
+  it("stdio MCP short session leaves agent activity in a terminal status", async () => {
+    const stateDir = await makeTempDir("asm-stdio-act-");
+    const projectDir = await makeTempDir("asm-stdio-proj-");
+    await fs.writeFile(
+      path.join(projectDir, ".spring-mcp.yaml"),
+      `services:\n  demo:\n    modulePath: .\n    port: 19993\n`,
+      "utf8"
+    );
+    const daemon = new DaemonServer({ port: 0, stateDir, writeStateFile: false, persistProjects: false });
+    daemons.push(daemon);
+    const st = await daemon.start();
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const cli = path.join(repoRoot, "src/cli.ts");
+    const childEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (typeof v === "string") childEnv[k] = v;
+    }
+    childEnv.APP_SERVICES_MCP_DAEMON_PORT = String(st.port);
+    childEnv.APP_SERVICES_MCP_STATE_DIR = stateDir;
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["--import", "tsx", cli, "serve", "--port", String(st.port), "--project", projectDir],
+      cwd: repoRoot,
+      env: childEnv,
+      stderr: "pipe",
+    });
+    const mcpClient = new Client({ name: "stdio-short", version: "1.0.0" });
+    await mcpClient.connect(transport);
+    await mcpClient.callTool({ name: "list_services", arguments: {} });
+    await mcpClient.close();
+    const act = (await (await fetch(`http://127.0.0.1:${st.port}/api/agent-activity?limit=20`)).json()) as {
+      activities: Array<{ tool: string; status: string }>;
+    };
+    const listAct = [...act.activities].reverse().find((a) => a.tool === "list_services");
+    expect(listAct).toBeTruthy();
+    expect(listAct?.status).not.toBe("running");
+    expect(["ok", "error"]).toContain(listAct?.status);
+  }, 20_000);
 });

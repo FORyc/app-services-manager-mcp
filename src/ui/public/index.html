@@ -36,6 +36,21 @@
 </head>
 <body>
   <div class="app-shell">
+    <nav class="activity-bar" id="activityBar" aria-label="活动栏">
+      <button type="button" class="activity-btn active" data-activity="services" title="服务 (Ctrl+1)" aria-label="服务">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1.5" fill="currentColor"/><rect x="3" y="11" width="18" height="5" rx="1.5" fill="currentColor" opacity="0.7"/><rect x="3" y="18" width="12" height="3" rx="1" fill="currentColor" opacity="0.45"/></svg>
+      </button>
+      <button type="button" class="activity-btn" data-activity="groups" title="启动组 (Ctrl+2)" aria-label="启动组">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="6" cy="6" r="2.2" fill="currentColor"/><circle cx="18" cy="6" r="2.2" fill="currentColor"/><circle cx="12" cy="18" r="2.2" fill="currentColor"/><path d="M8 7.5 L11 16 M16 7.5 L13 16" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+      </button>
+      <button type="button" class="activity-btn" data-activity="logs" title="活动与日志 (Ctrl+3)" aria-label="活动与日志">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 5h14v14H5z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 9h8M8 12h8M8 15h5" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+      </button>
+      <span class="activity-spacer"></span>
+      <button type="button" class="activity-btn" data-activity="settings" title="设置 (Ctrl+,)" aria-label="设置">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5v2.2M12 18.3v2.2M4.9 6.5l1.6 1.6M17.5 15.9l1.6 1.6M3.5 12h2.2M18.3 12h2.2M4.9 17.5l1.6-1.6M17.5 8.1l1.6-1.6" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+      </button>
+    </nav>
     <aside class="sidebar">
       <div class="brand">
         <img class="brand-logo" src="/logo.png" alt="App Services Manager MCP" />
@@ -100,26 +115,6 @@
           <button class="btn btn-ghost" id="btnRefresh" title="刷新">刷新</button>
         </div>
       </header>
-
-      <footer class="status-bar" id="statusBar">
-        <div class="status-item hidden" id="kpiProjectsWrap"><span class="status-k">项目</span><strong id="kpiProjects">0</strong></div>
-        <div class="status-item"><span class="status-k">服务</span><strong id="kpiTotal">0</strong></div>
-        <div class="status-item kpi-green"><span class="status-k">运行中</span><strong id="kpiRunning">0</strong></div>
-        <div class="status-item kpi-amber"><span class="status-k">外部</span><strong id="kpiExternal">0</strong></div>
-        <button type="button" class="status-item kpi-red status-filter-failed" id="kpiFailedWrap" title="筛选失败服务">
-          <span class="status-k">失败</span><strong id="kpiFailed">0</strong>
-        </button>
-        <span class="status-spacer"></span>
-        <div class="status-item kpi-cyan" id="kpiMemCard" title="Daemon 进程 RSS">
-          <span class="dot dot-online" id="statusDaemonDot"></span>
-          <span class="status-k">Daemon</span>
-          <strong class="mono" id="kpiMem">-- MB</strong>
-          <span class="status-sub" id="kpiMemHeap">heap -- MB</span>
-        </div>
-        <button class="status-chip syslogs-btn hidden" id="btnOpenEnv" title="运行环境">
-          环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
-        </button>
-      </footer>
 
       <div class="agent-activity-bar is-idle" id="agentActivityBar" hidden>
         <div class="agent-activity-accent" id="agentActivityAccent"></div>
@@ -187,7 +182,7 @@
           <div class="log-title">
             <span class="dot dot-online" id="logStreamDot"></span>
             <strong id="logServiceName">日志排查</strong>
-            <div class="log-chrome">
+            <div class="log-chrome hidden" aria-hidden="true">
               <button class="btn btn-xs btn-ghost" id="btnLogMin" title="最小化">最小化</button>
               <button class="btn btn-xs btn-ghost" id="btnLogRestore" title="恢复">恢复</button>
               <button class="btn btn-xs btn-ghost" id="btnLogMax" title="最大化">最大化</button>
@@ -285,6 +280,26 @@
         </div>
       </section>
 
+      <footer class="status-bar" id="statusBar">
+        <div class="status-item hidden" id="kpiProjectsWrap"><span class="status-k">项目</span><strong id="kpiProjects">0</strong></div>
+        <div class="status-item"><span class="status-k">服务</span><strong id="kpiTotal">0</strong></div>
+        <div class="status-item kpi-green"><span class="status-k">运行中</span><strong id="kpiRunning">0</strong></div>
+        <div class="status-item kpi-amber"><span class="status-k">外部</span><strong id="kpiExternal">0</strong></div>
+        <button type="button" class="status-item kpi-red status-filter-failed" id="kpiFailedWrap" title="筛选失败服务">
+          <span class="status-k">失败</span><strong id="kpiFailed">0</strong>
+        </button>
+        <span class="status-spacer"></span>
+        <div class="status-item kpi-cyan" id="kpiMemCard" title="Daemon 进程 RSS">
+          <span class="dot dot-online" id="statusDaemonDot"></span>
+          <span class="status-k">Daemon</span>
+          <strong class="mono" id="kpiMem">-- MB</strong>
+          <span class="status-sub" id="kpiMemHeap">heap -- MB</span>
+        </div>
+        <button class="status-chip syslogs-btn hidden" id="btnOpenEnv" title="运行环境">
+          环境<span class="syslogs-err-badge hidden" id="envWarnBadge">0</span>
+        </button>
+      </footer>
+
     </main>
   </div>
 
@@ -349,8 +364,8 @@
     </div>
   </div>
 
-  <div class="modal-backdrop hidden" id="settingsModal">
-    <div class="modal settings-modal">
+  <div class="settings-page hidden" id="settingsModal">
+    <div class="settings-page-inner settings-modal">
       <div class="modal-header settings-header">
         <h2>设置</h2>
         <div class="settings-tabs" role="tablist">
@@ -604,6 +619,7 @@
     </div>
   </div>
 
+  <div id="ctxMenu" class="ctx-menu hidden" role="menu" hidden></div>
   <div class="toast hidden" id="toast"></div>
   <script src="/app.js"></script>
 </body>

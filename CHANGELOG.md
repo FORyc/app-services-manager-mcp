@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- **项目扫描与 Daemon 解耦**：短命 `fork` 扫描子进程（`scanWorker`，Windows `windowsHide` + 退出时销毁 stdio）完成后把结果写入 `<stateDir>/project-index.json`；`listServices` / `getProjectSummaries` 按发现相关文件 mtime 指纹命中缓存，未失效则不进扫描器。同项目 in-flight 扫描 Promise 去重。扫描深度/文件/模块数早停（默认深度 8、源码 12、文件 2500、模块 200）。
+- **聚合快照 API**：`GET /api/snapshot` 一次返回 projects / services / stats / launchGroups / agentActivity / queue；桌面端 `refreshAll` 优先走快照，失败再回退旧接口。
+- **RingLogBuffer 懒创建**：列出服务不分配日志环；真正写日志时才创建。`unregisterProject` 清理实例、日志缓冲与 project-index 条目。
+- **CLI 按命令动态加载**：`asm-mcp daemon` 不静态导入 MCP Server，避免 Daemon 进程加载 `@modelcontextprotocol/sdk` / `zod`。新增 `asm-mcp scan --project <path>` 一次性扫描入口。
+- **系统日志尾部反向读取**：启动时从 `system.jsonl`（及 `.1` / `.2`）文件尾反向读取最近 1000 条 JSONL 水合环形缓冲，读完即 `closeSync`，避免整文件进内存、Windows 句柄泄漏。
+- **原生菜单 / 托盘 / 四区骨架**：Tauri `tray-icon` + `image-png`；macOS 使用 `tray-template-32.png`（template），其余平台 `tray-light-32.png`。菜单：文件（导入 CmdOrCtrl+O、刷新 CmdOrCtrl+R、设置 CmdOrCtrl+,、退出 CmdOrCtrl+Q）、服务（启动选中 CmdOrCtrl+Enter、停止、重启、全部启动 CmdOrCtrl+Shift+Enter、全部停止）、启动组（按序启动、全部停止、新建 CmdOrCtrl+N）、查看（服务/启动组/活动与日志 CmdOrCtrl+1/2/3）、帮助（检查更新、关于）。托盘：显示主窗口、全部启动/停止、退出。关闭窗口默认隐藏到托盘，退出才真正停壳。
+- **Activity Bar + 整页设置**：左侧 48px 活动栏切换服务 / 启动组 / 活动与日志 / 设置；状态条保留；日志抽屉默认高度 180px，活动与日志视图加高。危险操作（全部停止、移除项目）页面内两步确认。
+
+### Changed
+- **sanitizeForLog 递归脱敏**：字符串走 `redactSecretsInText`（含单引号字典与 `credentials`），嵌套对象继续递归，禁止把密钥写进系统/审计/活动摘要。
+- **jvmArgs 已是数组禁止二次拆分**：覆盖表单或 yaml 已给出 `string[]` 时只 trim，不再 `tokenizeArgs`，避免 Windows 路径被拆开。
+- **stdio MCP 等待终态 + 超时兜底**：工具 handler 等待启动就绪；超时且进程仍存活则状态记 `running`（`ready: false`），死亡则 `failed`；`ready: false` 记 Agent 活动 `error`（「without waiting」除外）。MCP 层另有仍在运行的超时回退。
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

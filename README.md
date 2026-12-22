@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.6.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.7.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符；同时扫描 Python（`pyproject.toml` / `requirements.txt` / `manage.py`）与 Go（`go.mod` / `cmd/*` / 根 `main.go`）。
@@ -22,7 +22,9 @@
 - **优先读取 IntelliJ IDEA 运行配置**：自动解析 `.run/*.run.xml` / `.run/*.xml`（项目共享运行配置，最高优先级）、`.idea/runConfigurations/*.xml` 和 `.idea/workspace.xml`（仅截取 `<component name="RunManager">` 片段再解析，避免把数 MB 的 workspace 建成完整对象树），复用 IDEA 中的 VM 参数、Program 参数、Active Profiles、环境变量、工作目录、`ALTERNATIVE_JRE_PATH` 与 `SHORTEN_COMMAND_LINE`（优先级：`.app-services-mcp.yaml` > IDEA 配置 > 配置文件）。
 - **多项目严格隔离**：支持同时导入多个项目并自定义项目别名，不同项目中的同名服务以 `项目名/服务名` 严格区分，互不串扰。
 - **配置共享持久化**：桌面端导入或移除的项目保存在 `~/.app-services-manager-mcp/projects.json`，MCP Server 实时同步。
-- **导入/移除刷新发现缓存**：`importProject()` 在 `listServices` 前清除该项目的 `discoveryCache`，重新导入即可看到新增模块；`unregisterProject()` 同步清理 `discoveryCache` 与 FastCompiler 的 Maven classpath 磁盘缓存，避免残留。
+- **导入/移除刷新发现缓存**：`importProject()` 在 `listServices` 前清除该项目的 `discoveryCache` 与 `project-index.json` 条目，重新导入即可看到新增模块；`unregisterProject()` 同步清理发现缓存、project-index、日志环与 FastCompiler 的 Maven classpath 磁盘缓存，避免残留。
+- **扫描子进程与 project-index 缓存（v0.7.0）**：发现走短命 `fork` 子进程（Windows `windowsHide`，退出销毁 stdio/IPC），结果写入 `<stateDir>/project-index.json`。`listServices` / `getProjectSummaries` 按 pom / package.json / go.mod / 配置文件等 mtime 指纹判断是否失效；指纹未变则读缓存、不进扫描器。同一项目并发扫描共用一个 in-flight Promise。扫描深度/文件/模块数早停，避免大仓库拖垮 Daemon RSS。
+- **聚合快照**：`GET /api/snapshot` 一次返回项目、服务、统计、启动组、Agent 活动与任务队列；桌面端刷新优先走该接口。
 
 ### 2. 服务生命周期与调试控制
 - **启停与重启**：支持单个服务的启动、停止、重启，并可在启动时切换 Spring Profile。
@@ -49,7 +51,8 @@
 - **暗色启动 Loading / 失败诊断页**：桌面壳内置 `desktop/splash`（暗色画布 `#0c0e14`），打开软件立即显示 Loading，不再闪出 WebView2 `ERR_CONNECTION_REFUSED`。就绪后切入 `http://127.0.0.1:<port>` 控制台；失败时展示中文原因、可折叠诊断，并提供「重试启动」「打开日志目录」。
 - **安装升级自动换新 Daemon**：桌面壳启动时以 HTTP `GET /api/health` 判定就绪（必须 200 且非 `shuttingDown`，不再只看 TCP 端口）。若端口可连但返回 503、版本与当前安装包不一致或无法解析，则 `POST /api/shutdown`，最多约 5 秒等待端口释放，仍不退出则按 `~/.app-services-manager-mcp/daemon.json`（及 `state.json`）中的 PID 兜底终止，再拉起当前安装包自带的 `dist/cli.js`，并轮询直到 `/api/health` 返回 200。系统日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
 - **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 47891 Daemon、按 `daemon.json` / `state.json` PID 结束进程树、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并结束占用安装目录 `dist` / `_up_\_up_\dist` 的 `node.exe`；并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。钩子不得把 NSIS `$OUTDIR` 改到 `$PLUGINSDIR`。桌面包将 Daemon 资源映射为 `dist/`（不再打进 `_up_/_up_/dist`），且不含 `cli.d.ts` 等声明文件。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
-- **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。
+- **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。`asm-mcp daemon` 动态导入 Daemon，不加载 MCP SDK / zod；日志环按服务懒创建。
+- **原生菜单、托盘与四区骨架（v0.7.0）**：Tauri 原生菜单（文件 / 服务 / 启动组 / 查看 / 帮助）与系统托盘（macOS template 图标、Windows/Linux 浅色单色图标）。关闭窗口默认隐藏到托盘，菜单或托盘「退出」才真正退出。界面四区：48px Activity Bar、36px Status Bar、主工作区（服务 / 启动组 / 活动与日志）、整页设置。日志抽屉默认 180px；全部停止与移除项目为页面内两步确认。
 - **内存透明展示**：36px 状态条「内存」项显示 Daemon RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控。
 - **v0.4.0 界面瘦身**：侧栏 224px；设置 5 Tab（外观与皮肤 / 插件管理 / 运行环境 / 版本与更新 / 关闭行为）；顶栏 44px + MCP 接入；36px 状态条；筛选胶囊「全部 / 运行中 / 失败 / 后端 / 前端」；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高，支持最多 5 个服务日志 Tab。
@@ -62,7 +65,7 @@
 - **自动发版流水线**：内置 GitHub Actions 配置，推送 `v*` 标签即可自动构建 macOS（Apple Silicon + Intel）、Windows（x64）与 Linux（x64：`.deb` / `.rpm` / `.AppImage`）安装包并发布到 Releases。
 
 ### 7. 软件自身运行日志与审计记录
-- **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.app-services-manager-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从磁盘恢复，重启后日志不丢失。
+- **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.app-services-manager-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从文件尾反向读取最近 1000 行水合（读完关闭 fd），重启后日志不丢失。
 - **Agent 调用审计日志**：每次 MCP 工具调用（全部 15 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。环境变量值只记 key 或 `***`，严禁明文落入系统日志或审计日志。
 - **桌面 UI 与 Tauri 异常上报**：前端捕获 `window.error`、`unhandledrejection` 以及接口请求失败（非 2xx / 网络错误，带递归保护），Tauri 壳层把启动、Node 解析、Daemon 拉起失败等写入同一系统日志，统一通过 `POST /api/system-logs/report` 汇总。
 - **系统日志查看入口**：状态条「系统日志」芯片（有 ERROR 时显示红色计数角标）切入底部日志抽屉的「系统日志 / Agent 调用记录」Tab，含来源/级别/关键词筛选、展开堆栈与 Meta、实时更新，以及 Agent 调用记录（工具/状态筛选、耗时与统计），支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
@@ -126,7 +129,7 @@
 
 ### 18. 单服务可视化参数覆盖
 - **隔离存储**：覆盖项持久化到 `~/.app-services-manager-mcp/service-overrides.json`，按 `projectRoot + serviceName` 隔离；**绝不改写**用户仓库内的 `.idea` / `.run` XML 或源码。
-- **覆盖字段与优先级**：端口、Profile / 前端 script、JVM 参数（按空白安全拆分，支持单双引号与按行）、Program 参数、环境变量（键值对）。生效优先级：**界面覆盖 > `.app-services-mcp.yaml` > IDEA Run Configuration > 默认配置**。
+- **覆盖字段与优先级**：端口、Profile / 前端 script、JVM 参数（字符串按空白安全拆分，支持单双引号与按行；**已是数组则禁止二次拆分**，避免 Windows 路径被切开）、Program 参数、环境变量（键值对）。生效优先级：**界面覆盖 > `.app-services-mcp.yaml` > IDEA Run Configuration > 默认配置**。
 - **不静默重启**：服务正在运行时保存覆盖不自动重启，返回 `pendingRestart`；抽屉展示「重启后生效」并提供「立即重启」。
 - **桌面端**：右侧详情抽屉拆「概览 / 参数覆盖」两 Tab；有自定义覆盖时服务行与抽屉顶部显示轻量蓝底「已覆盖」徽标。底部「保存覆盖」（主蓝）+「恢复默认」（页面内两步确认，不用 `window.confirm`）。
 
@@ -145,7 +148,8 @@
 
 ### 21. Agent 实时活动条
 - **Daemon 环形缓冲**：最近 50 条 MCP 工具调用活动（start/finish 同 id 更新），`GET /api/agent-activity?limit=50`；SSE `agent_activity` 推送，前端 2.5s 轮询兜底。
-- **脱敏**：入参走 `sanitizeForLog`，摘要/错误再抹 env、token、password、Bearer，严禁明文进入活动条或 API。
+- **脱敏**：入参走 `sanitizeForLog` 递归 `redactSecretsInText`（含单引号字典与 `credentials`），摘要/错误再抹 env、token、password、Bearer，严禁明文进入活动条或 API。
+- **MCP 终态与超时**：stdio MCP 等待启动就绪；超时且进程仍存活则记 `running` + `ready: false`，并作为 Agent 活动 `error`（显式「without waiting」除外）。
 - **桌面端位置与尺寸**：位于 36px 状态条与筛选栏之间。空闲且无近期未关闭活动时高度 **0px 隐藏**；有活动时 **34px** 单行，圆角 8px、`var(--bg-card)`、边框、左侧 3px 状态色。左摘要 12px 省略；右侧「查看日志 / 报错」切入日志 Tab，「近期」弹出最近 10 条 +「查看完整审计」，`×` 手动收起。配色走 4 套皮肤 CSS 变量（`--agent-bar-*`）。
 
 ### 22. Python 与 Go 语言适配器

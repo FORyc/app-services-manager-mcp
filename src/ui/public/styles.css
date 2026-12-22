@@ -20,8 +20,9 @@
   --density-pad: 14px;
   --density-gap: 12px;
   --sidebar-width: 224px;
+  --activity-bar-width: 48px;
   --topbar-height: 44px;
-  --statusbar-height: 36px;
+  --statusbar-height: 24px;
   --drawer-width: 380px;
   --service-row-min: 52px;
   --service-row-max: 58px;
@@ -102,6 +103,63 @@ html, body {
 .app-shell {
   display: flex;
   height: 100vh;
+  overflow: hidden;
+}
+
+.activity-bar {
+  width: var(--activity-bar-width);
+  min-width: var(--activity-bar-width);
+  background: color-mix(in srgb, var(--bg) 70%, var(--bg-elevated) 30%);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 0;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.activity-btn {
+  width: 36px;
+  height: 36px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.activity-btn:hover { background: var(--bg-hover); color: var(--text); }
+.activity-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.activity-spacer { flex: 1; }
+
+.app-shell.is-settings .sidebar,
+.app-shell.is-settings .list-toolbar,
+.app-shell.is-settings .workspace,
+.app-shell.is-settings .log-drawer,
+.app-shell.is-settings .agent-activity-bar { display: none; }
+
+.settings-page {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: var(--activity-bar-width);
+  z-index: 30;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.settings-page-inner {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
 
@@ -347,6 +405,7 @@ html, body {
   flex-direction: column;
   overflow: hidden;
   min-width: 0;
+  position: relative;
 }
 
 .topbar {
@@ -461,15 +520,42 @@ html, body {
   min-height: var(--statusbar-height);
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin: 6px 12px 0;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  gap: 8px;
+  margin: 0;
+  padding: 0 10px;
+  border: none;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
   background: var(--bg-card);
-  font-size: 12px;
+  font-size: 11px;
   flex-shrink: 0;
 }
+.ctx-menu {
+  position: fixed;
+  z-index: 80;
+  min-width: 168px;
+  padding: 4px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px var(--shadow);
+}
+.ctx-menu[hidden],
+.ctx-menu.hidden { display: none !important; }
+.ctx-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.ctx-item:hover { background: var(--bg-hover); }
+.ctx-item.danger { color: var(--danger); }
 .agent-activity-bar {
   position: relative;
   height: var(--agent-bar-height);
@@ -926,7 +1012,7 @@ select option, .select option {
 
 /* Log Drawer */
 .log-drawer {
-  height: 220px;
+  height: 180px;
   min-height: 36px;
   max-height: 65vh;
   background: var(--log-bg);
@@ -1246,7 +1332,8 @@ select option, .select option {
 .version-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 
 /* Enhanced Log Drawer & Error Stack Aggregation */
-.log-drawer { height: 320px; min-height: 220px; }
+.log-drawer { height: 180px; min-height: 120px; }
+.app-shell.is-logs .log-drawer { height: min(52vh, 420px); min-height: 220px; }
 .log-tabs { display: inline-flex; gap: 4px; background: var(--bg); padding: 2px; border-radius: 6px; border: 1px solid var(--border); }
 .tab-btn {
   background: transparent;
