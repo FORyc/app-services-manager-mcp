@@ -72,7 +72,7 @@ export class PythonLanguageAdapter implements LanguageAdapter {
       ...(options.effectiveEnv?.env ?? {}),
       ...(service.env ?? {}),
     };
-    if (options.effectiveEnv?.pythonBin && built.command === "python") {
+    if (built.runtimeKind === "system" && options.effectiveEnv?.pythonBin) {
       built.command = options.effectiveEnv.pythonBin;
     }
     return {

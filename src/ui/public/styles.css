@@ -509,8 +509,29 @@ html, body {
 .agent-activity-summary {
   flex: 1;
   min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: var(--agent-bar-summary-size);
   color: var(--text);
+}
+.agent-activity-icon {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+.agent-activity-bar.status-ok .agent-activity-icon { background: var(--agent-bar-accent-ok); }
+.agent-activity-bar.status-error .agent-activity-icon { background: var(--agent-bar-accent-error); }
+.agent-activity-bar.status-running .agent-activity-icon {
+  background: var(--agent-bar-accent-running);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--agent-bar-accent-running) 28%, transparent);
+}
+.agent-activity-bar.status-running .agent-activity-dismiss { display: none; }
+.agent-activity-summary-text {
+  min-width: 0;
+  flex: 1;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

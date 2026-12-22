@@ -70,6 +70,26 @@ describe("Python language adapter", () => {
     expect(kinds.some((s) => s.pythonFramework === "django")).toBe(true);
   });
 
+  it("uses effectiveEnv.pythonBin when uv/venv/poetry are not selected", async () => {
+    const dir = await makeTempDir("asm-py-sys-");
+    await fs.writeFile(path.join(dir, "requirements.txt"), "flask==3.0.0\n", "utf8");
+    await fs.writeFile(path.join(dir, "app.py"), "from flask import Flask\napp = Flask(__name__)\n", "utf8");
+    const found = await adapter.discover({ projectRoot: dir });
+    expect(found).toHaveLength(1);
+    expect(found[0].pythonRuntime).not.toBe("uv");
+    expect(found[0].pythonRuntime).not.toBe("venv");
+    expect(found[0].pythonRuntime).not.toBe("poetry");
+    const spec = await adapter.buildLaunchSpec!(found[0], {
+      effectiveEnv: {
+        env: {},
+        pythonBin: "/opt/custom/python",
+        preflightErrors: [],
+        warnings: [],
+      },
+    });
+    expect(spec.command).toBe("/opt/custom/python");
+  });
+
   it("prefers uv when uv.lock is present", async () => {
     const dir = await makeTempDir("asm-py-uv-");
     await fs.writeFile(path.join(dir, "pyproject.toml"), '[project]\nname = "uv-app"\ndependencies = ["fastapi"]\n', "utf8");

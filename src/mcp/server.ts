@@ -167,7 +167,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         const activityId =
           "act-" + started.toString(36) + "-" + Math.random().toString(36).slice(2, 8);
         const sanitizedArgs = sanitizeForLog(rawArgs);
-        const pStart = reportAgentActivity(client, {
+        await reportAgentActivity(client, {
           id: activityId,
           timestamp,
           tool: toolName,
@@ -175,8 +175,6 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           args: sanitizedArgs,
           status: "running",
         }).catch(() => undefined);
-        pendingAudits.add(pStart);
-        void pStart.finally(() => pendingAudits.delete(pStart));
         const finish = (ok: boolean, summary: string, error?: string, stack?: string) => {
           const entry: AgentCallInput = {
             timestamp,

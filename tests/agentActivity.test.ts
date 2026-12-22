@@ -55,9 +55,35 @@ describe("Agent activity ring buffer", () => {
     expect(buf.latest()?.durationMs).toBe(12);
   });
 
+  it("ignores a late running upsert after finish and keeps finishedAt/durationMs", () => {
+    const buf = new AgentActivityBuffer();
+    buf.upsert({ id: "x", tool: "start_service", status: "ok", durationMs: 40, resultSummary: "done" });
+    const finished = buf.latest()!;
+    expect(finished.status).toBe("ok");
+    expect(finished.finishedAt).toBeTruthy();
+    expect(finished.durationMs).toBe(40);
+    buf.upsert({ id: "x", tool: "start_service", status: "running", args: { serviceName: "api" } });
+    const after = buf.latest()!;
+    expect(after.status).toBe("ok");
+    expect(after.finishedAt).toBe(finished.finishedAt);
+    expect(after.durationMs).toBe(40);
+    expect(after.resultSummary).toBe("done");
+    expect(buf.hasRunning()).toBe(false);
+  });
+
   it("redacts leftover secrets in free-text summaries", () => {
-    expect(redactSecretsInText("token=abcd Authorization: Bearer xyz")).toContain("***");
-    expect(redactSecretsInText("token=abcd")).not.toContain("abcd");
+    const cases: Array<{ input: string; leaked: string }> = [
+      { input: 'env={"DB_PASSWORD":"hunter2"}', leaked: "hunter2" },
+      { input: '"token": "tok-123"', leaked: "tok-123" },
+      { input: '{"env":{"SECRET_KEY":"leak-me"}}', leaked: "leak-me" },
+      { input: 'password: "abc def"', leaked: "abc def" },
+      { input: "Authorization: Bearer abc.def", leaked: "abc.def" },
+    ];
+    for (const c of cases) {
+      const out = redactSecretsInText(c.input);
+      expect(out, c.input).not.toContain(c.leaked);
+      expect(out, c.input).toMatch(/\*\*\*/);
+    }
   });
 });
 

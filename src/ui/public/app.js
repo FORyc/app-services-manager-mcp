@@ -1676,11 +1676,58 @@ function agentActivityVisible() {
 
 function formatAgentActivityLine(ev) {
   if (!ev) return "Agent 空闲";
-  const status =
-    ev.status === "running" ? "进行中" : ev.status === "error" ? "失败" : "完成";
+  const tool = ev.tool || "工具";
+  const client = ev.client && ev.client !== "mcp-client" ? ev.client + " " : "";
   const dur = typeof ev.durationMs === "number" ? " · " + ev.durationMs + "ms" : "";
-  const extra = ev.status === "error" ? " · " + (ev.error || ev.resultSummary || "") : ev.resultSummary ? " · " + ev.resultSummary : "";
-  return (ev.client || "mcp") + " · " + (ev.tool || "") + " · " + status + dur + extra;
+  if (ev.status === "running") return client + "正在调用 " + tool;
+  if (ev.status === "error") {
+    const extra = ev.error || ev.resultSummary || "";
+    return client + tool + " 失败" + dur + (extra ? " · " + extra : "");
+  }
+  return client + tool + " 已完成" + dur + (ev.resultSummary ? " · " + ev.resultSummary : "");
+}
+
+function activityArgsOf(ev) {
+  return ev && ev.args && typeof ev.args === "object" ? ev.args : {};
+}
+
+function findServiceForActivity(ev) {
+  const args = activityArgsOf(ev);
+  const serviceName = args.serviceName;
+  if (!serviceName) return null;
+  const project = args.project || args.projectRoot;
+  const list = state.services || [];
+  const named = list.filter((s) => s.name === serviceName);
+  const byId = list.find(
+    (s) => s.serviceId === serviceName || (project && s.serviceId === project + "/" + serviceName)
+  );
+  if (project) {
+    const hit = named.find(
+      (s) =>
+        s.projectRoot === project ||
+        s.projectName === project ||
+        s.serviceId === project + "/" + serviceName ||
+        (typeof s.projectRoot === "string" &&
+          (s.projectRoot.endsWith("/" + project) || s.projectRoot.endsWith("\\" + project)))
+    );
+    if (hit) return hit;
+  }
+  return named[0] || byId || null;
+}
+
+function openLogsForActivity(tab) {
+  const svc = findServiceForActivity(agentActivityState.latest);
+  if (svc) {
+    openLogDrawer(svc.projectRoot, svc.name, tab);
+    return;
+  }
+  if (tab === "errors") {
+    const drawer = document.getElementById("logDrawer");
+    if (drawer) drawer.classList.remove("hidden");
+    setLogTab("errors");
+    return;
+  }
+  openSysLogsModal("system");
 }
 
 function renderAgentActivityBar() {
@@ -1694,10 +1741,17 @@ function renderAgentActivityBar() {
   bar.classList.toggle("status-ok", latest && latest.status === "ok");
   bar.classList.toggle("status-error", latest && latest.status === "error");
   const summary = document.getElementById("agentActivitySummary");
-  if (summary) {
+  const summaryText = document.getElementById("agentActivitySummaryText") || summary;
+  if (summaryText) {
     const text = formatAgentActivityLine(latest);
-    summary.textContent = text;
-    summary.title = text;
+    summaryText.textContent = text;
+    if (summary) summary.title = text;
+  }
+  const btnDismiss = document.getElementById("btnAgentDismiss");
+  if (btnDismiss) {
+    const running = Boolean(latest && latest.status === "running");
+    btnDismiss.hidden = running;
+    btnDismiss.disabled = running;
   }
   const pop = document.getElementById("agentActivityPopover");
   if (pop) pop.classList.toggle("hidden", !agentActivityState.popoverOpen);
@@ -1761,21 +1815,13 @@ function initAgentActivityBar() {
   if (btnLogs) {
     btnLogs.addEventListener("click", (e) => {
       e.stopPropagation();
-      const svc = findServiceByKey(state.selectedServiceKey);
-      if (svc) openLogDrawer(svc.projectRoot, svc.name, "live");
-      else openSysLogsModal("system");
+      openLogsForActivity("live");
     });
   }
   if (btnErr) {
     btnErr.addEventListener("click", (e) => {
       e.stopPropagation();
-      const svc = findServiceByKey(state.selectedServiceKey);
-      if (svc) openLogDrawer(svc.projectRoot, svc.name, "errors");
-      else {
-        const drawer = document.getElementById("logDrawer");
-        if (drawer) drawer.classList.remove("hidden");
-        setLogTab("errors");
-      }
+      openLogsForActivity("errors");
     });
   }
   if (btnRecent) {
@@ -4093,7 +4139,6 @@ async function saveStopDaemonOnUiClose(checked) {
   // Only the native desktop shell (Tauri / ?shell=tauri) may stop the Daemon on
   // window close via handle_ui_close. Regular browser refresh or closing a tab
   // must never send /api/shutdown — pagehide fires for both and would false-stop.
-  void isTauriShell();
 })();
 
 async function loadQueueSnapshot() {

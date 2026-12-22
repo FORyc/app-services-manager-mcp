@@ -297,7 +297,14 @@ function withPythonRunner(runtime: ResolvedPythonRuntime, pythonArgs: string[]):
 
 export async function buildPythonLaunchArgs(
   service: DiscoveredService
-): Promise<{ command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; shell: boolean }> {
+): Promise<{
+  command: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  shell: boolean;
+  runtimeKind: PythonRuntime;
+}> {
   const dir = service.moduleDir;
   const runtime = await resolvePythonRuntime(dir);
   const port = service.port;
@@ -315,6 +322,7 @@ export async function buildPythonLaunchArgs(
       cwd: dir,
       env,
       shell: runtime.shell,
+      runtimeKind: runtime.kind,
     };
   }
 
@@ -326,6 +334,7 @@ export async function buildPythonLaunchArgs(
       cwd: dir,
       env,
       shell: runtime.shell,
+      runtimeKind: runtime.kind,
     };
   }
 
@@ -340,6 +349,7 @@ export async function buildPythonLaunchArgs(
       cwd: dir,
       env,
       shell: runtime.shell,
+      runtimeKind: runtime.kind,
     };
   }
 
@@ -354,5 +364,6 @@ export async function buildPythonLaunchArgs(
     cwd: dir,
     env,
     shell: runtime.shell,
+    runtimeKind: runtime.kind,
   };
 }
