@@ -6,6 +6,7 @@ import { loadProjectConfig } from "./projectConfig.js";
 import { expandIdeaMacros, loadIdeaRunConfigs, type IdeaRunConfig } from "./ideaConfig.js";
 import { defaultLanguageRegistry, type LanguageAdapterRegistry } from "../languages/registry.js";
 import { extractJavaRequirement } from "../runtime/envManager.js";
+import { SCAN_MAX_FILES, SCAN_MAX_MODULES, SCAN_SOURCE_MAX_DEPTH } from "./scanLimits.js";
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
@@ -168,6 +169,7 @@ export async function findSpringBootMainClass(moduleDir: string): Promise<string
     const queue: Array<{ dir: string; depth: number }> = [{ dir: srcRoot, depth: 0 }];
 
     while (queue.length > 0) {
+      if (heuristic.length + others.length >= SCAN_MAX_FILES) break;
       const { dir, depth } = queue.shift()!;
       let entries;
       try {
@@ -176,9 +178,10 @@ export async function findSpringBootMainClass(moduleDir: string): Promise<string
         continue;
       }
       for (const entry of entries) {
+        if (heuristic.length + others.length >= SCAN_MAX_FILES) break;
         const fullPath = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          queue.push({ dir: fullPath, depth: depth + 1 });
+          if (depth < SCAN_SOURCE_MAX_DEPTH) queue.push({ dir: fullPath, depth: depth + 1 });
         } else if (entry.isFile() && (entry.name.endsWith(".java") || entry.name.endsWith(".kt"))) {
           const hit = { fullPath, name: entry.name, depth };
           if (mainClassHeuristicRank(entry.name) !== undefined) heuristic.push(hit);
@@ -292,6 +295,7 @@ async function collectMavenModules(
 ): Promise<void> {
   const resolved = path.resolve(dir);
   if (visited.has(resolved)) return;
+  if (visited.size >= SCAN_MAX_MODULES) return;
   visited.add(resolved);
 
   const pomPath = path.join(resolved, "pom.xml");

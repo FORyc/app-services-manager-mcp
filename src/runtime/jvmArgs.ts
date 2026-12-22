@@ -7,7 +7,11 @@ import { tokenizeArgs } from "../discovery/ideaConfig.js";
  */
 export function parseJvmArgs(input: string | string[] | undefined | null): string[] {
   if (input == null) return [];
-  const lines = Array.isArray(input) ? input : String(input).split(/\r?\n/);
+  // Already-tokenized arrays must not be split again (Windows paths / quoted values).
+  if (Array.isArray(input)) {
+    return input.map((s) => String(s).trim()).filter((s) => s.length > 0);
+  }
+  const lines = String(input).split(/\r?\n/);
   const tokens: string[] = [];
   for (const line of lines) {
     for (const tok of tokenizeArgs(line)) {

@@ -4,6 +4,8 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:menu:default",
+    "core:tray:default",
     "allow-get-bootstrap-status",
     "allow-retry-daemon-start",
     "allow-open-log-dir"

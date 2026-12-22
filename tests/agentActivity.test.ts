@@ -2,7 +2,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonServer } from "../src/daemon/server.js";
+import { DaemonClient } from "../src/daemon/client.js";
+import { createSpringMcpServer } from "../src/mcp/server.js";
 import { AgentActivityBuffer, redactSecretsInText } from "../src/runtime/agentActivity.js";
 import { sanitizeForLog } from "../src/runtime/systemLogger.js";
 
@@ -78,6 +82,8 @@ describe("Agent activity ring buffer", () => {
       { input: '{"env":{"SECRET_KEY":"leak-me"}}', leaked: "leak-me" },
       { input: 'password: "abc def"', leaked: "abc def" },
       { input: "Authorization: Bearer abc.def", leaked: "abc.def" },
+      { input: "{'password': 'hunter2', 'token': 'tok-xyz'}", leaked: "hunter2" },
+      { input: "credentials: 'super-secret'", leaked: "super-secret" },
     ];
     for (const c of cases) {
       const out = redactSecretsInText(c.input);
@@ -147,9 +153,58 @@ describe("GET/POST /api/agent-activity + SSE", () => {
       env: { DB_PASSWORD: "hunter2", TOKEN: "abc" },
       githubToken: "ghs_xxx",
       serviceName: "api",
+      note: "credentials: 'leak-me'",
     }) as Record<string, unknown>;
     expect(out.env).toEqual({ DB_PASSWORD: "***", TOKEN: "***" });
     expect(out.githubToken).toBe("***");
     expect(out.serviceName).toBe("api");
+    expect(String(out.note)).not.toContain("leak-me");
+  });
+});
+
+describe("MCP start_service ready:false is recorded as activity error", () => {
+  it("marks agent activity error when readiness times out", async () => {
+    const stateDir = await makeTempDir("asm-ready-false-");
+    const projectDir = await makeTempDir("asm-ready-false-proj-");
+    await fs.writeFile(
+      path.join(projectDir, ".spring-mcp.yaml"),
+      `services:
+  hang:
+    modulePath: .
+    port: 19992
+    command: [${JSON.stringify(process.execPath)}, "-e", "setInterval(() => {}, 1000)"]
+    readiness:
+      timeoutMs: 800
+      logPattern: "this-will-never-match"
+`,
+      "utf8"
+    );
+    const daemon = new DaemonServer({ port: 0, stateDir, writeStateFile: false, persistProjects: false });
+    daemons.push(daemon);
+    const st = await daemon.start();
+    const client = new DaemonClient({ port: st.port, autoStart: false, stateDir });
+    const mcpServer = createSpringMcpServer({ client, defaultProjects: [projectDir] });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "ready-false", version: "1.0.0" });
+    await Promise.all([mcpServer.connect(sT), mcpClient.connect(cT)]);
+    const result = await mcpClient.callTool({
+      name: "start_service",
+      arguments: { serviceName: "hang", timeoutMs: 1200 },
+    });
+    const text = (result.content as Array<{ type: string; text?: string }>).find((c) => c.type === "text")?.text ?? "";
+    const parsed = JSON.parse(text) as { ready: boolean };
+    expect(parsed.ready).toBe(false);
+    let startAct: { tool: string; status: string } | undefined;
+    for (let i = 0; i < 25; i++) {
+      const act = (await (await fetch(`http://127.0.0.1:${st.port}/api/agent-activity?limit=10`)).json()) as {
+        activities: Array<{ tool: string; status: string }>;
+      };
+      startAct = [...act.activities].reverse().find((a) => a.tool === "start_service" && a.status !== "running");
+      if (startAct) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(startAct?.status).toBe("error");
+    await mcpClient.close();
+    await client.stopService(projectDir, "hang").catch(() => undefined);
   });
 });

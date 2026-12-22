@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::image::Image;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -136,6 +139,7 @@ impl BootstrapStatus {
 static BOOTSTRAP: Mutex<Option<BootstrapStatus>> = Mutex::new(None);
 static RESOURCE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static BOOTSTRAP_BUSY: AtomicBool = AtomicBool::new(false);
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
 fn current_bootstrap(port: u16) -> BootstrapStatus {
     BOOTSTRAP
@@ -1345,6 +1349,135 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
     }
 }
 
+fn load_tray_icon() -> Option<Image<'static>> {
+    #[cfg(target_os = "macos")]
+    let bytes: &[u8] = include_bytes!("../icons/tray/tray-template-32.png");
+    #[cfg(not(target_os = "macos"))]
+    let bytes: &[u8] = include_bytes!("../icons/tray/tray-light-32.png");
+    Image::from_bytes(bytes).ok()
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn emit_menu(app: &AppHandle, action: &str) {
+    show_main_window(app);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.emit("asm-menu", action);
+    }
+}
+
+fn request_quit(app: &AppHandle, port: u16) {
+    ALLOW_EXIT.store(true, Ordering::SeqCst);
+    handle_ui_close(port);
+    app.exit(0);
+}
+
+fn build_native_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let m_import = MenuItemBuilder::with_id("import", "导入项目")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
+    let m_refresh = MenuItemBuilder::with_id("refresh", "刷新")
+        .accelerator("CmdOrCtrl+R")
+        .build(app)?;
+    let m_settings = MenuItemBuilder::with_id("settings", "设置")
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+    let m_quit = MenuItemBuilder::with_id("app-quit", "退出")
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
+    let file_menu = SubmenuBuilder::new(app, "文件")
+        .item(&m_import)
+        .item(&m_refresh)
+        .separator()
+        .item(&m_settings)
+        .separator()
+        .item(&m_quit)
+        .build()?;
+
+    let m_start = MenuItemBuilder::with_id("start-selected", "启动选中服务")
+        .accelerator("CmdOrCtrl+Enter")
+        .build(app)?;
+    let m_stop = MenuItemBuilder::with_id("stop-selected", "停止选中服务").build(app)?;
+    let m_restart = MenuItemBuilder::with_id("restart-selected", "重启选中服务").build(app)?;
+    let m_start_all = MenuItemBuilder::with_id("start-all", "全部启动")
+        .accelerator("CmdOrCtrl+Shift+Enter")
+        .build(app)?;
+    let m_stop_all = MenuItemBuilder::with_id("stop-all", "全部停止").build(app)?;
+    let service_menu = SubmenuBuilder::new(app, "服务")
+        .item(&m_start)
+        .item(&m_stop)
+        .item(&m_restart)
+        .separator()
+        .item(&m_start_all)
+        .item(&m_stop_all)
+        .build()?;
+
+    let m_g_start = MenuItemBuilder::with_id("group-start", "按序启动").build(app)?;
+    let m_g_stop = MenuItemBuilder::with_id("group-stop", "全部停止").build(app)?;
+    let m_g_new = MenuItemBuilder::with_id("group-new", "新建启动组")
+        .accelerator("CmdOrCtrl+N")
+        .build(app)?;
+    let group_menu = SubmenuBuilder::new(app, "启动组")
+        .item(&m_g_start)
+        .item(&m_g_stop)
+        .separator()
+        .item(&m_g_new)
+        .build()?;
+
+    let m_view_svc = MenuItemBuilder::with_id("view-services", "服务")
+        .accelerator("CmdOrCtrl+1")
+        .build(app)?;
+    let m_view_grp = MenuItemBuilder::with_id("view-groups", "启动组")
+        .accelerator("CmdOrCtrl+2")
+        .build(app)?;
+    let m_view_logs = MenuItemBuilder::with_id("view-logs", "活动与日志")
+        .accelerator("CmdOrCtrl+3")
+        .build(app)?;
+    let view_menu = SubmenuBuilder::new(app, "查看")
+        .item(&m_view_svc)
+        .item(&m_view_grp)
+        .item(&m_view_logs)
+        .separator()
+        .item(&m_settings)
+        .build()?;
+
+    let m_update = MenuItemBuilder::with_id("check-update", "检查更新").build(app)?;
+    let m_about = MenuItemBuilder::with_id("about", "关于").build(app)?;
+    let help_menu = SubmenuBuilder::new(app, "帮助")
+        .item(&m_update)
+        .item(&m_about)
+        .build()?;
+
+    MenuBuilder::new(app)
+        .item(&file_menu)
+        .item(&service_menu)
+        .item(&group_menu)
+        .item(&view_menu)
+        .item(&help_menu)
+        .build()
+}
+
+fn build_tray_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let show = MenuItemBuilder::with_id("tray-show", "显示主窗口").build(app)?;
+    let start_all = MenuItemBuilder::with_id("start-all", "全部启动").build(app)?;
+    let stop_all = MenuItemBuilder::with_id("stop-all", "全部停止").build(app)?;
+    let quit = MenuItemBuilder::with_id("tray-quit", "退出").build(app)?;
+    MenuBuilder::new(app)
+        .item(&show)
+        .separator()
+        .item(&start_all)
+        .item(&stop_all)
+        .separator()
+        .item(&quit)
+        .build()
+}
+
 fn main() {
     let port = daemon_port();
     DAEMON_PORT_FOR_LOG.store(port, Ordering::Relaxed);
@@ -1378,7 +1511,71 @@ fn main() {
                 run_daemon_bootstrap(&handle, port, res_dir);
                 BOOTSTRAP_BUSY.store(false, Ordering::SeqCst);
             });
+
+            match build_native_menu(app) {
+                Ok(menu) => {
+                    if let Err(err) = app.set_menu(menu) {
+                        tauri_log("WARN", "tauri.menu_set_failed", &format!("{}", err), None);
+                    }
+                }
+                Err(err) => {
+                    tauri_log("WARN", "tauri.menu_build_failed", &format!("{}", err), None);
+                }
+            }
+
+            if let Ok(tray_menu) = build_tray_menu(app) {
+                if let Some(icon) = load_tray_icon() {
+                    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                    let mut tray = TrayIconBuilder::new()
+                        .icon(icon)
+                        .menu(&tray_menu)
+                        .tooltip("App Services Manager MCP")
+                        .on_menu_event(move |app, event| {
+                            let id = event.id().as_ref();
+                            match id {
+                                "tray-show" => show_main_window(app),
+                                "tray-quit" => request_quit(app, port),
+                                other => emit_menu(app, other),
+                            }
+                        })
+                        .on_tray_icon_event(|tray, event| {
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } = event
+                            {
+                                show_main_window(tray.app_handle());
+                            }
+                        });
+                    #[cfg(target_os = "macos")]
+                    {
+                        tray = tray.icon_as_template(true);
+                    }
+                    if let Err(err) = tray.build(app) {
+                        tauri_log("WARN", "tauri.tray_build_failed", &format!("{}", err), None);
+                    }
+                }
+            }
+
+            app.on_menu_event(move |app, event| {
+                let id = event.id().as_ref();
+                if id == "tray-quit" || id == "app-quit" {
+                    request_quit(app, port);
+                    return;
+                }
+                emit_menu(app, id);
+            });
+
             Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .build(tauri::generate_context!());
 

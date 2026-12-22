@@ -1,15 +1,12 @@
 #!/usr/bin/env node
-import { getAppEnv, LOG_PREFIX } from "./runtime/appPaths.js";
+import { getAppEnv, LOG_PREFIX, DEFAULT_DAEMON_PORT, resolveStateDir } from "./runtime/appPaths.js";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { DaemonServer, DEFAULT_DAEMON_PORT, getDefaultStateDir } from "./daemon/server.js";
-import { DaemonClient } from "./daemon/client.js";
-import { runStdioMcpServer } from "./mcp/server.js";
 import { appendSystemLogToDisk } from "./runtime/systemLogger.js";
 
 interface ParsedCliArgs {
-  command: "serve" | "daemon" | "list" | "ui" | "stop-daemon" | "help";
+  command: "serve" | "daemon" | "list" | "ui" | "stop-daemon" | "scan" | "help";
   projects: string[];
   port?: number;
 }
@@ -36,6 +33,7 @@ function parseArgs(argv: string[]): ParsedCliArgs {
       first === "list" ||
       first === "ui" ||
       first === "stop-daemon" ||
+      first === "scan" ||
       first === "help"
     ) {
       command = first;
@@ -208,6 +206,7 @@ Usage:
   asm-mcp ui [--port <daemonPort>]                             Open low-memory Desktop UI window
   asm-mcp daemon [--port <daemonPort>] [--project <path>]      Run persistent background daemon
   asm-mcp list [--project <path>] [--port <daemonPort>]        List discovered services & status
+  asm-mcp scan --project <path>                                One-shot project scan (used as a short-lived worker)
   asm-mcp stop-daemon [--port <daemonPort>]                    Stop the running daemon
 
 Environment Variables (legacy SPRING_MCP_* names are still accepted):
@@ -225,7 +224,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (parsed.command === "scan") {
+    const { runScanWorkerMain } = await import("./discovery/scanWorker.js");
+    await runScanWorkerMain(parsed.projects[0]);
+    return;
+  }
+
   if (parsed.command === "daemon") {
+    const { DaemonServer } = await import("./daemon/server.js");
     const daemon = new DaemonServer({
       port: parsed.port,
       initialProjects: parsed.projects,
@@ -244,6 +250,7 @@ async function main(): Promise<void> {
     return;
   }
 
+  const { DaemonClient } = await import("./daemon/client.js");
   const client = new DaemonClient({ port: parsed.port });
 
   if (parsed.command === "stop-daemon") {
@@ -274,7 +281,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Default: serve (Stdio MCP server)
+  // Default: serve (Stdio MCP server). Loaded only for this command so
+  // `asm-mcp daemon` does not pull in the MCP SDK or zod.
+  const { runStdioMcpServer } = await import("./mcp/server.js");
   await runStdioMcpServer({
     client,
     defaultProjects: parsed.projects,
@@ -285,8 +294,8 @@ main().catch((err) => {
   console.error(LOG_PREFIX + " Fatal error:", err);
   try {
     const e = err instanceof Error ? err : new Error(String(err));
-    const isMcp = !["daemon", "ui", "list", "stop-daemon"].includes(process.argv[2] ?? "serve");
-    appendSystemLogToDisk(getDefaultStateDir(), {
+    const isMcp = !["daemon", "ui", "list", "stop-daemon", "scan"].includes(process.argv[2] ?? "serve");
+    appendSystemLogToDisk(resolveStateDir(), {
       level: "ERROR",
       source: isMcp ? "mcp" : "daemon",
       event: "cli.fatal",

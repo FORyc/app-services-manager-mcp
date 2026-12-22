@@ -63,7 +63,137 @@ export interface SystemLogDiskStats {
 export const SYSTEM_LOG_LEVELS: SystemLogLevel[] = ["DEBUG", "INFO", "WARN", "ERROR"];
 export const SYSTEM_LOG_SOURCES: SystemLogSource[] = ["daemon", "mcp", "ui", "tauri", "discovery", "runtime"];
 
-const SENSITIVE_KEY = /(pass(word)?|secret|token|api[-_]?key|authorization|credential)/i;
+const SENSITIVE_KEY = /(pass(word)?|secret|token|api[-_]?key|authorization|credentials?)/i;
+const TEXT_SECRET_KEY = "(pass(?:word)?|secret|token|api[-_]?key|authorization|credentials?)";
+
+function extractJsonValue(text: string, start: number): { json: string; end: number } | null {
+  const open = text[start];
+  if (open !== "{" && open !== "[") return null;
+  const stack: string[] = [];
+  let inStr = false;
+  let escape = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escape = true;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") stack.push(ch);
+    else if (ch === "}" || ch === "]") {
+      stack.pop();
+      if (stack.length === 0) return { json: text.slice(start, i + 1), end: i + 1 };
+    }
+  }
+  return null;
+}
+
+function regexRedactSecrets(text: string): string {
+  let out = text.replace(/Bearer\s+[A-Za-z0-9._\-+=/]+/gi, "Bearer ***");
+  const keyRe = new RegExp(`"${TEXT_SECRET_KEY}"\\s*:\\s*("(?:\\\\.|[^"\\\\])*"|[^,}\\s]+)`, "gi");
+  out = out.replace(keyRe, `"$1":"***"`);
+  const singleKeyRe = new RegExp(
+    `'${TEXT_SECRET_KEY}'\\s*:\\s*('(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\])*"|[^,}\\s]+)`,
+    "gi"
+  );
+  out = out.replace(singleKeyRe, `'$1': '***'`);
+  const assignRe = new RegExp(
+    `${TEXT_SECRET_KEY}\\s*[:=]\\s*("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;]+)`,
+    "gi"
+  );
+  out = out.replace(assignRe, `$1: "***"`);
+  return out;
+}
+
+function redactEmbeddedJson(text: string): string {
+  let i = 0;
+  let out = "";
+  while (i < text.length) {
+    if (text[i] === "{" || text[i] === "[") {
+      const extracted = extractJsonValue(text, i);
+      if (extracted) {
+        try {
+          const parsed = JSON.parse(extracted.json) as unknown;
+          out += JSON.stringify(sanitizeForLog(parsed, 1));
+          i = extracted.end;
+          continue;
+        } catch {
+          // not valid JSON
+        }
+      }
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
+/** Strip leftover secret-looking assignments from free-form summaries (incl. single-quoted dicts). */
+export function redactSecretsInText(text: string): string {
+  if (!text) return text;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.stringify(sanitizeForLog(JSON.parse(trimmed), 1));
+    } catch {
+      // fall through
+    }
+  }
+  return regexRedactSecrets(redactEmbeddedJson(text));
+}
+
+/** Read the last `maxLines` non-empty lines of a file from the tail without loading the whole file. */
+export function readLastLinesFromTail(filePath: string, maxLines: number): string[] {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const size = fs.fstatSync(fd).size;
+    if (size <= 0 || maxLines <= 0) return [];
+    const chunkSize = 64 * 1024;
+    let pos = size;
+    let carry = "";
+    const newestFirst: string[] = [];
+    while (pos > 0 && newestFirst.length < maxLines) {
+      const len = Math.min(chunkSize, pos);
+      pos -= len;
+      const buf = Buffer.allocUnsafe(len);
+      fs.readSync(fd, buf, 0, len, pos);
+      const chunk = buf.toString("utf8") + carry;
+      const parts = chunk.split("\n");
+      if (pos > 0) carry = parts.shift() ?? "";
+      else carry = "";
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const t = parts[i].trim();
+        if (!t) continue;
+        newestFirst.push(t);
+        if (newestFirst.length >= maxLines) break;
+      }
+    }
+    if (newestFirst.length < maxLines && carry.trim()) newestFirst.push(carry.trim());
+    return newestFirst.reverse();
+  } catch {
+    return [];
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Windows: never leak the handle
+      }
+    }
+  }
+}
 
 export function getSystemLogStateDir(): string {
   return resolveStateDir();
@@ -93,7 +223,10 @@ function normalizeSource(source: unknown): SystemLogSource {
 /** Sanitize + truncate arbitrary args so huge or sensitive payloads never bloat the audit log. */
 export function sanitizeForLog(value: unknown, depth = 0): unknown {
   if (value == null) return value;
-  if (typeof value === "string") return clip(value, 400);
+  if (typeof value === "string") {
+    const redacted = depth === 0 ? redactSecretsInText(value) : regexRedactSecrets(value);
+    return clip(redacted, 400);
+  }
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (typeof value === "bigint") return String(value);
   if (typeof value === "function" || typeof value === "symbol") return undefined;
@@ -176,29 +309,25 @@ export class RotatingJsonlFile<T extends { id: string }> {
   public hydrate(): void {
     this.hydrated = true;
     if (!this.persist) return;
-    const files: string[] = [];
-    for (let i = this.maxRotatedFiles; i >= 1; i--) files.push(this.rotatedPath(i));
-    files.push(this.currentPath);
-    const loaded: T[] = [];
-    for (const f of files) {
-      let raw = "";
-      try {
-        raw = fs.readFileSync(f, "utf8");
-      } catch {
-        continue;
-      }
-      for (const line of raw.split("\n")) {
-        const t = line.trim();
-        if (!t) continue;
+    const newestFirstFiles = [this.currentPath];
+    for (let i = 1; i <= this.maxRotatedFiles; i++) newestFirstFiles.push(this.rotatedPath(i));
+    const collected: T[] = [];
+    for (const f of newestFirstFiles) {
+      const remaining = this.ringSize - collected.length;
+      if (remaining <= 0) break;
+      const lines = readLastLinesFromTail(f, remaining);
+      const parsed: T[] = [];
+      for (const line of lines) {
         try {
-          const obj = JSON.parse(t) as T;
-          if (obj && typeof obj === "object") loaded.push(obj);
+          const obj = JSON.parse(line) as T;
+          if (obj && typeof obj === "object") parsed.push(obj);
         } catch {
           // skip corrupt line
         }
       }
+      collected.unshift(...parsed);
     }
-    this.ring = loaded.slice(-this.ringSize);
+    this.ring = collected.slice(-this.ringSize);
   }
 
   public get entries(): T[] {

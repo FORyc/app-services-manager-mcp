@@ -76,10 +76,32 @@ function summarizeToolResult(result: ToolResultLike | undefined): { ok: boolean;
     const es = data.errorSummary as { uniqueErrors?: number } | undefined;
     if (es && typeof es.uniqueErrors === "number") parts.push(`uniqueErrors=${es.uniqueErrors}`);
     if (typeof data.message === "string") parts.push(data.message.slice(0, 200));
-    return { ok: true, summary: parts.length ? parts.join(", ") : text.slice(0, 200) };
+    const summary = parts.length ? parts.join(", ") : text.slice(0, 200);
+    if (data.ready === false) {
+      const errText =
+        (typeof data.message === "string" && data.message) ||
+        (typeof data.error === "string" && data.error) ||
+        "ready=false";
+      if (/without waiting/i.test(errText)) {
+        return { ok: true, summary };
+      }
+      return { ok: false, summary, error: errText.slice(0, 2000) };
+    }
+    return { ok: true, summary };
   } catch {
     return { ok: true, summary: text.slice(0, 200) };
   }
+}
+
+function activityTimeoutMs(rawArgs: unknown, toolName: string): number {
+  const args = rawArgs && typeof rawArgs === "object" ? (rawArgs as { timeoutMs?: number }) : {};
+  if (typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)) {
+    return Math.max(1000, Math.min(600_000, Math.floor(args.timeoutMs) + 5_000));
+  }
+  if (toolName === "start_service" || toolName === "restart_service" || toolName === "start_launch_group") {
+    return 95_000;
+  }
+  return 120_000;
 }
 
 /** Report an MCP-internal error to the Daemon, falling back to a direct disk write. */
@@ -137,7 +159,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.6.0",
+    version: "0.7.0",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -204,14 +226,24 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           pendingAudits.add(pAct);
           void pAct.finally(() => pendingAudits.delete(pAct));
         };
+        let finished = false;
+        const guardedFinish = (ok: boolean, summary: string, error?: string, stack?: string) => {
+          if (finished) return;
+          finished = true;
+          finish(ok, summary, error, stack);
+        };
+        const timeoutMs = activityTimeoutMs(rawArgs, toolName);
+        const timer = setTimeout(() => {
+          guardedFinish(false, "timeout", `MCP tool ${toolName} timed out after ${timeoutMs}ms while still running`);
+        }, timeoutMs);
         try {
           const result = (await (handler as (...a: unknown[]) => Promise<ToolResultLike>)(...callArgs)) as ToolResultLike;
           const s = summarizeToolResult(result);
-          finish(s.ok, s.summary, s.error);
+          guardedFinish(s.ok, s.summary, s.error);
           return result;
         } catch (err) {
           const e = err instanceof Error ? err : new Error(String(err));
-          finish(false, "exception", e.message, e.stack);
+          guardedFinish(false, "exception", e.message, e.stack);
           void reportMcpSystemLog(client, {
             level: "ERROR",
             event: "mcp.tool_exception",
@@ -220,6 +252,8 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
             meta: { tool: toolName },
           });
           throw err;
+        } finally {
+          clearTimeout(timer);
         }
       };
     }

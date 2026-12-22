@@ -1,4 +1,4 @@
-import { resolveStateDir, getAppEnv } from "../runtime/appPaths.js";
+import { resolveStateDir, getAppEnv, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT } from "../runtime/appPaths.js";
 import http from "node:http";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -69,9 +69,8 @@ import { LaunchGroupCycleError } from "../runtime/launchGroups.js";
 import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
-export const DEFAULT_DAEMON_HOST = "127.0.0.1";
-export const DEFAULT_DAEMON_PORT = 47891;
-export const DAEMON_VERSION = "0.6.0";
+export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
+export const DAEMON_VERSION = "0.7.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -336,6 +335,49 @@ export class DaemonServer {
     return this.pluginManager;
   }
 
+  public async buildSnapshot(projectRoot?: string): Promise<{
+    projects: Awaited<ReturnType<ServiceManager["getProjectSummaries"]>>;
+    services: Awaited<ReturnType<ServiceManager["listServices"]>>;
+    stats: DaemonStats;
+    launchGroups: Awaited<ReturnType<ServiceManager["listLaunchGroups"]>>;
+    agentActivity: {
+      activities: ReturnType<AgentActivityBuffer["list"]>;
+      hasRunning: boolean;
+      latest: ReturnType<AgentActivityBuffer["latest"]> | null;
+    };
+    queue: TaskQueuePublicSnapshot;
+    version: {
+      currentVersion: string;
+      nodeVersion: string;
+      platform: NodeJS.Platform;
+      arch: string;
+    };
+  }> {
+    const [projects, services, launchGroups] = await Promise.all([
+      this.manager.getProjectSummaries(),
+      this.manager.listServices(projectRoot),
+      this.manager.listLaunchGroups(),
+    ]);
+    return {
+      projects,
+      services,
+      stats: this.getStats(),
+      launchGroups,
+      agentActivity: {
+        activities: this.agentActivity.list(50),
+        hasRunning: this.agentActivity.hasRunning(),
+        latest: this.agentActivity.latest() ?? null,
+      },
+      queue: this.getPublicQueueSnapshot(),
+      version: {
+        currentVersion: this.versionManager.version,
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: process.arch,
+      },
+    };
+  }
+
   public getStats(): DaemonStats {
     const mem = process.memoryUsage();
     return {
@@ -456,21 +498,7 @@ export class DaemonServer {
     try {
       if (rel === "index.html") {
         let html = await fs.readFile(fullPath, "utf8");
-        const [projects, services] = await Promise.all([
-          this.manager.getProjectSummaries(),
-          this.manager.listServices(),
-        ]);
-        const initialState = {
-          projects,
-          services,
-          stats: this.getStats(),
-          version: {
-            currentVersion: this.versionManager.version,
-            nodeVersion: process.version,
-            platform: process.platform,
-            arch: process.arch,
-          },
-        };
+        const initialState = await this.buildSnapshot();
         const safeJson = JSON.stringify(initialState).replace(/</g, "\\u003c");
         html = html.replace(
           '<script src="/app.js"></script>',
@@ -1102,6 +1130,13 @@ export class DaemonServer {
       }
 
       // Persistent Project Management APIs
+      if (method === "GET" && pathname === "/api/snapshot") {
+        const projectRoot = reqUrl.searchParams.get("projectRoot") || undefined;
+        const snapshot = await this.buildSnapshot(projectRoot || undefined);
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/projects") {
         const projects = await this.manager.getProjectSummaries();
         sendJson(res, 200, { projects });

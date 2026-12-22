@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { DiscoveredService } from "../types.js";
+import { SCAN_MAX_FILES } from "./scanLimits.js";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -71,6 +72,7 @@ async function walkGoModDirs(projectRoot: string, maxDepth = 4): Promise<string[
   const queue: Array<{ dir: string; depth: number }> = [{ dir: projectRoot, depth: 0 }];
   const seen = new Set<string>();
   while (queue.length) {
+    if (seen.size >= SCAN_MAX_FILES) break;
     const { dir, depth } = queue.shift()!;
     const real = path.resolve(dir);
     if (seen.has(real)) continue;
