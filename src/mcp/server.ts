@@ -170,7 +170,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.7.1",
+    version: "0.8.0",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -922,6 +922,43 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         await ensureDefaultProjectsRegistered();
         const result = await client.stopLaunchGroup(args.groupId);
         return formatJsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    }
+  );
+
+  // 16. check_middleware_status
+  server.tool(
+    "check_middleware_status",
+    "On-demand TCP probe of local middleware extracted from the project (MySQL, Redis, Nacos, PostgreSQL, RabbitMQ, Kafka, MongoDB, docker-compose published ports). Uses an 8s memory cache. Never polls in the background. Does not return usernames, passwords, tokens, or connection strings.",
+    {
+      project: z.string().optional().describe("Project selector: unique projectName, alias, or project root path."),
+      projectRoot: z
+        .string()
+        .optional()
+        .describe("Project root path. Omit to check all registered projects."),
+      refresh: z.boolean().optional().describe("Bypass the 8s cache and re-probe now."),
+    },
+    async (args) => {
+      try {
+        await ensureDefaultProjectsRegistered();
+        let root = args.projectRoot;
+        if (!root && args.project) {
+          const summaries = await client.getProjectSummaries();
+          const match = summaries.find(
+            (p) =>
+              p.path === args.project ||
+              p.projectName === args.project ||
+              p.alias === args.project
+          );
+          root = match?.path ?? args.project;
+        }
+        const snapshot = await client.checkMiddlewareStatus({
+          projectRoot: root,
+          refresh: args.refresh,
+        });
+        return formatJsonResult(snapshot);
       } catch (err) {
         return formatErrorResult(err);
       }

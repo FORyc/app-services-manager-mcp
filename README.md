@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.7.1`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.8.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符；同时扫描 Python（`pyproject.toml` / `requirements.txt` / `manage.py`）与 Go（`go.mod` / `cmd/*` / 根 `main.go`）。
@@ -23,8 +23,8 @@
 - **多项目严格隔离**：支持同时导入多个项目并自定义项目别名，不同项目中的同名服务以 `项目名/服务名` 严格区分，互不串扰。
 - **配置共享持久化**：桌面端导入或移除的项目保存在 `~/.app-services-manager-mcp/projects.json`，MCP Server 实时同步。
 - **导入/移除刷新发现缓存**：`importProject()` 在 `listServices` 前清除该项目的 `discoveryCache` 与 `project-index.json` 条目，重新导入即可看到新增模块；`unregisterProject()` 同步清理发现缓存、project-index、日志环与 FastCompiler 的 Maven classpath 磁盘缓存，避免残留。
-- **扫描子进程与 project-index 缓存（v0.7.0）**：发现走短命 `fork` 子进程（Windows `windowsHide`，退出销毁 stdio/IPC），结果写入 `<stateDir>/project-index.json`。`listServices` / `getProjectSummaries` 按 pom / package.json / go.mod / 配置文件等 mtime 指纹判断是否失效；指纹未变则读缓存、不进扫描器。同一项目并发扫描共用一个 in-flight Promise。扫描深度/文件/模块数早停，避免大仓库拖垮 Daemon RSS。
-- **聚合快照**：`GET /api/snapshot` 一次返回项目、服务、统计、启动组、Agent 活动与任务队列；桌面端刷新优先走该接口。
+- **扫描子进程与 project-index 缓存（v0.7.0）**：发现走短命 `fork` 子进程（Windows `windowsHide`，退出销毁 stdio/IPC），结果写入 `<stateDir>/project-index.json`。`listServices` / `getProjectSummaries` 按 pom / package.json / go.mod / 配置文件等 mtime 指纹判断是否失效；指纹未变则读缓存、不进扫描器。同一项目并发扫描共用一个 in-flight Promise。扫描深度/文件/模块数早停，避免大仓库拖垮 Daemon RSS。扫描期同时提取本机中间件引用（见第 23 节），`application*.yml` / `docker-compose*.yml` / `.env` 等纳入指纹；`unregisterProject()` 一并清理中间件缓存。
+- **聚合快照**：`GET /api/snapshot` 一次返回项目、服务、统计、启动组、Agent 活动、任务队列与中间件摘要（复用 8 秒缓存；无缓存且无本机依赖时不阻塞）；桌面端刷新优先走该接口。
 
 ### 2. 服务生命周期与调试控制
 - **启停与重启**：支持单个服务的启动、停止、重启，并可在启动时切换 Spring Profile。
@@ -42,7 +42,7 @@
 - **Java 异常堆栈聚合**：自动把多行 `Exception`、`\tat ...` 和 `Caused by:` 聚合成去重后的异常卡片，统计出现次数并高亮提取底层 `Root Cause`。
 
 ### 4. AI 专属 MCP 能力
-- **15 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health`、`check_environment`、`debug_java_service`、`compile_service`、`hot_reload_service`、`list_task_queue`、`cancel_queued_task`、`list_launch_groups`、`start_launch_group` 和 `stop_launch_group`。
+- **16 个标准 MCP 工具**：面向 Cursor、Claude Code 等 AI 客户端提供 `list_services`、`start_service`、`stop_service`、`restart_service`、`get_logs`（支持 `errorsOnly`）、`check_health`、`check_environment`、`debug_java_service`、`compile_service`、`hot_reload_service`、`list_task_queue`、`cancel_queued_task`、`list_launch_groups`、`start_launch_group`、`stop_launch_group` 和 `check_middleware_status`。
 - **低 Token 排查**：返回结构化 `errorSummary` 与同名服务消歧提示，便于 AI 自主启停服务与定位根因。
 - **常驻轻量化 Daemon**：MCP 客户端退出或重启时，后台受管微服务保持运行。
 
@@ -60,13 +60,13 @@
 
 ### 6. 版本与更新管理
 - **版本号统一同步**：通过 `npm run version:bump` 一键同步 CLI、Daemon、MCP、Tauri 桌面端以及内置插件（跟 `package.json` 主版本，不再硬编码 `0.2.0`）的版本号。
-- **应用内更新检查**：桌面端内置版本与更新管理弹窗，支持配置 GitHub 仓库、自动比对 GitHub Releases 新版本与查看更新说明。发现新版本时左下角版本号旁显示「有新版本」徽标，点击打开更新弹窗并可跳转 Release。
-- **私有仓库 GitHub Token**：检查更新时 Token 优先级为 `settings.json` 的 `githubToken` → `APP_SERVICES_MCP_GITHUB_TOKEN` → `GITHUB_TOKEN`，请求携带 `Authorization: Bearer`。日志与 API **严禁回显明文 Token**，只返回 `hasToken`。桌面端「版本与更新管理」提供密码框保存/清除 Token；无 Token 且 GitHub 返回 404 时提示：「未获取到 Release：仓库可能尚未发布 Release，或该仓库为私有仓库（请配置 GitHub Token）」。
+- **应用内更新检查**：桌面端「设置 → 版本与更新」仅保留当前版本、最新版本、检查更新与前往下载。匿名请求公开仓库 GitHub `/releases/latest`；网络异常或 HTTP 403/429 限流时提示「检查更新受限或网络异常，请稍后重试或直接打开 Releases 页面查看」，不再要求配置 Token。发现新版本时左下角版本号旁显示「有新版本」徽标。
+- **公开仓库零 Token**：主仓库已 Public，不再读取、写入或透传用户 GitHub Token；`POST /api/version/token` 已移除。老用户 `settings.json` 中的遗留 `githubToken` 字段升级后忽略并在下次写入时清理。
 - **自动发版流水线**：内置 GitHub Actions 配置，推送 `v*` 标签即可自动构建 macOS（Apple Silicon + Intel）、Windows（x64）与 Linux（x64：`.deb` / `.rpm` / `.AppImage`）安装包并发布到 Releases。
 
 ### 7. 软件自身运行日志与审计记录
 - **Daemon / MCP 内部运行日志**：以结构化 JSONL 记录守护进程启动与端口绑定、项目导入/移除/扫描、服务启停/重启/失败、HTTP 5xx 错误、MCP 内部错误，以及 `uncaughtException` / `unhandledRejection` 未捕获异常；独立落盘到 `~/.app-services-manager-mcp/system-logs/system.jsonl`（单文件默认 5 MB、最多 3 份轮转），内存环形缓冲（默认 1000 条）启动时从文件尾反向读取最近 1000 行水合（读完关闭 fd），重启后日志不丢失。
-- **Agent 调用审计日志**：每次 MCP 工具调用（全部 15 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。环境变量值只记 key 或 `***`，严禁明文落入系统日志或审计日志。
+- **Agent 调用审计日志**：每次 MCP 工具调用（全部 16 个 MCP 工具）都会记录调用方（MCP clientInfo 或 `APP_SERVICES_MCP_CLIENT`）、脱敏截断后的入参、耗时、成功/失败、返回摘要与错误信息，写入 `~/.app-services-manager-mcp/system-logs/agent-calls.jsonl`；Daemon 不可达时 MCP 进程直接落盘，保证记录不丢失。环境变量值只记 key 或 `***`，严禁明文落入系统日志或审计日志。
 - **桌面 UI 与 Tauri 异常上报**：前端捕获 `window.error`、`unhandledrejection` 以及接口请求失败（非 2xx / 网络错误，带递归保护），Tauri 壳层把启动、Node 解析、Daemon 拉起失败等写入同一系统日志，统一通过 `POST /api/system-logs/report` 汇总。
 - **系统日志查看入口**：状态条「系统日志」芯片（有 ERROR 时显示红色计数角标）切入底部日志抽屉的「系统日志 / Agent 调用记录」Tab，含来源/级别/关键词筛选、展开堆栈与 Meta、实时更新，以及 Agent 调用记录（工具/状态筛选、耗时与统计），支持导出 `.jsonl`、清空和「复制排查信息」一键反馈。
 
@@ -156,6 +156,12 @@
 - **Python**：识别 `pyproject.toml` / `requirements.txt` / `manage.py` 与 FastAPI / Flask / Django；运行时优先级 `uv.lock`+`uv` > `.venv`/`venv` > poetry > `python3`/`python`。接入端口、日志、健康检查、参数覆盖与启动组。服务行 **PYTHON / UV** 琥珀浅底徽标。
 - **Go**：识别 `go.mod`、`cmd/*` 各服务与根 `main.go`，使用 `go run`。服务行 **GO** 青蓝浅底徽标。
 - **停止清整棵进程树**：POSIX 进程组 + 子孙 PID 兜底，Windows `taskkill /T /F`；设置页与冷启动探测卡片补充 Python（uv / venv / poetry）与 Go。Java / Node 启动路径零回归。
+
+### 23. 本地中间件状态感知（v0.8.0）
+- **扫描期提取、零常驻解析**：复用短命扫描子进程，从 `application*.yml` / `application*.yaml` / `application*.properties`、`docker-compose*.yml` / `compose*.yml`、`.env` / `.env.local` / `.env.development` 提取指向本机（`127.0.0.1` / `localhost`）的 MySQL、Redis、Nacos、PostgreSQL、RabbitMQ、Kafka、MongoDB，以及 docker-compose 声明的本地端口映射。只落盘 `{ type, name, host, port, sourceFile, serviceName? }`，严禁提取、打印或持久化用户名、密码、token 或完整连接串。
+- **按需探测、绝不后台轮询**：仅在 `GET /api/middleware`（`?projectRoot=`、`?refresh=1`）、MCP `check_middleware_status`、启动服务/启动组前探测。原生 `net.createConnection` TCP，单端口超时 ≤300ms、并发限流；Nacos 可选附加 HTTP `/nacos/v1/console/health/readiness`。结果内存缓存 8 秒。Daemon **不新增**任何定时轮询器。
+- **启动前轻提醒、不硬阻断**：`start_service` / `start_launch_group`（HTTP 与 MCP）在有未启动本机依赖时仍正常启动，并返回 `middlewareWarnings`。
+- **桌面端超轻量 UI**：不加一级导航、不加新弹窗。底部 24px 状态栏在「队列」旁显示「中间件 2/3」（无依赖时隐藏）；存在未启动项时琥珀色「⚠ 中间件 1/3」，点击向上弹出 320×300 Popover。服务行仅在缺依赖时显示「缺 MySQL」/「缺 N 项依赖」微徽标。概览 Tab 并排胶囊 + 刷新。启动成功且有警告时右下角 6 秒琥珀色 Toast，带「查看依赖」。
 ---
 
 ## 核心特性
@@ -172,8 +178,8 @@
    - **MCP 诊断增强**：`get_logs` 工具新增 `errorsOnly` 参数，并随结果返回紧凑的 `errorSummary`（总异常数、去重异常数与 Top 异常摘要），便于 AI Agent 快速定位启动或运行期故障。
 3. **软件版本管理与更新检查**
    - **单源版本号同步**：通过 `npm run version:sync` / `npm run version:bump <version>`（`scripts/sync-version.mjs`）一键同步 `package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml` 以及 Daemon/MCP 内置版本号，并维护 `CHANGELOG.md`。
-   - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。私有仓库可通过 `POST /api/version/token` 持久化 GitHub Token（`Authorization: Bearer`），API 只返回 `hasToken`。
-   - **桌面端版本管理弹窗**：侧边栏左下角展示当前版本胶囊（如 `v0.5.0`）及新版本提示徽标，点击即可打开 **「版本与更新管理」**（设置 → 版本）查看系统平台、更新说明、升级命令、Release 下载链接，并保存/清除私有仓库 Token。
+   - **在线更新检测与仓库配置**：`GET /api/version`（支持 `?check=1` 强制刷新，默认 10 分钟缓存）对比 GitHub Releases 最新版本（SemVer 规范，3 秒超时并优雅降级处理离线/未配置/限流状态）；支持通过桌面端或 `POST /api/version/repo` 配置 GitHub `owner/repo`。公开仓库匿名访问 `/releases/latest`，不再使用用户 GitHub Token。
+   - **桌面端版本管理**：侧边栏左下角展示当前版本胶囊及新版本提示徽标，点击打开 **「版本与更新」**（设置 → 版本）查看当前版本、运行环境、最新版本，并可检查更新或前往下载。
 4. **macOS / Windows / Linux 原生桌面端支持（低内存、零 Electron 负担）**
    - **内置零框架 Web 桌面端**（纯原生 HTML/CSS/JS，直接由常驻 Daemon 提供服务；Daemon Node 限制 `--max-old-space-size=128`，目标常驻 **RSS < 100 MB**，UI 内存卡片展示 RSS 与 `heapUsedMB`）。
    - **跨平台一键独立窗口**：`asm-mcp ui` 自动拉起后台 Daemon，并在 **macOS**（优先 Chrome/Edge `--app` 模式，回退 `open`）、**Windows**（优先 Edge/Chrome `--app` 模式，回退系统浏览器）与 Linux 下打开独立应用窗口。
@@ -206,12 +212,12 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 
 ---
 
-## 暴露的 15 个 MCP 工具
+## 暴露的 16 个 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
 | `list_services` | 列出已导入/指定项目下的 Spring Boot 服务、IDEA 配置来源、端口、profiles、状态、PID、调试端口与运行时长 |
-| `start_service` | 启动指定服务（自动应用 IDEA 的 Profile/VM/程序参数/环境变量，支持 `debug`、`buildUpstream`、`timeoutMs`），默认等待就绪；受任务队列并发限制。遇端口冲突返回结构化 `portConflict`，默认不杀外部进程；`killOccupant` + `confirmPid` 仍受白名单保护 |
+| `start_service` | 启动指定服务（自动应用 IDEA 的 Profile/VM/程序参数/环境变量，支持 `debug`、`buildUpstream`、`timeoutMs`），默认等待就绪；受任务队列并发限制。遇端口冲突返回结构化 `portConflict`，默认不杀外部进程；`killOccupant` + `confirmPid` 仍受白名单保护。本机中间件未启动时不阻断，附加 `middlewareWarnings` |
 | `stop_service` | 按进程树安全停止受管服务（拒绝停止外部进程） |
 | `restart_service` | 安全重启受管服务 |
 | `get_logs` | 按条件检索日志（`lines`、`level`、`keyword`、`startupOnly`、`errorsOnly`），同时返回结构化 `errorSummary` 异常摘要 |
@@ -223,8 +229,9 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `list_task_queue` | 查看编译/启动任务队列（并发、容量、暂停状态、运行中/排队中/最近完成） |
 | `cancel_queued_task` | 取消排队中的任务（可省略 `taskId` 以取消全部等待项；运行中的任务请用 `stop_service`） |
 | `list_launch_groups` | 列出 YAML + UI 启动组（成员与 dependsOn） |
-| `start_launch_group` | 按拓扑序启动一组服务；环检测失败返回环路路径；上游失败则短路下游 |
+| `start_launch_group` | 按拓扑序启动一组服务；环检测失败返回环路路径；上游失败则短路下游。本机中间件未启动时不阻断，附加 `middlewareWarnings` |
 | `stop_launch_group` | 按逆序停止一组受管服务（拒绝杀外部进程） |
+| `check_middleware_status` | 按需探测本机中间件在线状态（可选 `projectRoot` / `refresh`），返回清单、端口、来源文件与汇总；8 秒缓存，无后台轮询 |
 
 ---
 
@@ -238,8 +245,9 @@ get_logs       { "project": "crm-platform", "serviceName": "user-service", "erro
 | `GET /api/logs/download?projectRoot=...&serviceName=...` | 下载当前服务完整磁盘日志（`Content-Disposition: attachment`） |
 | `POST /api/logs/clear` | 清空指定服务的内存日志缓冲与磁盘持久化日志文件 |
 | `GET /api/health`（别名 `GET /ping`） | Daemon 存活检查：正常时返回 `ok`、PID、监听地址与端口、版本与运行时长；正在关闭时立即返回 HTTP `503` `{ ok: false, shuttingDown: true, pid, version }`，避免新开桌面实例把旧进程误判为可用 |
-| `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果 |
+| `GET /api/version`（`?check=1`） | 获取当前版本、运行平台、GitHub 仓库配置与最新版本检测结果（匿名访问公开 Releases；403/限流/离线返回友好提示） |
 | `POST /api/version/repo` | 保存用于检测更新的 GitHub `owner/repo` 至 `~/.app-services-manager-mcp/settings.json` |
+| `GET /api/middleware`（`?projectRoot=`、`?refresh=1`） | 按需探测本机中间件 TCP 连通性（8 秒缓存；`refresh=1` 强制刷新），不含任何密钥字段 |
 | `GET /api/mcp/clients` | 探测 Cursor（`~/.cursor/mcp.json`）与 Claude Code（`~/.claude.json`）MCP 配置，返回是否已接入、其他服务名与将写入的 serve 命令 |
 | `POST /api/mcp/clients/install` | `{ "client": "cursor" \| "claude-code" }`：备份后增量合并 `app-services-manager`，不覆盖其他 MCP 服务 |
 | `GET /api/settings` | 读取应用设置 `{ stopDaemonOnUiClose, updateRepo?, queueConcurrency, queueMaxSize }`（`stopDaemonOnUiClose` 默认 `false`，队列默认并发 2 / 容量 32） |
@@ -470,7 +478,6 @@ node dist/cli.js stop-daemon
 - `APP_SERVICES_MCP_PROJECTS`：默认项目根目录列表（逗号或分号分隔）
 - `APP_SERVICES_MCP_DAEMON_PORT`：Daemon 监听端口（默认 `47891`）
 - `APP_SERVICES_MCP_STATE_DIR`：状态与日志目录，日志文件位于 `<stateDir>/logs/`。默认 `~/.app-services-manager-mcp`；若新目录尚不存在而旧目录 `~/.spring-mcp` 存在，则自动继续使用旧目录，已有项目与设置无需迁移
-- `APP_SERVICES_MCP_UPDATE_REPO`：用于检查更新的 GitHub 仓库（格式 `owner/repo`，亦可在桌面端版本弹窗中配置）
-- `APP_SERVICES_MCP_GITHUB_TOKEN`：可选，私有仓库检查 GitHub Releases 所用 Token（优先级低于桌面端保存的 `settings.json` `githubToken`，高于 `GITHUB_TOKEN`）；日志与 API 不会回显明文
+- `APP_SERVICES_MCP_UPDATE_REPO`：用于检查更新的 GitHub 仓库（格式 `owner/repo`，亦可在桌面端版本页配置）
 - `APP_SERVICES_MCP_CLIENT`：可选，覆盖 Agent 调用记录中的调用方名称（默认取 MCP 客户端的 clientInfo）
 - `APP_SERVICES_MCP_NODE`：可选，指定 Tauri 桌面壳启动 Daemon 所用的 Node 可执行文件

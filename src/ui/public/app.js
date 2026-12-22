@@ -32,6 +32,8 @@ const state = {
   launchGroupsCollapsed: false,
   activityView: "services", // services | groups | logs | settings
   pendingTwoStep: null,
+  middleware: null,
+  mwPopoverOpen: false,
 };
 
 const STATUS_LABELS = {
@@ -101,9 +103,57 @@ function parseJvmArgsText(input) {
 function showToast(msg, duration = 2800) {
   const el = document.getElementById("toast");
   el.textContent = msg;
-  el.classList.remove("hidden");
+  el.classList.remove("hidden", "toast-warn");
   clearTimeout(el._timer);
   el._timer = setTimeout(() => el.classList.add("hidden"), duration);
+}
+
+const MW_TYPE_LABELS = {
+  mysql: "MySQL",
+  redis: "Redis",
+  nacos: "Nacos",
+  postgresql: "PostgreSQL",
+  rabbitmq: "RabbitMQ",
+  kafka: "Kafka",
+  mongodb: "MongoDB",
+  "docker-compose": "Compose",
+};
+
+function mwLabel(item) {
+  return item && item.name ? item.name : MW_TYPE_LABELS[item && item.type] || (item && item.type) || "中间件";
+}
+
+function middlewareForService(svc) {
+  const snap = state.middleware;
+  if (!snap || !snap.items || !svc) return [];
+  return snap.items.filter((it) => {
+    if (it.projectRoot && svc.projectRoot && it.projectRoot !== svc.projectRoot) return false;
+    return !it.serviceName || it.serviceName === svc.name;
+  });
+}
+
+function offlineMiddlewareForService(svc) {
+  return middlewareForService(svc).filter((it) => it.online === false);
+}
+
+function showMiddlewareWarningToast(serviceName, warnings, projectRoot) {
+  if (!warnings || !warnings.length) return;
+  const names = warnings
+    .map((w) => mwLabel(w) + " :" + w.port)
+    .join("、");
+  const el = document.getElementById("toast");
+  el.classList.remove("hidden");
+  el.classList.add("toast-warn");
+  el.innerHTML =
+    "已启动 " +
+    escapeHtml(serviceName) +
+    "，但本地 " +
+    escapeHtml(names) +
+    " 未启动" +
+    ' <button type="button" class="toast-link" data-toast-deps="1">查看依赖</button>';
+  el._deps = { projectRoot, serviceName };
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.add("hidden"), 6000);
 }
 
 function formatUptime(sec) {
@@ -149,11 +199,11 @@ function renderQueueChrome() {
     badge.textContent = String(active);
     badge.classList.toggle("hidden", active <= 0);
   }
+  const cap = q ? q.config.queueMaxSize : 32;
   const countEl = document.getElementById("queueSidebarCount");
-  if (countEl) {
-    const cap = q ? q.config.queueMaxSize : 32;
-    countEl.textContent = queued + "/" + cap;
-  }
+  if (countEl) countEl.textContent = queued + "/" + cap;
+  const kpiQueue = document.getElementById("kpiQueue");
+  if (kpiQueue) kpiQueue.textContent = queued + "/" + cap;
   const hint = document.getElementById("queueSidebarHint");
   if (hint) {
     const conc = q ? q.config.concurrency : 2;
@@ -196,6 +246,7 @@ async function refreshAll() {
   state.services = snap.services || [];
   state.stats = snap.stats;
   if (snap.queue) state.queue = snap.queue;
+  state.middleware = snap.middleware || { items: [], total: 0, online: 0, offline: 0, checkedAt: null };
 
   if (state.selectedProject && !state.projects.some((p) => p.path === state.selectedProject)) {
     state.selectedProject = null;
@@ -203,8 +254,92 @@ async function refreshAll() {
 
   renderSidebar();
   renderStats();
+  renderQueueChrome();
+  renderMiddlewareChrome();
   renderServices();
   renderDetailDrawer();
+}
+
+function renderLocalDepsBlock(svc) {
+  const items = middlewareForService(svc);
+  if (!items.length) return "";
+  const pills = items
+    .map((it) => {
+      const cls = it.online ? "is-ok" : "is-down";
+      const dot = it.online ? "dot-online" : "dot-idle";
+      return `<span class="mw-pill ${cls}"><span class="dot ${dot}"></span>${escapeHtml(mwLabel(it))} :${it.port}</span>`;
+    })
+    .join("");
+  return `<div class="mw-local-deps" id="localDepsBlock">
+    <div class="mw-local-deps-head">
+      <span>本地依赖</span>
+      <button type="button" class="icon-btn mw-refresh" id="btnDetailMwRefresh" title="刷新">↻</button>
+    </div>
+    <div class="mw-pills">${pills}</div>
+  </div>`;
+}
+
+function renderMiddlewareChrome() {
+  const wrap = document.getElementById("kpiMiddlewareWrap");
+  const snap = state.middleware;
+  const total = snap && typeof snap.total === "number" ? snap.total : (snap && snap.items ? snap.items.length : 0);
+  if (!wrap) return;
+  if (!total) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  const online = snap.online != null ? snap.online : (snap.items || []).filter((i) => i.online).length;
+  const offline = total - online;
+  const label = document.getElementById("kpiMiddlewareLabel");
+  const val = document.getElementById("kpiMiddleware");
+  if (val) val.textContent = online + "/" + total;
+  wrap.classList.toggle("is-down", offline > 0);
+  wrap.classList.toggle("is-ok", offline === 0);
+  if (label) label.textContent = offline > 0 ? "⚠ 中间件" : "中间件";
+  const list = document.getElementById("mwPopoverList");
+  if (list) {
+    list.innerHTML = (snap.items || [])
+      .map((it) => {
+        const mark = it.online ? "●" : "○";
+        const st = it.online ? "在线" : "未启动";
+        return `<div class="mw-row ${it.online ? "is-ok" : "is-down"}">
+          <div class="mw-row-left">
+            <div class="mw-row-name">${mark} ${escapeHtml(mwLabel(it))} :${it.port}</div>
+            <div class="mw-row-src">${escapeHtml(it.sourceFile || "")}</div>
+          </div>
+          <div class="mw-row-state">${st}</div>
+        </div>`;
+      })
+      .join("");
+  }
+}
+
+async function refreshMiddleware(force) {
+  try {
+    const qs = new URLSearchParams();
+    if (state.selectedProject) qs.set("projectRoot", state.selectedProject);
+    if (force) qs.set("refresh", "1");
+    const q = qs.toString();
+    state.middleware = await api("/api/middleware" + (q ? "?" + q : ""));
+    renderMiddlewareChrome();
+    renderServices();
+    renderDetailDrawer();
+  } catch (e) {
+    showToast("中间件探测失败: " + e.message, 3500);
+  }
+}
+
+function openOverviewDeps(projectRoot, serviceName) {
+  const svc = state.services.find((s) => s.projectRoot === projectRoot && s.name === serviceName) || state.services.find((s) => s.projectRoot === projectRoot);
+  if (svc) {
+    state.selectedServiceKey = serviceKey(svc);
+    state.detailTab = "overview";
+    renderServices();
+    renderDetailDrawer();
+    const block = document.getElementById("localDepsBlock");
+    if (block) block.scrollIntoView({ block: "nearest" });
+  }
 }
 
 function renderStats() {
@@ -365,11 +500,18 @@ function warnAndQueueBadges(svc) {
   const waitBadge = svc.waitingOn
     ? `<span class="badge badge-waiting badge-must">等待依赖 · ${escapeHtml(svc.waitingOn)}</span>`
     : "";
+  const mwMiss = offlineMiddlewareForService(svc);
+  const mwBadge =
+    mwMiss.length === 1
+      ? `<span class="badge badge-mw-miss" title="${escapeHtml(mwMiss.map((m) => mwLabel(m) + " :" + m.port).join("\n"))}">缺 ${escapeHtml(mwLabel(mwMiss[0]))}</span>`
+      : mwMiss.length > 1
+        ? `<span class="badge badge-mw-miss" title="${escapeHtml(mwMiss.map((m) => mwLabel(m) + " :" + m.port).join("\n"))}">缺 ${mwMiss.length} 项依赖</span>`
+        : "";
   const portBusy =
     svc.status === "external_running" || svc.portOccupant
       ? `<span class="badge badge-port-busy badge-must" data-open-conflict="1">端口被占</span>`
       : "";
-  return warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + portBusy;
+  return warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + mwBadge + portBusy;
 }
 
 function renderServiceCard(svc) {
@@ -552,6 +694,7 @@ function renderDetailDrawer() {
       <span class="spec-item">模块: <strong class="mono">${escapeHtml(svc.modulePath)}</strong></span>
     </div>
     ${paramChipsFor(svc)}
+    ${renderLocalDepsBlock(svc)}
     <select class="select select-sm" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
     <div class="service-actions" style="flex-wrap:wrap">
       ${restartNow}
@@ -1012,8 +1155,23 @@ async function handleProjectBatchAction(action, projectRoot, opts) {
     const unready = results.filter(
       (r) => r.status === "fulfilled" && r.value && r.value.ready === false
     ).length;
-    if (failed) showToast(`队列提交完成：${failed} 个被拒绝或失败`, 4500);
-    else if (unready) showToast(`启动完成：${unready} 个未就绪，请查看日志`, 4500);
+    const mwWarn = [];
+    for (const r of results) {
+      if (r.status === "fulfilled" && r.value && Array.isArray(r.value.middlewareWarnings)) {
+        mwWarn.push(...r.value.middlewareWarnings);
+      }
+    }
+    if (failed) {
+      let msg = `队列提交完成：${failed} 个被拒绝或失败`;
+      if (unready) msg += `，${unready} 个未就绪`;
+      if (mwWarn.length) {
+        const names = mwWarn.map((w) => mwLabel(w) + " :" + w.port).join("、");
+        msg += "；本地 " + names + " 未启动";
+      }
+      showToast(msg, 5000);
+    } else if (mwWarn.length) {
+      showMiddlewareWarningToast("服务", mwWarn, projectRoot);
+    } else if (unready) showToast(`启动完成：${unready} 个未就绪，请查看日志`, 4500);
     else showToast(`已完成 ${targets.length} 个启动任务`, 3500);
     await refreshAll();
     return;
@@ -1098,7 +1256,11 @@ async function handleServiceAction(action, projectRoot, serviceName) {
           debug: action === "debug",
         }),
       });
-      showToast(res.message || (res.ready ? "启动成功" : "启动未就绪"), 4000);
+      if (res.middlewareWarnings && res.middlewareWarnings.length) {
+        showMiddlewareWarningToast(serviceName, res.middlewareWarnings, projectRoot);
+      } else {
+        showToast(res.message || (res.ready ? "启动成功" : "启动未就绪"), 4000);
+      }
       if (res.portConflict) {
         state.selectedServiceKey = key;
         state.detailTab = "overview";
@@ -1112,7 +1274,11 @@ async function handleServiceAction(action, projectRoot, serviceName) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ projectRoot, serviceName, profile }),
       });
-      showToast(res.message || "重启完成", 3500);
+      if (res.middlewareWarnings && res.middlewareWarnings.length) {
+        showMiddlewareWarningToast(serviceName, res.middlewareWarnings, projectRoot);
+      } else {
+        showToast(res.message || "重启完成", 3500);
+      }
     } else if (action === "compile") {
       showToast(`正在增量编译 ${serviceName}...`);
       const res = await api("/api/services/" + encodeURIComponent(serviceName) + "/compile", {
@@ -1529,17 +1695,6 @@ function renderVersionInfo(info) {
       : info.checkStatus === "ok"
         ? "暂无 Release"
         : "检查失败";
-  if (info.updateRepo) {
-    document.getElementById("verRepoInput").value = info.updateRepo;
-  }
-
-  const tokenStatus = document.getElementById("verTokenStatus");
-  if (tokenStatus) {
-    tokenStatus.textContent = info.hasToken
-      ? "已配置 GitHub Token（接口只返回 hasToken，不会回显明文）"
-      : "未配置 Token（公开仓库可留空；私有仓库请保存 Token）";
-  }
-
   const badge = document.getElementById("updateBadge");
   const box = document.getElementById("verStatusBox");
   const btnDl = document.getElementById("btnOpenRelease");
@@ -1547,26 +1702,20 @@ function renderVersionInfo(info) {
 
   badge.classList.toggle("hidden", !info.updateAvailable);
   box.classList.toggle("has-update", Boolean(info.updateAvailable));
+  if (info.releaseUrl && btnDl) btnDl.href = info.releaseUrl;
 
   if (info.updateAvailable) {
-    box.textContent = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}），建议下载最新 macOS / Windows 安装包或执行 git pull 更新。`;
-    if (info.releaseUrl) {
-      btnDl.href = info.releaseUrl;
-      btnDl.classList.remove("hidden");
-    }
+    box.textContent = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}），建议下载最新 macOS / Windows 安装包。`;
   } else if (info.checkStatus === "ok") {
     if (!info.latestVersion) {
       box.textContent = info.errorMessage || `仓库暂未发布 Release 版本（当前 v${info.currentVersion}）。`;
     } else {
       box.textContent = `当前已是最新版本 v${info.currentVersion}（最新 Release：v${info.latestVersion}）。`;
     }
-    btnDl.classList.add("hidden");
   } else if (info.checkStatus === "unconfigured") {
-    box.textContent = "尚未配置 GitHub 仓库（owner/repo）。填写并保存后即可自动检查 GitHub Releases 更新。";
-    btnDl.classList.add("hidden");
+    box.textContent = "尚未配置 GitHub 仓库。可直接打开 Releases 页面查看。";
   } else {
-    box.textContent = "检查失败：" + (info.errorMessage || info.checkStatus);
-    btnDl.classList.add("hidden");
+    box.textContent = info.errorMessage || "检查更新受限或网络异常，请稍后重试或直接打开 Releases 页面查看";
   }
 
   if (info.releaseNotes) {
@@ -2358,52 +2507,46 @@ document.getElementById("btnCheckUpdate").addEventListener("click", async () => 
     btn.textContent = origText;
   }
 });
-document.getElementById("btnSaveRepo").addEventListener("click", async () => {
-  const repo = document.getElementById("verRepoInput").value.trim() || null;
-  try {
-    const res = await api("/api/version/repo", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ repo }),
-    });
-    if (res.version) renderVersionInfo(res.version);
-    showToast(repo ? "已保存更新仓库并完成检查" : "已清除更新仓库");
-  } catch (e) {
-    showToast("保存失败: " + e.message, 4000);
-  }
-});
-document.getElementById("btnSaveToken").addEventListener("click", async () => {
-  const input = document.getElementById("verTokenInput");
-  const token = input.value.trim();
-  if (!token) {
-    showToast("请输入 GitHub Token 后再保存", 3000);
-    return;
-  }
-  try {
-    const res = await api("/api/version/token", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token }),
-    });
-    input.value = "";
-    if (res.version) renderVersionInfo(res.version);
-    showToast("已保存 GitHub Token");
-  } catch (e) {
-    showToast("保存 Token 失败: " + e.message, 4000);
-  }
-});
-document.getElementById("btnClearToken").addEventListener("click", async () => {
-  try {
-    const res = await api("/api/version/token", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: null }),
-    });
-    document.getElementById("verTokenInput").value = "";
-    if (res.version) renderVersionInfo(res.version);
-    showToast("已清除 GitHub Token");
-  } catch (e) {
-    showToast("清除 Token 失败: " + e.message, 4000);
+const kpiQueueWrap = document.getElementById("kpiQueueWrap");
+if (kpiQueueWrap) {
+  kpiQueueWrap.addEventListener("click", () => {
+    const btn = document.getElementById("btnOpenQueue");
+    if (btn) btn.click();
+  });
+}
+const btnMw = document.getElementById("btnMiddlewareStatus");
+const mwPopover = document.getElementById("mwPopover");
+if (btnMw && mwPopover) {
+  btnMw.addEventListener("click", (e) => {
+    e.stopPropagation();
+    mwPopover.classList.toggle("hidden");
+  });
+  document.addEventListener("click", (e) => {
+    if (!mwPopover.classList.contains("hidden") && !document.getElementById("kpiMiddlewareWrap").contains(e.target)) {
+      mwPopover.classList.add("hidden");
+    }
+  });
+}
+const btnMwRefresh = document.getElementById("btnMwRefresh");
+if (btnMwRefresh) {
+  btnMwRefresh.addEventListener("click", (e) => {
+    e.stopPropagation();
+    void refreshMiddleware(true);
+  });
+}
+const toastEl = document.getElementById("toast");
+if (toastEl) {
+  toastEl.addEventListener("click", (e) => {
+    const link = e.target.closest("[data-toast-deps]");
+    if (!link) return;
+    const deps = toastEl._deps;
+    if (deps) openOverviewDeps(deps.projectRoot, deps.serviceName);
+  });
+}
+document.addEventListener("click", (e) => {
+  if (e.target && e.target.id === "btnDetailMwRefresh") {
+    e.preventDefault();
+    void refreshMiddleware(true);
   }
 });
 
@@ -3836,7 +3979,11 @@ async function installMcpClientFromUi(client) {
         const res = await api("/api/launch-groups/" + encodeURIComponent(state.selectedLaunchGroupId) + "/start", {
           method: "POST",
         });
-        showToast(res.message || "启动组完成", 5000);
+        if (res.middlewareWarnings && res.middlewareWarnings.length) {
+          showMiddlewareWarningToast(res.groupName || "启动组", res.middlewareWarnings, res.projectRoot);
+        } else {
+          showToast(res.message || "启动组完成", 5000);
+        }
         await refreshAll();
       } catch (err) {
         showToast(err.message, 4000);

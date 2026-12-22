@@ -260,10 +260,10 @@ describe("QA Bug Fixes Regression Suite", () => {
       expect(info.checkStatus).toBe("ok");
       expect(info.latestVersion).toBeNull();
       expect(info.updateAvailable).toBe(false);
-      expect(info.hasToken).toBe(false);
+      expect((info as { hasToken?: boolean }).hasToken).toBeUndefined();
       expect(info.errorMessage).toContain("Release");
-      expect(info.errorMessage).toContain("私有仓库");
-      expect(info.errorMessage).toContain("GitHub Token");
+      expect(info.errorMessage).not.toContain("私有仓库");
+      expect(info.errorMessage).not.toContain("GitHub Token");
     } finally {
       for (const [k, v] of Object.entries(prev)) {
         if (v === undefined) delete process.env[k];
@@ -299,6 +299,7 @@ describe("QA Bug Fixes Regression Suite", () => {
       "hot_reload_service",
       "list_task_queue",
       "cancel_queued_task",
+      "check_middleware_status",
     ];
     for (const tool of expectedTools) {
       expect(readme).toContain(`\`${tool}\``);

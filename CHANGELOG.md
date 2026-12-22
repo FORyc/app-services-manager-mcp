@@ -5,6 +5,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+v0.8.0 在 v0.7.1 低内存扫描架构上增加本机中间件状态感知，并移除公开仓库不再需要的 GitHub Token 更新配置。
+
+### Added
+- **本地中间件状态感知**：扫描期从 `application*.yml` / `application*.yaml` / `application*.properties`、`docker-compose*` / `compose*`、`.env` / `.env.local` / `.env.development` 提取指向本机的 MySQL、Redis、Nacos、PostgreSQL、RabbitMQ、Kafka、MongoDB 以及 compose 本地端口映射。只落盘 `{ type, name, host, port, sourceFile, serviceName? }`，写入 `project-index.json`；配置文件纳入 mtime 指纹；`unregisterProject` 清理中间件缓存。
+- **按需探测**：`GET /api/middleware`（`?projectRoot=`、`?refresh=1`）、MCP `check_middleware_status`、启动服务/启动组前用 `net.createConnection` TCP 探测（单端口 ≤300ms，并发限流）。Nacos 可选附加 HTTP `/nacos/v1/console/health/readiness`。结果内存缓存 8 秒。Daemon **不新增**后台轮询。`GET /api/snapshot` 复用缓存，无缓存且无本机依赖时不阻塞。
+- **启动前轻提醒**：`start_service` / `start_launch_group` 发现未启动本机依赖时仍正常启动，返回 `middlewareWarnings`，绝不硬阻断。
+- **桌面端超轻量 UI**：状态栏「队列」旁「中间件 2/3」（无依赖隐藏）；未启动时琥珀色 Popover；服务行微徽标；概览 Tab 本地依赖胶囊；6 秒琥珀色 Toast +「查看依赖」。主题 CSS 变量适配 4 套皮肤。
+
+### Changed
+- **公开仓库检查更新**：设置 → 版本与更新仅保留当前版本 / 最新版本 / 检查更新 / 前往下载。移除 GitHub Token 输入框与「私有仓库请配置 Token」文案。后端不再读取、写入或透传用户 Token；遗留 `githubToken` 字段忽略并清理。网络异常或 GitHub 403/429 限流提示「检查更新受限或网络异常，请稍后重试或直接打开 Releases 页面查看」。
+- **MCP 工具**由 15 个增至 16 个：新增只读 `check_middleware_status`。
+- **统一版本号** `0.8.0`。
+
 ## [0.7.1] - 2026-12-22
 
 v0.7.1 承接 v0.7.0 首个正式全平台安装包，修复 Windows 重启时序与桌面菜单/右键。

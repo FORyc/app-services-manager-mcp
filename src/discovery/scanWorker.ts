@@ -1,11 +1,13 @@
 import path from "node:path";
 import { discoverServices } from "./scanner.js";
-import type { DiscoveredService } from "../types.js";
+import type { DiscoveredService, LocalMiddlewareRef } from "../types.js";
+import { extractLocalMiddleware } from "./middlewareParser.js";
 
 export interface ScanWorkerResult {
   ok: boolean;
   projectRoot?: string;
   services?: DiscoveredService[];
+  middleware?: LocalMiddlewareRef[];
   groups?: Record<string, string[]>;
   error?: string;
 }
@@ -27,10 +29,12 @@ export async function runProjectScan(projectRoot: string, adapterIds?: string[])
     }
   }
   const result = await discoverServices(resolved, { registry });
+  const middleware = await extractLocalMiddleware(resolved, result.services);
   return {
     ok: true,
     projectRoot: result.projectRoot,
     services: result.services,
+    middleware,
     groups: result.groups,
   };
 }

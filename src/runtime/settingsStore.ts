@@ -10,8 +10,6 @@ import {
 /** Contents of <stateDir>/settings.json (unknown fields are preserved on write). */
 export interface AppSettings {
   updateRepo?: string;
-  /** GitHub personal access token for private-repo Release checks. Never returned by public APIs. */
-  githubToken?: string;
   /** When true, closing the desktop UI / window also stops the Daemon (MCP backend) and all managed services. Default false. */
   stopDaemonOnUiClose?: boolean;
   /** Max concurrent heavy tasks (start / restart / compile / hot_reload). */
@@ -26,13 +24,11 @@ export interface PublicSettings {
   updateRepo?: string;
   queueConcurrency: number;
   queueMaxSize: number;
-  hasGithubToken: boolean;
 }
 
 export interface SettingsPatch {
   stopDaemonOnUiClose?: boolean;
   updateRepo?: string | null;
-  githubToken?: string | null;
   queueConcurrency?: number;
   queueMaxSize?: number;
 }
@@ -46,7 +42,9 @@ export async function readSettingsFile(stateDir: string): Promise<AppSettings> {
     const raw = await fs.readFile(getSettingsPath(stateDir), "utf8");
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as AppSettings;
+      const obj = parsed as AppSettings;
+      delete obj.githubToken;
+      return obj;
     }
   } catch {
     // missing or invalid file -> defaults
@@ -65,7 +63,6 @@ export function toPublicSettings(settings: AppSettings): PublicSettings {
       settings.queueMaxSize === undefined
         ? DEFAULT_QUEUE_MAX_SIZE
         : clampQueueMaxSize(settings.queueMaxSize),
-    hasGithubToken: typeof settings.githubToken === "string" && settings.githubToken.trim().length > 0,
   };
   if (typeof settings.updateRepo === "string" && settings.updateRepo.trim()) {
     out.updateRepo = settings.updateRepo;
@@ -95,13 +92,7 @@ export async function updateSettingsFile(stateDir: string, patch: SettingsPatch)
       next.updateRepo = patch.updateRepo.trim();
     }
   }
-  if (patch.githubToken !== undefined) {
-    if (patch.githubToken === null || patch.githubToken.trim() === "") {
-      delete next.githubToken;
-    } else {
-      next.githubToken = patch.githubToken.trim();
-    }
-  }
+  delete next.githubToken;
   if (typeof patch.queueConcurrency === "number") {
     next.queueConcurrency = clampQueueConcurrency(patch.queueConcurrency);
   }

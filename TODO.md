@@ -15,7 +15,7 @@
 - [x] **v0.5.0**：服务级参数可视化覆盖、自定义启动组（Launch Groups）+ `dependsOn` 有序启动、端口冲突诊断与一键释放
 - [x] **v0.6.0**：主界面 Agent 实时活动条 + Python（`uv` / `venv` / `poetry` + FastAPI / Uvicorn / Flask / Django）与 Go（`go.mod` / `cmd/*`）适配器
 - [x] **v0.7.0**：扫描子进程解耦 + project-index 缓存 + 原生菜单/托盘 + 四区骨架（Activity Bar / Status Bar / 主工作区 / 整页设置）
-- [ ] **v0.8.0**：本地中间件状态感知（MySQL / Redis / Nacos / Docker Compose 在线探测与启动前提醒；不含局域网暴露）
+- [x] **v0.8.0**：本地中间件状态感知（MySQL / Redis / Nacos / Docker Compose 在线探测与启动前提醒；不含局域网暴露）+ 公开仓库移除 GitHub Token 更新配置
 
 ## 规划中的功能
 

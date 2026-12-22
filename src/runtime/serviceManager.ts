@@ -23,6 +23,9 @@ import type {
   StartServiceOptions,
   StartServiceResult,
   StopServiceResult,
+  LocalMiddlewareRef,
+  MiddlewareStatusSnapshot,
+  MiddlewareWarning,
   ArthasDebugRequest,
   ArthasDebugResult,
   ArthasSessionStatus,
@@ -33,7 +36,8 @@ import type {
 } from "../types.js";
 import { defaultLanguageRegistry, type LanguageAdapterRegistry } from "../languages/registry.js";
 import { ProjectIndexStore } from "../discovery/projectIndex.js";
-import { scanProjectServicesDeduped } from "../discovery/scanCoordinator.js";
+import { scanProjectBundleDeduped } from "../discovery/scanCoordinator.js";
+import { MiddlewareProbeCache, toMiddlewareWarnings } from "./middlewareProbe.js";
 import type { PluginManager } from "../plugins/pluginManager.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
@@ -187,6 +191,7 @@ export class ServiceManager {
   private readonly discoveryCache = new Map<string, DiscoveredService[]>();
   private readonly scanInflight = new Map<string, Promise<DiscoveredService[]>>();
   private readonly projectIndex: ProjectIndexStore;
+  public readonly middlewareProbe: MiddlewareProbeCache;
   private readonly registry?: ProjectRegistry;
   private readonly logStore?: ServiceLogStore;
   private readonly envManager?: EnvManager;
@@ -220,6 +225,7 @@ export class ServiceManager {
     this.pluginManager = options?.pluginManager;
     this.stateDir = options?.stateDir ?? resolveStateDir();
     this.projectIndex = new ProjectIndexStore(this.stateDir);
+    this.middlewareProbe = new MiddlewareProbeCache();
     this.callbacks = options?.callbacks ?? {};
     this.overrideStore = new ServiceOverrideStore(this.stateDir);
     this.launchGroupStore = new LaunchGroupStore(this.stateDir);
@@ -317,6 +323,7 @@ export class ServiceManager {
 
     this.discoveryCache.delete(resolved);
     await this.projectIndex.remove(resolved);
+    this.middlewareProbe.clear(resolved);
     const services = await this.listServices(resolved);
     const summaries = await this.getProjectSummaries();
     const summary =
@@ -376,6 +383,7 @@ export class ServiceManager {
     const existed = this.registeredProjects.delete(resolved);
     this.discoveryCache.delete(resolved);
     await this.projectIndex.remove(resolved);
+    this.middlewareProbe.clear(resolved);
     for (const [key, inst] of [...this.instances.entries()]) {
       if (path.resolve(inst.service.projectRoot) === resolved) {
         inst.logBuffer = undefined;
@@ -404,6 +412,7 @@ export class ServiceManager {
     const resolved = path.resolve(projectRootInput);
     this.discoveryCache.delete(resolved);
     await this.projectIndex.remove(resolved);
+    this.middlewareProbe.clear(resolved);
     const services = await this.listServices(resolved);
     this.emitProjects();
     return services;
@@ -434,25 +443,83 @@ export class ServiceManager {
     const resolved = path.resolve(projectRoot);
     const adapterIds = this.currentAdapterIds();
     if (!force) {
-      const fresh = await this.projectIndex.getIfFresh(resolved, adapterIds);
+      const fresh = await this.projectIndex.getEntryIfFresh(resolved, adapterIds);
       if (fresh) {
-        this.discoveryCache.set(resolved, fresh);
-        return fresh;
+        this.discoveryCache.set(resolved, fresh.services);
+        return fresh.services;
       }
     }
     const inflightKey = resolved + "::" + adapterIds.join(",");
     const existing = this.scanInflight.get(inflightKey);
     if (existing) return existing;
     const p = (async () => {
-      const services = await scanProjectServicesDeduped(resolved, adapterIds);
-      await this.projectIndex.put(resolved, services, undefined, adapterIds);
-      this.discoveryCache.set(resolved, services);
-      return services;
+      const bundle = await scanProjectBundleDeduped(resolved, adapterIds);
+      await this.projectIndex.put(resolved, bundle.services, undefined, adapterIds, bundle.middleware);
+      this.discoveryCache.set(resolved, bundle.services);
+      return bundle.services;
     })().finally(() => {
       this.scanInflight.delete(inflightKey);
     });
     this.scanInflight.set(inflightKey, p);
     return p;
+  }
+
+  public async getMiddlewareRefs(projectRoot?: string): Promise<LocalMiddlewareRef[]> {
+    const roots = projectRoot
+      ? [path.resolve(projectRoot)]
+      : this.getRegisteredProjects();
+    const refs: LocalMiddlewareRef[] = [];
+    for (const root of roots) {
+      await this.loadDiscovered(root);
+      const entry = await this.projectIndex.get(root);
+      for (const item of entry?.middleware ?? []) refs.push(item);
+    }
+    return refs;
+  }
+
+  public async probeMiddleware(options?: {
+    projectRoot?: string;
+    serviceName?: string;
+    refresh?: boolean;
+  }): Promise<MiddlewareStatusSnapshot> {
+    if (!options?.projectRoot) {
+      const roots = this.getRegisteredProjects();
+      const snaps: MiddlewareStatusSnapshot[] = [];
+      for (const root of roots) {
+        snaps.push(await this.probeMiddleware({ ...options, projectRoot: root }));
+      }
+      const items = snaps.flatMap((s) => s.items);
+      const online = items.filter((i) => i.online).length;
+      return {
+        items,
+        online,
+        total: items.length,
+        offline: items.length - online,
+        checkedAt: new Date().toISOString(),
+        fromCache: snaps.length > 0 && snaps.every((s) => s.fromCache),
+      };
+    }
+    const projectRoot = path.resolve(options.projectRoot);
+    const refs = await this.getMiddlewareRefs(projectRoot);
+    const snap = await this.middlewareProbe.probe(refs, { projectRoot, refresh: options?.refresh });
+    if (!options?.serviceName) return snap;
+    const items = snap.items.filter((i) => !i.serviceName || i.serviceName === options.serviceName);
+    const online = items.filter((i) => i.online).length;
+    return {
+      ...snap,
+      items,
+      online,
+      total: items.length,
+      offline: items.length - online,
+    };
+  }
+
+  public async collectMiddlewareWarnings(
+    projectRoot: string,
+    serviceName?: string
+  ): Promise<MiddlewareWarning[]> {
+    const snap = await this.probeMiddleware({ projectRoot, serviceName });
+    return toMiddlewareWarnings(snap.items);
   }
 
   private createLogBuffer(inst: ManagedInstance): RingLogBuffer {
@@ -1342,6 +1409,13 @@ export class ServiceManager {
   }
 
   public async startService(options: StartServiceOptions): Promise<StartServiceResult> {
+    const middlewareWarnings = await this.collectMiddlewareWarnings(options.projectRoot, options.serviceName);
+    const result = await this.executeStartService(options);
+    if (middlewareWarnings.length > 0) result.middlewareWarnings = middlewareWarnings;
+    return result;
+  }
+
+  private async executeStartService(options: StartServiceOptions): Promise<StartServiceResult> {
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const current = await this.buildRuntimeInfo(service);
 
@@ -2209,6 +2283,7 @@ export class ServiceManager {
 
   public async startLaunchGroup(id: string): Promise<LaunchGroupRunResult> {
     const group = await this.requireLaunchGroup(id);
+    const middlewareWarnings = await this.collectMiddlewareWarnings(group.projectRoot);
     const members = group.members;
     const sorted = topologicalSort(members);
     if (sorted.cycle) {
@@ -2226,6 +2301,7 @@ export class ServiceManager {
         })),
         cycle,
         message: `启动组「${group.name}」存在循环依赖: ${cycle}`,
+        ...(middlewareWarnings.length > 0 ? { middlewareWarnings } : {}),
       };
     }
 
@@ -2293,6 +2369,7 @@ export class ServiceManager {
       failed,
       skipped,
       message,
+      ...(middlewareWarnings.length > 0 ? { middlewareWarnings } : {}),
     };
   }
 

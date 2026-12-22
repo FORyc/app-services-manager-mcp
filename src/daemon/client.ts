@@ -30,6 +30,7 @@ import type {
   HotReloadServiceResult,
   TaskQueuePublicSnapshot,
   QueueTask,
+  MiddlewareStatusSnapshot,
 } from "../types.js";
 import {
   DEFAULT_DAEMON_HOST,
@@ -307,6 +308,17 @@ export class DaemonClient {
   ): Promise<HotReloadServiceResult> {
     const id = encodeURIComponent(serviceIdOrName);
     return this.requestJson<HotReloadServiceResult>("POST", `/api/services/${id}/hot-reload`, options);
+  }
+
+  public async checkMiddlewareStatus(options?: {
+    projectRoot?: string;
+    refresh?: boolean;
+  }): Promise<MiddlewareStatusSnapshot> {
+    const params = new URLSearchParams();
+    if (options?.projectRoot) params.set("projectRoot", options.projectRoot);
+    if (options?.refresh) params.set("refresh", "1");
+    const qs = params.toString();
+    return this.requestJson<MiddlewareStatusSnapshot>("GET", `/api/middleware${qs ? `?${qs}` : ""}`);
   }
 
   public async listLaunchGroups(): Promise<LaunchGroup[]> {
