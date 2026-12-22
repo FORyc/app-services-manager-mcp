@@ -1161,9 +1161,17 @@ async function handleProjectBatchAction(action, projectRoot, opts) {
         mwWarn.push(...r.value.middlewareWarnings);
       }
     }
-    if (mwWarn.length) showMiddlewareWarningToast("服务", mwWarn, projectRoot);
-    else if (failed) showToast(`队列提交完成：${failed} 个被拒绝或失败`, 4500);
-    else if (unready) showToast(`启动完成：${unready} 个未就绪，请查看日志`, 4500);
+    if (failed) {
+      let msg = `队列提交完成：${failed} 个被拒绝或失败`;
+      if (unready) msg += `，${unready} 个未就绪`;
+      if (mwWarn.length) {
+        const names = mwWarn.map((w) => mwLabel(w) + " :" + w.port).join("、");
+        msg += "；本地 " + names + " 未启动";
+      }
+      showToast(msg, 5000);
+    } else if (mwWarn.length) {
+      showMiddlewareWarningToast("服务", mwWarn, projectRoot);
+    } else if (unready) showToast(`启动完成：${unready} 个未就绪，请查看日志`, 4500);
     else showToast(`已完成 ${targets.length} 个启动任务`, 3500);
     await refreshAll();
     return;
@@ -1266,7 +1274,11 @@ async function handleServiceAction(action, projectRoot, serviceName) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ projectRoot, serviceName, profile }),
       });
-      showToast(res.message || "重启完成", 3500);
+      if (res.middlewareWarnings && res.middlewareWarnings.length) {
+        showMiddlewareWarningToast(serviceName, res.middlewareWarnings, projectRoot);
+      } else {
+        showToast(res.message || "重启完成", 3500);
+      }
     } else if (action === "compile") {
       showToast(`正在增量编译 ${serviceName}...`);
       const res = await api("/api/services/" + encodeURIComponent(serviceName) + "/compile", {

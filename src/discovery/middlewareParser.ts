@@ -47,7 +47,7 @@ export function isLocalHost(host: string | undefined | null): boolean {
     h === "::1" ||
     h === "0.0.0.0" ||
     h === "*" ||
-    h === "https://example.net/id/garnet"
+    h === "host.docker.internal"
   );
 }
 
@@ -126,7 +126,16 @@ function imageToType(image: string | undefined, serviceName: string): LocalMiddl
 
 function normalizeHost(host: string): string {
   const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h === "::1" || h === "0.0.0.0" || h === "*" || h === "") return "127.0.0.1";
+  if (
+    h === "localhost" ||
+    h === "::1" ||
+    h === "0.0.0.0" ||
+    h === "*" ||
+    h === "" ||
+    h === "host.docker.internal"
+  ) {
+    return "127.0.0.1";
+  }
   return h;
 }
 

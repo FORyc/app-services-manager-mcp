@@ -138,6 +138,9 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(jsText).toContain("/api/middleware");
       expect(jsText).toContain("showMiddlewareWarningToast");
       expect(jsText).toContain("renderMiddlewareChrome");
+      expect(jsText).toMatch(/action === "restart"[\s\S]*showMiddlewareWarningToast/);
+      expect(jsText).toContain("个被拒绝或失败");
+      expect(jsText).not.toMatch(/if \(mwWarn\.length\) showMiddlewareWarningToast\("服务", mwWarn, projectRoot\);\s*else if \(failed\)/);
       expect(jsText).not.toContain("/api/version/token");
       expect(jsText).not.toContain("保存 Token");
       expect(jsText).toContain("function setActivityView");

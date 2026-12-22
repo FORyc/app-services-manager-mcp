@@ -205,10 +205,9 @@ export class MiddlewareProbeCache {
     await mapPool(endpoints, MIDDLEWARE_PROBE_CONCURRENCY, async ([key, ep]) => {
       const tcp = await this.tcpProbe(ep.host, ep.port, MIDDLEWARE_PROBE_TIMEOUT_MS);
       let online = tcp;
-      if (ep.type === "nacos") {
+      if (ep.type === "nacos" && tcp) {
         const url = `http://${ep.host}:${ep.port}/nacos/v1/console/health/readiness`;
-        const httpOk = await this.httpProbe(url, MIDDLEWARE_PROBE_TIMEOUT_MS);
-        online = tcp || httpOk;
+        await this.httpProbe(url, MIDDLEWARE_PROBE_TIMEOUT_MS);
       }
       onlineByKey.set(key, online);
     });

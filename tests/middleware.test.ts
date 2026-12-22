@@ -9,7 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonServer } from "../src/daemon/server.js";
 import { DaemonClient } from "../src/daemon/client.js";
 import { createSpringMcpServer } from "../src/mcp/server.js";
-import { extractMiddlewareFromContents } from "../src/discovery/middlewareParser.js";
+import { extractMiddlewareFromContents, isLocalHost } from "../src/discovery/middlewareParser.js";
 import { MiddlewareProbeCache, probeTcpPort } from "../src/runtime/middlewareProbe.js";
 import { ServiceManager } from "../src/runtime/serviceManager.js";
 import type { LocalMiddlewareRef } from "../src/types.js";
@@ -166,6 +166,41 @@ spring:
     ]);
     expect(refs).toEqual([]);
   });
+
+  it("does not treat arbitrary URLs as localhost", () => {
+    expect(isLocalHost("https://example.net/id/garnet")).toBe(false);
+    expect(isLocalHost("example.net")).toBe(false);
+    expect(isLocalHost("localhost")).toBe(true);
+    expect(isLocalHost("host.docker.internal")).toBe(true);
+    const refs = extractMiddlewareFromContents([
+      {
+        sourceFile: "application.yml",
+        content: `
+spring:
+  data:
+    redis:
+      host: "https://example.net/id/garnet"
+      port: 6379
+`,
+      },
+      {
+        sourceFile: "application-docker.yml",
+        content: `
+spring:
+  data:
+    redis:
+      host: host.docker.internal
+      port: 6379
+`,
+      },
+    ]);
+    expect(refs.every((r) => r.host !== "https://example.net/id/garnet")).toBe(true);
+    expect(refs.some((r) => r.sourceFile.includes("example"))).toBe(false);
+    const docker = refs.find((r) => r.sourceFile.includes("application-docker.yml"));
+    expect(docker).toBeDefined();
+    expect(docker?.host).toBe("127.0.0.1");
+    expect(docker?.port).toBe(6379);
+  });
 });
 
 describe("TCP probe and 8s cache", () => {
@@ -199,6 +234,45 @@ describe("TCP probe and 8s cache", () => {
     expect(refreshed.fromCache).toBe(false);
     expect(tcpCalls).toBe(2);
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+  });
+
+  it("does not HTTP-probe Nacos when TCP is down", async () => {
+    let httpCalls = 0;
+    let tcpCalls = 0;
+    const cache = new MiddlewareProbeCache({
+      tcpProbe: async () => {
+        tcpCalls += 1;
+        return false;
+      },
+      httpProbe: async () => {
+        httpCalls += 1;
+        return true;
+      },
+    });
+    const refs: LocalMiddlewareRef[] = [
+      { type: "nacos", name: "Nacos", host: "127.0.0.1", port: 8848, sourceFile: "application.yml" },
+    ];
+    const snap = await cache.probe(refs, { projectRoot: "/tmp/nacos-down" });
+    expect(snap.items[0].online).toBe(false);
+    expect(tcpCalls).toBe(1);
+    expect(httpCalls).toBe(0);
+  });
+
+  it("HTTP-probes Nacos only after TCP succeeds and still uses TCP as online", async () => {
+    let httpCalls = 0;
+    const cache = new MiddlewareProbeCache({
+      tcpProbe: async () => true,
+      httpProbe: async () => {
+        httpCalls += 1;
+        return false;
+      },
+    });
+    const refs: LocalMiddlewareRef[] = [
+      { type: "nacos", name: "Nacos", host: "127.0.0.1", port: 8848, sourceFile: "application.yml" },
+    ];
+    const snap = await cache.probe(refs, { projectRoot: "/tmp/nacos-up" });
+    expect(httpCalls).toBe(1);
+    expect(snap.items[0].online).toBe(true);
   });
 
   it("marks a closed port offline within 300ms", async () => {
@@ -293,7 +367,7 @@ describe("MCP check_middleware_status and GET /api/middleware", () => {
     expect(snap.items.some((i) => i.type === "redis" && i.online === false)).toBe(true);
     assertNoSecrets(snap, ["password"]);
 
-    const client = new DaemonClient({ baseUrl: `http://127.0.0.1:${st.port}`, stateDir });
+    const client = new DaemonClient({ port: st.port, autoStart: false, stateDir });
     const mcp = createSpringMcpServer({ client });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const mcpClient = new Client({ name: "test", version: "0.0.0" });
