@@ -432,7 +432,7 @@ export class FastCompiler {
   ): Promise<CompileServiceResult> {
     const startedAt = Date.now();
 
-    if (service.kind === "frontend") {
+    if (service.kind === "frontend" || service.kind === "python" || service.kind === "go") {
       return {
         ok: false,
         serviceId,

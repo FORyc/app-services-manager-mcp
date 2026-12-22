@@ -121,6 +121,25 @@
         </button>
       </footer>
 
+      <div class="agent-activity-bar is-idle" id="agentActivityBar" hidden>
+        <div class="agent-activity-accent" id="agentActivityAccent"></div>
+        <div class="agent-activity-summary" id="agentActivitySummary">
+          <span class="agent-activity-icon" id="agentActivityIcon" aria-hidden="true"></span>
+          <span class="agent-activity-summary-text" id="agentActivitySummaryText">Agent 空闲</span>
+        </div>
+        <div class="agent-activity-actions">
+          <button type="button" class="btn btn-xs btn-ghost" id="btnAgentViewLogs">查看日志</button>
+          <button type="button" class="btn btn-xs btn-ghost" id="btnAgentViewErrors">查看报错</button>
+          <button type="button" class="btn btn-xs btn-ghost" id="btnAgentRecent" title="近期记录">近期记录 ▾</button>
+          <button type="button" class="btn btn-xs btn-ghost agent-activity-dismiss" id="btnAgentDismiss" title="收起">×</button>
+        </div>
+        <div class="agent-activity-popover hidden" id="agentActivityPopover" role="dialog" aria-label="近期 Agent 活动">
+          <div class="agent-activity-popover-title">近期记录</div>
+          <div class="agent-activity-recent" id="agentActivityRecent"></div>
+          <button type="button" class="btn btn-xs btn-ghost" id="btnAgentFullAudit">查看完整审计</button>
+        </div>
+      </div>
+
       <div class="list-toolbar">
         <div class="filter-capsules" id="filterCapsules" role="tablist" aria-label="服务快捷筛选">
           <button type="button" class="filter-capsule active" data-list-filter="all">全部</button>
@@ -359,7 +378,7 @@
 
         <section class="settings-panel hidden" data-settings-panel="env" id="envModal">
           <div class="env-panel-head">
-            <span class="log-meta mono" id="envMetaText">正在扫描本机 JDK / Maven / Node...</span>
+            <span class="log-meta mono" id="envMetaText">正在扫描本机 JDK / Maven / Node / Python / Go...</span>
             <button class="btn btn-xs btn-secondary" id="btnRefreshEnv">重新扫描</button>
           </div>
           <div class="env-modal-body">

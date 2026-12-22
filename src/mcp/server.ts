@@ -94,6 +94,23 @@ async function reportAgentCall(client: DaemonClient, entry: AgentCallInput): Pro
   if (!delivered) appendAgentCallToDisk(client.stateDirectory, entry);
 }
 
+async function reportAgentActivity(
+  client: DaemonClient,
+  entry: {
+    id: string;
+    timestamp: string;
+    tool: string;
+    client: string;
+    args: unknown;
+    status: "running" | "ok" | "error";
+    durationMs?: number;
+    resultSummary?: string;
+    error?: string;
+  }
+): Promise<void> {
+  await client.postIfReachable("/api/agent-activity", entry);
+}
+
 export function createSpringMcpServer(options: SpringMcpServerOptions): McpServer {
   const { client } = options;
   const defaultProjects = (options.defaultProjects ?? []).map((p) => path.resolve(p));
@@ -120,7 +137,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.5.1",
+    version: "0.6.0",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -147,12 +164,23 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
         const started = Date.now();
         const timestamp = new Date(started).toISOString();
         const rawArgs = callArgs.length > 0 && callArgs[0] && typeof callArgs[0] === "object" ? callArgs[0] : {};
+        const activityId =
+          "act-" + started.toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+        const sanitizedArgs = sanitizeForLog(rawArgs);
+        await reportAgentActivity(client, {
+          id: activityId,
+          timestamp,
+          tool: toolName,
+          client: resolveClientName(),
+          args: sanitizedArgs,
+          status: "running",
+        }).catch(() => undefined);
         const finish = (ok: boolean, summary: string, error?: string, stack?: string) => {
           const entry: AgentCallInput = {
             timestamp,
             tool: toolName,
             client: resolveClientName(),
-            args: sanitizeForLog(rawArgs),
+            args: sanitizedArgs,
             durationMs: Date.now() - started,
             ok,
             resultSummary: summary,
@@ -162,6 +190,19 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           const p = reportAgentCall(client, entry).catch(() => undefined);
           pendingAudits.add(p);
           void p.finally(() => pendingAudits.delete(p));
+          const pAct = reportAgentActivity(client, {
+            id: activityId,
+            timestamp,
+            tool: toolName,
+            client: resolveClientName(),
+            args: sanitizedArgs,
+            status: ok ? "ok" : "error",
+            durationMs: Date.now() - started,
+            resultSummary: summary,
+            error,
+          }).catch(() => undefined);
+          pendingAudits.add(pAct);
+          void pAct.finally(() => pendingAudits.delete(pAct));
         };
         try {
           const result = (await (handler as (...a: unknown[]) => Promise<ToolResultLike>)(...callArgs)) as ToolResultLike;
@@ -188,7 +229,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   // 1. list_services
   server.tool(
     "list_services",
-    "List local application services (Java/Spring Boot, frontend, and future language adapters) grouped by project. Every service carries projectName, projectRoot and a unique serviceId '<projectName>/<serviceName>' so identically named services in different projects are never confused. Optionally filter by project (projectName, alias, or project root path).",
+    "List local application services (Java/Spring Boot, frontend, Python, Go) grouped by project. Every service carries projectName, projectRoot and a unique serviceId '<projectName>/<serviceName>' so identically named services in different projects are never confused. Optionally filter by project (projectName, alias, or project root path).",
     {
       project: z
         .string()

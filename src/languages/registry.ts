@@ -8,6 +8,8 @@ import type {
 } from "./types.js";
 import { JavaLanguageAdapter } from "./adapters/javaAdapter.js";
 import { FrontendLanguageAdapter } from "./adapters/frontendAdapter.js";
+import { PythonLanguageAdapter } from "./adapters/pythonAdapter.js";
+import { GoLanguageAdapter } from "./adapters/goAdapter.js";
 
 export class LanguageAdapterRegistry {
   private readonly adapters = new Map<string, LanguageAdapter>();
@@ -105,7 +107,9 @@ export class LanguageAdapterRegistry {
 export function createDefaultLanguageRegistry(): LanguageAdapterRegistry {
   return new LanguageAdapterRegistry()
     .register(new JavaLanguageAdapter())
-    .register(new FrontendLanguageAdapter());
+    .register(new FrontendLanguageAdapter())
+    .register(new PythonLanguageAdapter())
+    .register(new GoLanguageAdapter());
 }
 
 export const defaultLanguageRegistry = createDefaultLanguageRegistry();
