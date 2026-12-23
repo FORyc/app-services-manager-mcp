@@ -14,7 +14,7 @@
 
 ## 功能列表
 
-> 当前版本：`v0.11.0`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
+> 当前版本：`v0.11.1`（更新日志见 [CHANGELOG.md](./CHANGELOG.md)，后续规划见 [TODO.md](./TODO.md)）。每次新增功能均会同步更新本清单。
 
 ### 1. 项目导入与多项目隔离
 - **自动扫描微服务**：支持 Maven 和 Gradle 多模块项目，自动识别 `@SpringBootApplication` 启动类、`application.yml` / `.properties` 配置及 `${VAR:default}` 占位符；同时扫描 Python（`pyproject.toml` / `requirements.txt` / `manage.py`）与 Go（`go.mod` / `cmd/*` / 根 `main.go`）。
@@ -52,7 +52,7 @@
 - **安装升级自动换新 Daemon**：桌面壳启动时以 HTTP `GET /api/health` 判定就绪（必须 200 且非 `shuttingDown`，不再只看 TCP 端口）。若端口可连但返回 503、版本与当前安装包不一致或无法解析，则 `POST /api/shutdown`，最多约 5 秒等待端口释放，仍不退出则按 `~/.app-services-manager-mcp/daemon.json`（及 `state.json`）中的 PID 兜底终止，再拉起当前安装包自带的 `dist/cli.js`，并轮询直到 `/api/health` 返回 200。系统日志事件 `tauri.daemon_upgraded` 记录 `fromVersion -> toVersion`。
 - **Windows 安装前停旧版**：NSIS `NSIS_HOOK_PREINSTALL` 在解包前优雅停止 47891 Daemon、按 `daemon.json` / `state.json` PID 结束进程树、关闭旧桌面壳（含早期 `spring-boot-mcp-desktop.exe`），并结束占用安装目录 `dist` / `_up_\_up_\dist` 的 `node.exe`；并对「应用和功能」中的 App Services Manager MCP / Spring Boot MCP 旧卸载项执行静默卸载；**绝不删除** `%USERPROFILE%\.app-services-manager-mcp` 用户数据。钩子不得把 NSIS `$OUTDIR` 改到 `$PLUGINSDIR`。桌面包将 Daemon 资源映射为 `dist/`（不再打进 `_up_/_up_/dist`），且不含 `cli.d.ts` 等声明文件。`tauri.conf.json` 固定 WiX `upgradeCode` 与 NSIS `installMode: currentUser`，避免重复条目。
 - **超低内存占用**：零框架原生前端（约 44 KB）；桌面端与 CLI 拉起 Daemon 时为 Node 增加 `--max-old-space-size=128`，目标空载/导入大项目后常驻 RSS < 100 MB。`asm-mcp daemon` 动态导入 Daemon，不加载 MCP SDK / zod；日志环按服务懒创建。
-- **原生菜单、托盘与四区骨架（v0.7.0）**：Tauri 原生菜单（文件 / 服务 / 启动组 / 查看 / 帮助）与系统托盘（macOS template 图标、Windows/Linux 浅色单色图标）。关闭窗口默认隐藏到托盘，菜单或托盘「退出」才真正退出。界面四区：48px Activity Bar、36px Status Bar、主工作区（服务 / 启动组 / 活动与日志）、整页设置。日志抽屉默认 180px；全部停止与移除项目为页面内两步确认。
+- **原生菜单、托盘与四区骨架（v0.7.0）**：Tauri 原生菜单（文件 / 服务 / 启动组 / 查看 / 帮助）与系统托盘（Windows 使用彩色应用图标，macOS 使用模板图标，Linux 使用浅色单色图标）。关闭主窗口或选择菜单、托盘中的「退出」都会退出桌面端并移除托盘图标。默认保留后台 Daemon 和运行中的服务；开启「关闭界面时停止服务」后，退出时会停止 Daemon 及其受管服务。界面四区：48px Activity Bar、36px Status Bar、主工作区（服务 / 启动组 / 活动与日志）、整页设置。日志抽屉默认 180px；全部停止与移除项目为页面内两步确认。
 - **内存透明展示**：36px 状态条「内存」项显示 Daemon RSS，hover 与副标题补充实际 `heapUsedMB`。
 - **可视化操作**：支持系统原生文件夹选择器导入项目、按项目折叠分组展示服务、实时状态统计与内存监控。
 - **v0.4.0 界面瘦身**：侧栏 224px；设置 5 Tab（外观与皮肤 / 插件管理 / 运行环境 / 版本与更新 / 关闭行为）；顶栏 44px + MCP 接入；36px 状态条；筛选胶囊「全部 / 运行中 / 失败 / 后端 / 前端」；服务行 52–58px，环境告警与队列徽标必显；右侧 380px 详情抽屉；日志抽屉可拖高，支持最多 5 个服务日志 Tab。

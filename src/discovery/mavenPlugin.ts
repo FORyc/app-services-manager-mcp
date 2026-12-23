@@ -40,7 +40,7 @@ async function readIfExists(filePath: string): Promise<string | undefined> {
   }
 }
 
-function resolveParentPomPath(currentDir: string, relativePath: string): string {
+export function resolvePomPath(currentDir: string, relativePath: string): string {
   const resolved = path.resolve(currentDir, relativePath);
   if (resolved.toLowerCase().endsWith(".xml")) return resolved;
   return path.join(resolved, "pom.xml");
@@ -75,7 +75,7 @@ export async function moduleOrParentHasSpringBootMavenPlugin(
 
     const rel = xml ? parseMavenParentRelativePath(xml) : undefined;
     if (rel) {
-      const parentPom = resolveParentPomPath(currentDir, rel);
+      const parentPom = resolvePomPath(currentDir, rel);
       const parentKey = path.resolve(parentPom);
       if (!visited.has(parentKey)) {
         const parentXml = await readIfExists(parentPom);

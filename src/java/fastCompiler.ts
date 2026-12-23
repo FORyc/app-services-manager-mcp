@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawnManagedProcess, killProcessTree } from "../runtime/processTree.js";
 import type { EnvManager } from "../runtime/envManager.js";
 import { sanitizeRuntimeClasspath, splitClasspath } from "./directJavaLaunch.js";
+import { preferReactorClasses } from "./mavenReactorClasspath.js";
 import type {
   CompiledClassInfo,
   CompileServiceOptions,
@@ -741,7 +742,8 @@ export class FastCompiler {
     const joined = cache.classpath
       ? `${classesDir}${path.delimiter}${cache.classpath}`
       : classesDir;
-    return sanitizeRuntimeClasspath(splitClasspath(joined)).entries.join(path.delimiter);
+    const { entries } = sanitizeRuntimeClasspath(splitClasspath(joined));
+    return (await preferReactorClasses(entries, service.projectRoot, moduleDir, options?.mavenLocalRepo)).join(path.delimiter);
   }
 
   /** Drop on-disk Maven classpath cache entries belonging to a project (used on unregister). */
