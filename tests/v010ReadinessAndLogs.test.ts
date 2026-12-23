@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { DaemonServer } from "../src/daemon/server.js";
-import { probeRuntime } from "../src/runtime/serviceManager.js";
+import { probeRuntime, ServiceManager } from "../src/runtime/serviceManager.js";
 import * as ports from "../src/runtime/portOccupant.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { RingLogBuffer } from "../src/runtime/logBuffer.js";
@@ -100,25 +100,26 @@ it("就绪探测区分未监听、归属未知、外部占用、端口监听与�
 
 it("启动组在限时内公开等待进度，到期返回失败并保留中间件告警", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "asm-group-wait-"));
-  const daemon = new DaemonServer({ stateDir: root, port: 0, initialProjects: [root], writeStateFile: false });
+  const onStatusChange = vi.fn();
+  const manager = new ServiceManager([root], { stateDir: root, callbacks: { onStatusChange } });
   try {
     await writeFile(path.join(root, ".app-services-mcp.yaml"), [
       "services:", "  sleeper:", "    modulePath: .", "    port: 1",
       "    command: " + JSON.stringify([process.execPath, "-e", "setInterval(() => {}, 1000)"]),
     ].join("\n"));
-    await daemon.start();
-    const group = await daemon.manager.saveLaunchGroup({ name: "等待", projectRoot: root,
+
+    const group = await manager.saveLaunchGroup({ name: "等待", projectRoot: root,
       members: [{ serviceName: "sleeper" }], readyTimeoutSec: 1 });
     const warning = { type: "redis" as const, name: "redis", host: "127.0.0.1", port: 6379, sourceFile: "application.yml" };
-    vi.spyOn(daemon.manager, "collectMiddlewareWarnings").mockResolvedValue([warning]);
-    const pending = daemon.manager.startLaunchGroup(group.id);
-    await vi.waitFor(async () => {
-      const [info] = await daemon.manager.listServices(root);
-      expect(info).toMatchObject({ waitingForService: "sleeper", waitTimeoutSec: 1, waitElapsedSec: expect.any(Number) });
-    }, { timeout: 5000 });
+    vi.spyOn(manager, "collectMiddlewareWarnings").mockResolvedValue([warning]);
+    const pending = manager.startLaunchGroup(group.id);
     expect(await pending).toMatchObject({ started: [], failed: [{ serviceName: "sleeper", reason: "等待就绪超时" }], middlewareWarnings: [warning] });
+    expect(onStatusChange).toHaveBeenCalledWith(expect.objectContaining({
+      waitingForService: "sleeper", waitTimeoutSec: 1, waitElapsedSec: expect.any(Number),
+    }));
+    expect((await manager.listServices(root))[0].waitingForService).toBeUndefined();
   } finally {
-    await daemon.stop();
+    await manager.shutdownAll();
     await rm(root, { recursive: true, force: true });
   }
 });

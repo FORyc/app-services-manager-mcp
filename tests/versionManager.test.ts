@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +33,10 @@ describe("Software Version & Update Management", () => {
     const script = "console.log('ready');setInterval(()=>{},1000)";
     await fs.writeFile(bin, script);
     const other = await makeTempDir("asm other ");
-    const child = spawn(process.execPath, ["--max-old-space-size=64", bin, path.join(other, "dist", "cli.js")], {
+    const alias = execFileSync("powershell.exe", ["-NoProfile", "-Command",
+      "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:ASM_TEST_INSTALL_DIR).ShortPath"],
+      { windowsHide: true, encoding: "utf8", env: { ...process.env, ASM_TEST_INSTALL_DIR: dir } }).trim();
+    const child = spawn(process.execPath, ["--max-old-space-size=64", path.join(alias, "dist", "cli.js"), path.join(other, "dist", "cli.js")], {
       windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
     });
     const closed = once(child, "close");
