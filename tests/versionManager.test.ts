@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +26,32 @@ afterEach(async () => {
 });
 
 describe("Software Version & Update Management", () => {
+  it.runIf(process.platform === "win32")("安装前按目标 CLI 检查占用，不终止进程或改写文件", async () => {
+    const dir = await makeTempDir("asm install ");
+    const bin = path.join(dir, "dist", "cli.js");
+    await fs.mkdir(path.dirname(bin));
+    const script = "console.log('ready');setInterval(()=>{},1000)";
+    await fs.writeFile(bin, script);
+    const other = await makeTempDir("asm other ");
+    const child = spawn(process.execPath, ["--max-old-space-size=64", bin, path.join(other, "dist", "cli.js")], {
+      windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const closed = once(child, "close");
+    try {
+      await once(child.stdout, "data");
+      const check = (dir: string) => spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive",
+        "-ExecutionPolicy", "Bypass", "-File", path.join(repoRoot, "desktop/src-tauri/windows/preinstall.ps1"),
+        "-InstallDir", dir], { windowsHide: true, timeout: 15000 }).status;
+      expect(check(other)).toBe(0);
+      expect(check(dir)).toBe(2);
+      expect(child.exitCode).toBeNull();
+      expect(await fs.readFile(bin, "utf8")).toBe(script);
+    } finally {
+      child.kill();
+      await closed;
+    }
+  }, 35000);
+
   it("compares SemVer versions including prereleases accurately", () => {
     expect(compareSemver("0.3.0", "0.2.0")).toBeGreaterThan(0);
     expect(compareSemver("0.2.0", "0.3.0")).toBeLessThan(0);
@@ -227,15 +255,11 @@ describe("Software Version & Update Management", () => {
       path.join(repoRoot, "desktop/src-tauri/windows/preinstall.ps1"),
       "utf8"
     );
-    expect(preinstall).toContain("/api/shutdown");
-    expect(preinstall).toContain("47891");
-    expect(preinstall).toContain("daemon.json");
     expect(preinstall).toContain("Win32_Process");
-    expect(preinstall).toContain("node.exe");
+    expect(preinstall).toContain("$InstallDir");
     expect(preinstall).toContain("dist\\cli.js");
-    expect(preinstall).toContain("taskkill /F /PID");
-    expect(preinstall).toContain("app-services-manager-mcp-desktop");
-    expect(preinstall).not.toMatch(/Remove-Item.*\.app-services-manager-mcp/);
+    expect(hooks).toContain('StrCmp $0 "0" preinstall_done');
+    expect(hooks + preinstall).not.toMatch(/UninstallString|taskkill|Stop-Process|\/api\/shutdown|Remove-Item|cmd \/c/i);
 
     // Verify PNG & ICO desktop icons exist with valid magic bytes
     const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
