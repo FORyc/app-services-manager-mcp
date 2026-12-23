@@ -9,11 +9,13 @@ const state = {
   activeLogTab: "live", // "live" | "errors" | "system" | "agent"
   logAutoScroll: true,
   logEventSource: null,
+  logRefreshTimer: null,
   logTimer: null,
   versionInfo: null,
   browseParent: null,
   browseCurrent: null,
   busyKeys: new Set(),
+  checkedServices: new Set(),
   collapsedProjects: new Set(),
   queue: null,
   statusFilter: "",
@@ -500,6 +502,10 @@ function serviceKey(svc) {
   return svc.projectRoot + "::" + svc.name;
 }
 
+function selectionId(svc) {
+  return svc.targetId || JSON.stringify([svc.projectRoot, svc.name]);
+}
+
 function findServiceByKey(key) {
   return state.services.find((s) => serviceKey(s) === key) || null;
 }
@@ -655,6 +661,7 @@ function renderServiceCard(svc) {
       const active = state.selectedServiceKey === key ? " active" : "";
       return `
         <div class="service-card service-row${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
+          ${state.selectedLaunchGroupId ? "" : `<input type="checkbox" data-check-service="${escapeHtml(selectionId(svc))}" aria-label="选择 ${escapeHtml(projectLabel(svc.projectRoot) + " / " + svc.name)}" ${state.checkedServices.has(selectionId(svc)) ? "checked" : ""}>`}
           <div class="service-top">
             <div class="service-id">
               <span class="status-pill status-${svc.status} readiness-${escapeHtml(svc.readinessState)}" title="${escapeHtml([svc.readinessDetail,svc.readinessCheckedAt].filter(Boolean).join(" · "))}">
@@ -1011,6 +1018,10 @@ function renderServices() {
     );
   });
 
+  const visibleServices = state.selectedLaunchGroupId ? [] : filtered.filter(s =>
+    (!state.selectedProject || s.projectRoot === state.selectedProject) && !state.collapsedProjects.has(s.projectRoot));
+  updateSelectionBar(visibleServices);
+
   document.getElementById("serviceCountBadge").textContent = String(filtered.length);
 
   if (state.projects.length === 0) {
@@ -1070,6 +1081,92 @@ function renderServices() {
   }
 
   container.innerHTML = visible.map((g) => renderProjectGroup(g.project, g.svcs)).join("");
+}
+
+let selectionScope;
+let selectableServices = [];
+
+function updateSelectionBar(services) {
+  if (selectionScope !== state.selectedProject) state.checkedServices.clear();
+  selectionScope = state.selectedProject;
+  selectableServices = services;
+  const keys = new Set(services.map(selectionId));
+  for (const key of state.checkedServices) if (!keys.has(key)) state.checkedServices.delete(key);
+  const count = state.checkedServices.size;
+  const bar = document.getElementById("selectionBar");
+  bar.hidden = !keys.size;
+  const all = document.getElementById("selectVisibleServices");
+  all.checked = count > 0 && count === keys.size;
+  all.indeterminate = count > 0 && count < keys.size;
+  document.getElementById("selectionCount").textContent = "已选 " + count + " 项";
+  for (const btn of bar.querySelectorAll("button")) btn.disabled = !count;
+}
+
+document.getElementById("servicesContainer").addEventListener("change", event => {
+  const key = event.target.dataset.checkService;
+  if (!key) return;
+  if (event.target.checked) state.checkedServices.add(key);
+  else state.checkedServices.delete(key);
+  updateSelectionBar(selectableServices);
+});
+
+document.getElementById("selectVisibleServices").addEventListener("change", event => {
+  state.checkedServices = new Set(event.target.checked ? selectableServices.map(selectionId) : []);
+  renderServices();
+});
+
+async function postServiceAction(action, projectRoot, serviceName, profile, debug) {
+  return api("/services/" + action, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ projectRoot, serviceName, profile, debug }),
+  });
+}
+
+document.getElementById("selectionBar").addEventListener("click", event => {
+  const action = event.target.closest("[data-selection]")?.dataset.selection;
+  if (action) void handleCheckedServices(action);
+});
+
+async function handleCheckedServices(action) {
+  if (state.activityView !== "services" || selectionScope !== state.selectedProject || state.selectedLaunchGroupId) return;
+  if (action === "clear") {
+    state.checkedServices.clear();
+    renderServices();
+    return;
+  }
+  const selected = selectableServices.filter(s => state.checkedServices.has(selectionId(s)));
+  const targets = selected.filter(s => !state.busyKeys.has(serviceKey(s)) &&
+    !s.ownershipSuspect && s.readinessState !== "ownership_suspect" &&
+    (action === "start" ? ["failed", "stopped"].includes(s.status) : s.status === "running"));
+  if (!targets.length) return showToast("当前状态不可执行，已跳过 " + selected.length + " 项");
+  if (action !== "start") {
+    const confirmKey = JSON.stringify([action, targets.map(selectionId)]);
+    if (state.pendingTwoStep !== confirmKey) {
+      state.pendingTwoStep = confirmKey;
+      setTimeout(() => { if (state.pendingTwoStep === confirmKey) state.pendingTwoStep = null; }, 3000);
+      return showToast("请再次点击确认" + (action === "stop" ? "停止 " : "重启 ") + targets.length + " 项", 3000);
+    }
+    state.pendingTwoStep = null;
+  }
+  for (const svc of targets) state.busyKeys.add(serviceKey(svc));
+  const results = await Promise.allSettled(targets.map(s => {
+    const profile = document.querySelector(`[data-profile-for="${CSS.escape(serviceKey(s))}"]`)?.value || undefined;
+    return postServiceAction(action, s.projectRoot, s.name, action === "stop" ? undefined : profile);
+  }));
+  let completed = 0, reused = 0;
+  const failures = [];
+  results.forEach((result, i) => {
+    const svc = targets[i];
+    state.busyKeys.delete(serviceKey(svc));
+    const value = result.status === "fulfilled" ? result.value : {};
+    if (value.deduplicated && value.state !== "finished") reused++;
+    else if (action === "stop" ? value.stopped : value.ready) completed++;
+    else failures.push(projectLabel(svc.projectRoot) + " / " + svc.name + " " + (value.message || result.reason?.message || "未完成"));
+  });
+  showToast(`完成 ${completed}，复用在途 ${reused}，跳过 ${selected.length - targets.length}，失败或未就绪 ${failures.length}` +
+    (failures.length ? " · " + failures[0] : ""), 5500);
+  await refreshAll();
 }
 
 function findCyclePath(members) {
@@ -1341,16 +1438,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
   try {
     if (action === "start" || action === "debug") {
       showToast(`正在启动 ${serviceName}...`);
-      const res = await api("/services/start", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          projectRoot,
-          serviceName,
-          profile,
-          debug: action === "debug",
-        }),
-      });
+      const res = await postServiceAction("start", projectRoot, serviceName, profile, action === "debug");
       if (res.middlewareWarnings && res.middlewareWarnings.length) {
         showMiddlewareWarningToast(serviceName, res.middlewareWarnings, projectRoot);
       } else {
@@ -1364,11 +1452,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
       } else if (!res.ready) openLogDrawer(projectRoot, serviceName);
     } else if (action === "restart") {
       showToast(`正在重启 ${serviceName}...`);
-      const res = await api("/services/restart", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ projectRoot, serviceName, profile }),
-      });
+      const res = await postServiceAction("restart", projectRoot, serviceName, profile);
       if (res.middlewareWarnings && res.middlewareWarnings.length) {
         showMiddlewareWarningToast(serviceName, res.middlewareWarnings, projectRoot);
       } else {
@@ -1409,11 +1493,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
       });
       showToast(res.message || "已断开 Arthas Debug", 3000);
     } else if (action === "stop") {
-      const res = await api("/services/stop", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ projectRoot, serviceName }),
-      });
+      const res = await postServiceAction("stop", projectRoot, serviceName);
       showToast(res.message || "已停止");
     }
   } catch (e) {
@@ -1647,6 +1727,8 @@ function setLogTab(tab) {
 }
 
 function closeLogStream() {
+  clearTimeout(state.logRefreshTimer);
+  state.logRefreshTimer = null;
   if (state.logEventSource) {
     state.logEventSource.close();
     state.logEventSource = null;
@@ -1666,8 +1748,12 @@ function connectLogStream(projectRoot, serviceName) {
     if (dot) dot.className = "dot dot-idle";
   };
   es.addEventListener("log_line", () => {
-    if (state.activeLogTab === "live") void fetchLogs();
-    void fetchLogErrors();
+    if (state.logRefreshTimer || state.logEventSource !== es) return;
+    state.logRefreshTimer = setTimeout(() => {
+      state.logRefreshTimer = null;
+      if (state.activeLogTab === "live" && !operationView) void fetchLogs();
+      void fetchLogErrors();
+    }, 150);
   });
   state.logEventSource = es;
 }
@@ -1684,6 +1770,8 @@ function openLogDrawer(projectRoot, serviceName, initialTab = "live") {
 }
 
 function closeLogDrawer() {
+  closeSysLogsModal();
+  clearTimeout(sysState.refreshTimer);
   resetOperationView();
   state.activeLogService = null;
   state.activeLogServiceKey = null;
@@ -1696,7 +1784,8 @@ function closeLogDrawer() {
 
 async function fetchLogs() {
   if (!state.activeLogService) return;
-  const { projectRoot, serviceName } = state.activeLogService;
+  const target = state.activeLogService;
+  const { projectRoot, serviceName } = target;
   const level = document.getElementById("logLevelFilter").value;
   const keyword = document.getElementById("logKeywordFilter").value.trim();
   const startupOnly = document.getElementById("logStartupOnly").checked;
@@ -1708,6 +1797,7 @@ async function fetchLogs() {
 
   try {
     const res = await api("/services/logs?" + qs.toString());
+    if (state.activeLogService !== target) return;
     document.getElementById("logMeta").textContent =
       `共缓冲 ${res.totalBuffered} 行 · 匹配 ${res.matchedCount} 行`;
     const diskBadge = document.getElementById("logDiskSize");
@@ -1733,16 +1823,19 @@ async function fetchLogs() {
       body.scrollTop = body.scrollHeight;
     }
   } catch (e) {
+    if (state.activeLogService !== target) return;
     document.getElementById("logBody").textContent = "日志加载失败: " + e.message;
   }
 }
 
 async function fetchLogErrors() {
   if (!state.activeLogService) return;
-  const { projectRoot, serviceName } = state.activeLogService;
+  const target = state.activeLogService;
+  const { projectRoot, serviceName } = target;
   const qs = new URLSearchParams({ projectRoot, serviceName });
   try {
     const res = await api("/api/logs/errors?" + qs.toString());
+    if (state.activeLogService !== target) return;
     const badge = document.getElementById("logErrorCountBadge");
     if (res.totalErrors > 0) {
       badge.textContent = String(res.totalErrors);
@@ -1774,6 +1867,7 @@ async function fetchLogErrors() {
       )
       .join("");
   } catch (e) {
+    if (state.activeLogService !== target) return;
     document.getElementById("errorGroupsBody").textContent = "异常分析加载失败: " + e.message;
   }
 }
@@ -2228,6 +2322,7 @@ document.getElementById("btnCopyMcp").addEventListener("click", async () => {
 });
 
 document.getElementById("projectNav").addEventListener("click", async (e) => {
+  if (e.target.closest("[data-check-service]")) return;
   const rescanBtn = e.target.closest("[data-rescan]");
   if (rescanBtn) {
     e.stopPropagation();
@@ -2322,6 +2417,7 @@ if (btnToggleLaunchGroups) {
 }
 
 document.getElementById("servicesContainer").addEventListener("click", async (e) => {
+  if (e.target.closest("[data-check-service]")) return;
   const rescanBtn = e.target.closest("[data-rescan]");
   if (rescanBtn) {
     e.stopPropagation();
@@ -5464,21 +5560,16 @@ function handleNativeMenu(action) {
     case "view-logs":
       setActivityView("logs");
       break;
-    case "start-selected": {
-      const svc = state.services.find((s) => s.projectRoot + "::" + s.name === state.selectedServiceKey);
-      if (svc) void handleServiceAction("start", svc.projectRoot, svc.name);
-      else showToast("请先选择一个服务");
-      break;
-    }
-    case "stop-selected": {
-      const svc = state.services.find((s) => s.projectRoot + "::" + s.name === state.selectedServiceKey);
-      if (svc) void handleServiceAction("stop", svc.projectRoot, svc.name);
-      else showToast("请先选择一个服务");
-      break;
-    }
+    case "start-selected":
+    case "stop-selected":
     case "restart-selected": {
-      const svc = state.services.find((s) => s.projectRoot + "::" + s.name === state.selectedServiceKey);
-      if (svc) void handleServiceAction("restart", svc.projectRoot, svc.name);
+      const serviceAction = action.split("-")[0];
+      if (state.checkedServices.size) {
+        void handleCheckedServices(serviceAction);
+        break;
+      }
+      const svc = findServiceByKey(state.selectedServiceKey);
+      if (svc) void handleServiceAction(serviceAction, svc.projectRoot, svc.name);
       else showToast("请先选择一个服务");
       break;
     }
@@ -5570,7 +5661,8 @@ function showTitleMenu(button, group) {
         item.append(key);
       }
       if (["install","build","rescan"].includes(action)) item.disabled = !state.selectedProject;
-      if (action.endsWith("-selected") || action === "incremental") item.disabled = !state.selectedServiceKey;
+      if (action.endsWith("-selected")) item.disabled = !state.selectedServiceKey && !state.checkedServices.size;
+      if (action === "incremental") item.disabled = !state.selectedServiceKey;
       if (["group-start","group-stop"].includes(action)) item.disabled = !state.selectedLaunchGroupId;
       if (["quit","log-dir"].includes(action)) item.disabled = !desktopWindow;
       item.onclick = () => { closeTitleMenu(); handleNativeMenu(action); };
