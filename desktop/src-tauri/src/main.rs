@@ -139,8 +139,6 @@ impl BootstrapStatus {
 static BOOTSTRAP: Mutex<Option<BootstrapStatus>> = Mutex::new(None);
 static RESOURCE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static BOOTSTRAP_BUSY: AtomicBool = AtomicBool::new(false);
-static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
-static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 fn current_bootstrap(port: u16) -> BootstrapStatus {
     BOOTSTRAP
@@ -1353,7 +1351,9 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
 fn load_tray_icon() -> Option<Image<'static>> {
     #[cfg(target_os = "macos")]
     let bytes: &[u8] = include_bytes!("../icons/tray/tray-template-32.png");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let bytes: &[u8] = include_bytes!("../icons/32x32.png");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let bytes: &[u8] = include_bytes!("../icons/tray/tray-light-32.png");
     Image::from_bytes(bytes).ok()
 }
@@ -1383,7 +1383,6 @@ fn quit_app(app: AppHandle) {
 }
 
 fn request_quit(app: &AppHandle, port: u16) {
-    ALLOW_EXIT.store(true, Ordering::SeqCst);
     handle_ui_close(port);
     app.exit(0);
 }
@@ -1572,11 +1571,8 @@ fn main() {
                     {
                         tray = tray.icon_as_template(true);
                     }
-                    match tray.build(app) {
-                        Ok(_) => TRAY_AVAILABLE.store(true, Ordering::SeqCst),
-                        Err(err) => {
-                            tauri_log("WARN", "tauri.tray_build_failed", &format!("{}", err), None);
-                        }
+                    if let Err(err) = tray.build(app) {
+                        tauri_log("WARN", "tauri.tray_build_failed", &format!("{}", err), None);
                     }
                 }
             }
@@ -1594,9 +1590,9 @@ fn main() {
         })
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if !ALLOW_EXIT.load(Ordering::SeqCst) && TRAY_AVAILABLE.load(Ordering::SeqCst) {
+                if window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
+                    request_quit(window.app_handle(), port);
                 }
             }
         })

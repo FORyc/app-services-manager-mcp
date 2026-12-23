@@ -87,6 +87,7 @@ jobs:
         run: npx tauri build --target ${{ matrix.target }} --bundles deb,rpm
 
       - name: Build Tauri v2 Linux AppImage
+        id: appimage
         if: matrix.linux
         working-directory: desktop
         continue-on-error: true
@@ -112,28 +113,34 @@ jobs:
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
-            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            ${{ steps.appimage.outcome == 'success' && format('desktop/src-tauri/target/{0}/release/bundle/appimage/*.AppImage', matrix.target) || '' }}
             desktop/src-tauri/target/${{ matrix.target }}/release/app-services-manager-mcp-desktop
           if-no-files-found: warn
 
   publish-release:
     needs: build-desktop
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all desktop artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: app-services-manager-mcp-*
           path: release-artifacts
 
+      - name: 收集可发布的安装包
+        id: installers
+        run: |
+          mkdir -p release-artifacts
+          {
+            echo 'files<<EOF'
+            find release-artifacts -regextype posix-extended -type f -size +0c -regex '.*\.(dmg|exe|msi|deb|rpm|AppImage)'
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Create / Update GitHub Release
+        if: steps.installers.outputs.files != ''
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            release-artifacts/**/*.dmg
-            release-artifacts/**/*.exe
-            release-artifacts/**/*.msi
-            release-artifacts/**/*.deb
-            release-artifacts/**/*.rpm
-            release-artifacts/**/*.AppImage
+          files: ${{ steps.installers.outputs.files }}

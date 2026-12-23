@@ -23,6 +23,7 @@ import {
   writeManifestClasspathJar,
 } from "../src/java/directJavaLaunch.js";
 import { FastCompiler } from "../src/java/fastCompiler.js";
+import * as directLaunch from "../src/java/directJavaLaunch.js";
 import {
   isMainClassCompiled,
   mainClassToClassFile,
@@ -141,6 +142,7 @@ process.on("SIGINT", () => srv.close(() => process.exit(0)));
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (managers.length > 0) {
     await managers.pop()!.shutdownAll();
   }
@@ -348,6 +350,61 @@ describe("direct java launch helpers", () => {
 });
 
 describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
+  it("冷缓存和已有缓存均优先使用同一 reactor 中坐标匹配的编译输出", async () => {
+    const root = await makeTempDir("asm-reactor-");
+    const stateDir = await makeTempDir("asm-reactor-state-");
+    const repo = await makeTempDir("asm-custom-repo-");
+    const parent = "<parent><groupId>org.demo</groupId><artifactId>root</artifactId><version>${revision}</version></parent>";
+    await writeFixture(root, "pom.xml", `<project><groupId>org.demo</groupId><artifactId>root</artifactId>
+      <packaging>pom</packaging><version>\${revision}</version><properties><revision>1-SNAPSHOT</revision></properties>
+      <modules><module>app</module><module>domain</module><module>.</module>
+        <module>${path.join(root, "unlisted")}</module><module>outside</module></modules></project>`);
+    await writeFixture(root, "app/pom.xml", `<project>${parent}<artifactId>app</artifactId></project>`);
+    await writeFixture(root, "domain/pom.xml", `<project>${parent}<artifactId>api</artifactId></project>`);
+    await writeFixture(root, "domain/target/classes/DiscountChange.class", "fixture");
+    await writeFixture(root, "unlisted/pom.xml", `<project>${parent}<artifactId>external</artifactId></project>`);
+    await writeFixture(root, "unlisted/target/classes/Unused.class", "fixture");
+    const outside = await makeTempDir("asm-outside-reactor-");
+    await writeFixture(outside, "pom.xml", "<project><groupId>org.demo</groupId><artifactId>outside</artifactId><version>1</version></project>");
+    await writeFixture(outside, "target/classes/Outside.class", "fixture");
+    await fs.symlink(outside, path.join(root, "outside"), "junction");
+    const jar = path.join(repo, "org/demo/api/1-SNAPSHOT/api-1-SNAPSHOT.jar");
+    const others = [
+      path.join(repo, "org/demo/outside/1/outside-1.jar"),
+      path.join(repo, "net/org/demo/api/1-SNAPSHOT/api-1-SNAPSHOT.jar"),
+      path.join(repo, "org/demo/api/2/api-2.jar"),
+      jar.replace(".jar", "-native.jar"),
+      path.join(repo, "org/demo/external/1-SNAPSHOT/external-1-SNAPSHOT.jar"),
+    ];
+    const runner = vi.fn(async (_cmd: string, args: string[]) => {
+      const flag = "-Dmdep.outputFile=";
+      const out = args.find(arg => arg.startsWith(flag))!.slice(flag.length);
+      await fs.writeFile(out, [jar, ...others].join(path.delimiter));
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    const compiler = new FastCompiler({ stateDir, commandRunner: runner });
+    const service: DiscoveredService = {
+      name: "app",
+      kind: "spring-boot",
+      projectRoot: root,
+      modulePath: "app",
+      moduleDir: path.join(root, "app"),
+      buildTool: "maven",
+      profiles: [],
+      port: 8080,
+      actuatorBasePath: "/actuator",
+    };
+    const resolve = async () => splitClasspath(await compiler.resolveMavenRuntimeClasspath(service, { mavenLocalRepo: repo }));
+    const original = [jar, ...others].sort();
+    const classes = path.join(root, "domain/target/classes");
+    const expected = [path.join(root, "app/target/classes"), ...original.map(entry => entry === jar ? classes : entry)];
+    expect(await resolve()).toEqual(expected);
+    expect(await resolve()).toEqual(expected);
+    await fs.rename(classes, classes + "-saved");
+    expect(await resolve()).toEqual([expected[0], ...original]);
+    expect(runner).toHaveBeenCalledTimes(1);
+  });
+
   it("reuses classpath cache and prepends target/classes, honoring settings fingerprint", async () => {
     const stateDir = await makeTempDir("asm-cp-state-");
     const projectDir = await makeTempDir("asm-cp-proj-");
@@ -516,13 +573,15 @@ describe("ServiceManager launch switching", () => {
     const pid = Number(await fs.readFile(path.join(root, "child.pid"), "utf8"));
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
   });
-  it("launches with java -cp / Manifest when plugin is missing and IDEA provides mainClass", async () => {
+  it.each(["普通", "Manifest"])("使用%s classpath 启动 IDEA 主类并加载工作区依赖", async (mode) => {
+    if (mode === "普通") vi.spyOn(directLaunch, "shouldUseManifestClasspath").mockReturnValue(false);
     const rootDir = await makeTempDir("asm-java-cp-");
     const stateDir = await makeTempDir("asm-java-cp-state-");
     const port = await getFreePort();
     await writeFakeJre(rootDir, port);
 
-    const parentPom = `<project><artifactId>mall-parent</artifactId><modules><module>order-service</module></modules></project>`;
+    const parentPom = `<project><groupId>g</groupId><artifactId>mall-parent</artifactId><version>1</version>
+      <modules><module>order-service</module><module>domain</module></modules></project>`;
     const modulePom = `<project>
   <parent><groupId>g</groupId><artifactId>mall-parent</artifactId><version>1</version></parent>
   <artifactId>order-service</artifactId>
@@ -565,12 +624,16 @@ server:
     );
 
     const moduleDir = path.join(rootDir, "order-service");
+    await writeFixture(rootDir, "domain/pom.xml", "<project><groupId>g</groupId><artifactId>api</artifactId><version>1</version></project>");
+    await writeFixture(rootDir, "domain/target/classes/DiscountChange.class", "fixture");
+    const repoJar = path.join(rootDir, "repository/g/api/1/api-1.jar");
+    await writeFixture(rootDir, "repository/g/api/1/api-1.pom", "<project><groupId>g</groupId><artifactId>api</artifactId><version>1</version></project>");
     const depJar = path.join(rootDir, "lib", "dep.jar");
     await writeFixture(rootDir, "lib/dep.jar", "dep");
     const classFile = mainClassToClassFile(moduleDir, "com.example.order.OrderApplication");
     await fs.mkdir(path.dirname(classFile), { recursive: true });
     await fs.writeFile(classFile, "dummy-class");
-    await seedClasspathCache(stateDir, moduleDir, modulePom, depJar);
+    await seedClasspathCache(stateDir, moduleDir, modulePom, [repoJar, depJar].join(path.delimiter));
 
     const manager = new ServiceManager([rootDir], { stateDir });
     managers.push(manager);
@@ -599,11 +662,17 @@ server:
     const cpIdx = argv.indexOf("-cp");
     expect(cpIdx).toBeGreaterThanOrEqual(0);
     const cpArg = argv[cpIdx + 1];
+    if (mode === "普通") {
+      expect(splitClasspath(cpArg)).toEqual([path.join(moduleDir, "target/classes"), path.join(rootDir, "domain/target/classes"), depJar]);
+      return;
+    }
     expect(cpArg.endsWith(".jar")).toBe(true);
     const jarBytes = await fs.readFile(cpArg);
     const jarText = jarBytes.toString("utf8");
     expect(jarText).toContain("Class-Path:");
     expect(jarText).toContain("dep.jar");
+    expect(jarText.replace(/\r\n /g, "")).toContain("/domain/target/classes/");
+    expect(jarText).not.toContain("api-1.jar");
   });
 
   it("keeps mvn spring-boot:run when the plugin is declared in a parent POM", async () => {

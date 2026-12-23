@@ -291,14 +291,22 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
     const splash = await fs.readFile(path.join(repoRoot, "desktop/splash/index.html"), "utf8");
     const appJs = await fs.readFile(path.join(repoRoot, "src/ui/public/app.js"), "utf8");
     expect(rust).toContain("/?shell=tauri");
-    expect(rust).toContain("tray-template-32.png");
-    expect(rust).toContain("tray-light-32.png");
+    for (const [platform, asset] of [
+      ['target_os = "macos"', "tray/tray-template-32.png"],
+      ['target_os = "windows"', "32x32.png"],
+      ['not(any(target_os = "macos", target_os = "windows"))', "tray/tray-light-32.png"],
+    ]) {
+      expect(rust.replace(/\s+/g, " ")).toContain(
+        `#[cfg(${platform})] let bytes: &[u8] = include_bytes!("../icons/${asset}");`
+      );
+    }
     expect(rust).toContain("CmdOrCtrl+O");
     expect([...rust.matchAll(/CmdOrCtrl\+,/g)]).toHaveLength(1);
     expect(rust).toContain('MenuItemBuilder::with_id("settings", "设置")');
     expect(rust).toContain('MenuItemBuilder::with_id("view-settings", "设置")');
     expect(rust).toContain("TrayIconBuilder");
-    expect(rust).toContain("TRAY_AVAILABLE");
+    expect(rust).toContain("request_quit(window.app_handle(), port)");
+    expect(rust).not.toContain("window.hide()");
     expect(rust).toContain("window.handleNativeMenu");
     expect(rust).toContain(".eval(");
     expect(rust).not.toContain("asm-menu");
