@@ -569,12 +569,12 @@ document.addEventListener("click", event => {
   }
   void queueTitleBuild(btn.dataset.build, btn.dataset.projectRoot || svc?.projectRoot || state.selectedProject, svc).catch(e=>showToast(e.message));
 },true);
-function warnAndQueueBadges(svc) {
+function warnAndQueueBadges(svc, compactBuild = false) {
   const warnBadges = (svc.envWarnings || []).filter(w => !(svc.missingDependencies && w === "缺少 node_modules"))
     .map((w) => `<span class="badge badge-warn badge-must" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
     .join("");
   const qt = findQueueTaskForService(svc.projectRoot, svc.name);
-  const queueBadge = qt
+  const queueBadge = qt && !compactBuild
     ? `<span class="badge badge-queue badge-must">${qt.progress ? progressLabel(qt.progress) : qt.status === "running" ? "执行中" : "排队中"} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`
     : "";
   const ovBadge = svc.hasOverride
@@ -594,10 +594,10 @@ function warnAndQueueBadges(svc) {
         ? `<span class="badge badge-mw-miss" title="${escapeHtml(mwMiss.map((m) => mwLabel(m) + " :" + m.port).join("\n"))}">缺 ${mwMiss.length} 项依赖</span>`
         : "";
   const portBusy =
-    svc.status === "external_running" || svc.portOccupant
+    hasPortConflict(svc)
       ? `<span class="badge badge-port-busy badge-must" data-open-conflict="1">端口被占</span>`
       : "";
-  return readinessActions(svc) + warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + mwBadge + portBusy;
+  return (compactBuild ? "" : readinessActions(svc)) + warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + mwBadge + portBusy;
 }
 
 function renderServiceCard(svc) {
@@ -606,7 +606,9 @@ function renderServiceCard(svc) {
       const isRunning = svc.status === "running";
       const isStarting = svc.status === "starting" || isQueuedStart(svc);
       const isExternal = svc.status === "external_running";
-      const statusLabel = serviceStatusLabel(svc);
+      const progress = serviceProgress(svc);
+      const compiling = progress?.phase === "compiling";
+      const statusLabel = compiling ? "编译中" : serviceStatusLabel(svc);
 
       const isFrontend = svc.kind === "frontend";
       const isPython = svc.kind === "python";
@@ -657,7 +659,7 @@ function renderServiceCard(svc) {
         : !isFrontend && svc.requiredJavaVersion
           ? `<span class="badge mono">Java ${escapeHtml(svc.requiredJavaVersion)}</span>`
           : "";
-      const mustBadges = warnAndQueueBadges(svc);
+      const mustBadges = warnAndQueueBadges(svc, compiling);
 
       const paramChips = [];
       if (svc.jvmArgs && svc.jvmArgs.length > 0) {
@@ -683,16 +685,18 @@ function renderServiceCard(svc) {
 
       const active = state.selectedServiceKey === key ? " active" : "";
       return `
-        <div class="service-card service-row${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
+        <div class="service-card service-row${compiling ? " is-compiling" : ""}${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
           ${state.selectedLaunchGroupId ? "" : `<input type="checkbox" data-check-service="${escapeHtml(selectionId(svc))}" aria-label="选择 ${escapeHtml(projectLabel(svc.projectRoot) + " / " + svc.name)}" ${state.checkedServices.has(selectionId(svc)) ? "checked" : ""}>`}
           <div class="service-top">
             <div class="service-id">
+              ${compiling ? '<div class="build-summary">' : ""}
               <span class="status-pill status-${svc.status} readiness-${escapeHtml(svc.readinessState)}" title="${escapeHtml([svc.readinessDetail,svc.readinessCheckedAt].filter(Boolean).join(" · "))}">
                 <span class="dot ${isRunning ? "dot-online" : svc.status === "failed" ? "dot-offline" : "dot-idle"}"></span>
-                ${statusLabel}${(isRunning || svc.readinessState === "ownership_suspect") && readinessLabels[svc.readinessState] ? " · " + readinessLabels[svc.readinessState] : ""}
+                ${statusLabel}${!compiling && (isRunning || svc.readinessState === "ownership_suspect") && readinessLabels[svc.readinessState] ? " · " + readinessLabels[svc.readinessState] : ""}
               </span>
-              ${buildDetails(serviceProgress(svc))}
-              <span class="service-name">${escapeHtml(svc.name)}</span>
+              ${compiling ? '<div class="build-identity">' : ""}
+              <span class="service-name" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</span>
+              ${compiling ? `<small class="log-meta">${buildElapsed(progress)}${progress.quiet ? " · 暂无新输出" : ""}</small></div></div>` : ""}
               ${svc.lastFailure ? `<button class="failure-link" data-failure-key="${escapeHtml(key)}">${failureLabels[svc.lastFailure.stage]} · 看摘要</button>` : ""}
               ${feBadge}
               ${isPython || isGo ? "" : `<span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>`}
@@ -714,6 +718,7 @@ function renderServiceCard(svc) {
                 ? `<button class="btn btn-xs btn-danger" ${state.busyKeys.has("stop:" + key) ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
                 : ""
             }
+            ${compiling && findQueueTaskForService(svc.projectRoot, svc.name)?.cancellable ? buildButton("cancel","取消",svc) : ""}
             <button class="btn btn-xs btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
           </div>
           <select class="hidden" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
@@ -736,10 +741,14 @@ function progressLabel(progress) {
   return Date.now() - progress.startedAt >= 90000 ? "启动较慢 · 等待就绪" : "等待就绪";
 }
 
+function buildElapsed(progress) {
+  const elapsed = Math.floor((Date.now() - progress.startedAt) / 1000);
+  return `已耗时 <span data-build-start="${Number(progress.startedAt)}">${elapsed}</span> 秒`;
+}
+
 function buildDetails(progress) {
   if (progress?.phase !== "compiling") return "";
-  const elapsed = Math.floor((Date.now() - progress.startedAt) / 1000);
-  return `<span class="log-meta">已耗时 <span data-build-start="${Number(progress.startedAt)}">${elapsed}</span> 秒${progress.lastOutputAt ? " · 最后输出 " + fmtTime(new Date(progress.lastOutputAt).toISOString()) + " " + escapeHtml(progress.lastOutput) : ""}</span>`;
+  return `<span class="log-meta">${buildElapsed(progress)}${progress.lastOutputAt ? " · 最后输出 " + fmtTime(new Date(progress.lastOutputAt).toISOString()) + " " + escapeHtml(progress.lastOutput) : ""}</span>`;
 }
 
 function serviceStatusLabel(svc) {
@@ -772,6 +781,7 @@ function renderDetailDrawer() {
   if (!drawer || !body) return;
   const svc = state.selectedServiceKey ? findServiceByKey(state.selectedServiceKey) : null;
   if (!svc) {
+    renderPortConflictBanner(null);
     drawer.classList.add("hidden");
     return;
   }
@@ -871,19 +881,41 @@ function renderDetailDrawer() {
   `;
 }
 
+function hasPortConflict(svc) {
+  if (!svc) return false;
+  if (svc.managedPid && svc.listenerPid === svc.managedPid) return false;
+  if (svc.status === "starting" || svc.status === "running") {
+    return !!(svc.managedPid && svc.listenerPid && svc.readinessState === "ownership_suspect");
+  }
+  return svc.status === "external_running" || !!svc.portOccupant;
+}
+
+function diagnoseServicePort(svc) {
+  return api("/api/ports/diagnose?" + new URLSearchParams({projectRoot: svc.projectRoot, serviceName: svc.name}));
+}
+
 function renderPortConflictBanner(svc) {
   const el = document.getElementById("detailConflict");
   if (!el) return;
-  const occupied = svc.status === "external_running" || svc.portOccupant;
-  if (!occupied) {
+  const pid = svc?.listenerPid || svc?.portOccupant?.pid || svc?.externalProcess?.pid;
+  let view = state.portOccupantCache;
+  if (view?.svc !== svc || view?.pid !== pid || view?.port !== svc?.port || !hasPortConflict(svc)) {
+    state.portOccupantCache = view = null;
+    state.portKillArmed = null;
+  }
+  if (!hasPortConflict(svc) || view?.vacant) {
     el.classList.add("hidden");
     el.innerHTML = "";
     return;
   }
   el.classList.remove("hidden");
-  const occ = state.portOccupantCache && state.portOccupantCache.key === serviceKey(svc) ? state.portOccupantCache.occupant : svc.portOccupant;
-  const pid = occ && occ.pid ? occ.pid : svc.externalProcess && svc.externalProcess.pid;
-  const canKill = occ && occ.canKill;
+  if (!view) {
+    view = state.portOccupantCache = { svc, pid, port: svc.port, occupant: null };
+    void loadPortOccupant(view);
+  }
+  const occ = view.occupant;
+  const displayPid = occ?.pid || pid;
+  const canKill = occ?.canKill && occ.pid;
   const deny = occ && occ.denyReason;
   const armed = state.portKillArmed && state.portKillArmed.key === serviceKey(svc);
   const armedAction = armed ? state.portKillArmed.action : "";
@@ -891,29 +923,40 @@ function renderPortConflictBanner(svc) {
   const releaseLabel = armed && armedAction === "release" ? `确认终止 PID ${armedPid}?` : "释放端口";
   const startLabel = armed && armedAction === "release-start" ? `确认终止 PID ${armedPid}?` : "释放并启动";
   el.innerHTML = `
-    <div><strong>端口 ${svc.port} 被占用</strong> · ${escapeHtml((occ && occ.processName) || "未知进程")} · PID ${pid || "?"}</div>
+    <div><strong>端口 ${svc.port} 被占用</strong> · ${escapeHtml((occ && occ.processName) || "未知进程")} · PID ${displayPid || "?"}</div>
     ${occ && occ.commandLine ? `<div class="conflict-cmd">${escapeHtml(occ.commandLine)}</div>` : ""}
     ${deny ? `<div class="ov-hint">${escapeHtml(deny)}</div>` : ""}
     <div class="port-conflict-actions">
-      <button class="btn btn-xs btn-danger-outline" data-port-action="release" ${!canKill || !pid ? "disabled" : ""}>${releaseLabel}</button>
-      <button class="btn btn-xs btn-danger-outline" data-port-action="release-start" ${!canKill || !pid ? "disabled" : ""}>${startLabel}</button>
+      <button class="btn btn-xs btn-danger-outline" data-port-action="release" ${!canKill ? "disabled" : ""}>${releaseLabel}</button>
+      <button class="btn btn-xs btn-danger-outline" data-port-action="release-start" ${!canKill ? "disabled" : ""}>${startLabel}</button>
     </div>
   `;
-  if (occupied && (!occ || !occ.processName)) void loadPortOccupant(svc);
+
 }
 
-async function loadPortOccupant(svc) {
+function isCurrentPortView(view) {
+  if (!view || view !== state.portOccupantCache) return false;
+  const svc = findServiceByKey(state.selectedServiceKey);
+  return svc === view.svc && svc.port === view.port && hasPortConflict(svc)
+    && (svc.listenerPid || svc.portOccupant?.pid || svc.externalProcess?.pid) === view.pid;
+}
+
+async function loadPortOccupant(view) {
   try {
-    const res = await api(
-      "/api/ports/diagnose?projectRoot=" +
-        encodeURIComponent(svc.projectRoot) +
-        "&serviceName=" +
-        encodeURIComponent(svc.name)
-    );
-    state.portOccupantCache = { key: serviceKey(svc), occupant: res.occupant };
-    if (state.selectedServiceKey === serviceKey(svc)) renderPortConflictBanner(svc);
+    const { occupant } = await diagnoseServicePort(view.svc);
+    if (!isCurrentPortView(view)) return;
+    if (!occupant) {
+      view.vacant = true;
+      state.portKillArmed = null;
+      renderPortConflictBanner(view.svc);
+      return;
+    }
+    if (occupant.port === view.port && (!view.pid || occupant.pid === view.pid)) {
+      view.occupant = occupant;
+      renderPortConflictBanner(view.svc);
+    }
   } catch {
-    // ignore
+    // 诊断不可用时保留快照提示，禁用释放按钮。
   }
 }
 
@@ -1467,6 +1510,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
     return;
   }
   const key = projectRoot + "::" + serviceName;
+  const selectionAtStart = state.selectedServiceKey;
   const profEl = document.querySelector(`[data-profile-for="${CSS.escape(key)}"]`);
   const profile = profEl && profEl.value ? profEl.value : undefined;
 
@@ -1508,9 +1552,11 @@ async function handleServiceAction(action, projectRoot, serviceName) {
         showToast(res.message || (res.ready ? "启动成功" : "启动未就绪"), 4000);
       }
       if (res.portConflict) {
-        state.selectedServiceKey = key;
-        state.detailTab = "overview";
-        state.portOccupantCache = { key, occupant: res.portConflict.occupant };
+        if (state.selectedServiceKey === selectionAtStart) {
+          state.selectedServiceKey = key;
+          state.detailTab = "overview";
+        }
+
         renderDetailDrawer();
       } else if (!res.ready) openLogDrawer(projectRoot, serviceName);
     } else if (action === "restart") {
@@ -2355,7 +2401,14 @@ function connectSse() {
     const service = findServiceByKey(makeLogServiceKey(event.projectRoot, event.serviceName));
     if (service) {
       const previous = service.progress;
+      if (service.status !== event.status) {
+        service.portOccupant = undefined;
+        service.listenerPid = undefined;
+        service.externalProcess = undefined;
+        if (state.selectedServiceKey === serviceKey(service)) state.portKillArmed = null;
+      }
       service.status = event.status;
+      if (state.selectedServiceKey === serviceKey(service)) renderPortConflictBanner(service);
       service.progress = event.progress;
       if (event.progress?.phase === "compiling" && previous?.phase === "compiling") {
         renderServices();
@@ -4489,7 +4542,9 @@ async function resetOverrideFromForm() {
 }
 
 async function handlePortRelease(svc, action) {
-  const occ = state.portOccupantCache && state.portOccupantCache.key === serviceKey(svc) ? state.portOccupantCache.occupant : svc.portOccupant;
+  const view = state.portOccupantCache;
+  if (!isCurrentPortView(view) || view.svc !== svc || !view.occupant?.canKill) return;
+  const occ = view.occupant;
   const currentPid = occ && occ.pid;
   const key = serviceKey(svc);
   if (!state.portKillArmed || state.portKillArmed.key !== key || state.portKillArmed.action !== action) {
@@ -4510,6 +4565,14 @@ async function handlePortRelease(svc, action) {
   }
   state.portKillArmed = null;
   try {
+    const { occupant } = await diagnoseServicePort(svc);
+    if (!isCurrentPortView(view)) return;
+    if (!occupant?.canKill || occupant.port !== view.port || occupant.pid !== armedPid) {
+      state.portOccupantCache = null;
+      renderPortConflictBanner(svc);
+      await refreshAll();
+      return;
+    }
     const res = await api("/api/ports/release", {
       method: "POST",
       headers: { "content-type": "application/json" },
