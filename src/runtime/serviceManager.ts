@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type {
+  BuildProgress,
   BuildTool,
   DiscoveredService,
   HealthCheckResult,
@@ -43,7 +44,7 @@ import { ProjectIndexStore } from "../discovery/projectIndex.js";
 import { scanProjectBundleDeduped } from "../discovery/scanCoordinator.js";
 import { MiddlewareProbeCache, toMiddlewareWarnings } from "./middlewareProbe.js";
 import type { PluginManager } from "../plugins/pluginManager.js";
-import { buildLabels, executeBuildCommand, inspectReadiness, readinessCounts, resolveBuildCommands, type BuildAction, type BuildRequest } from "./projectBuilder.js";
+import { buildExecution, buildLabels, executeBuildCommand, inspectReadiness, readinessCounts, resolveBuildCommands, type BuildAction, type BuildRequest } from "./projectBuilder.js";
 import { RingLogBuffer } from "./logBuffer.js";
 import { ServiceLogStore } from "./logStore.js";
 import { EnvManager, type EffectiveServiceEnv } from "./envManager.js";
@@ -100,9 +101,6 @@ import {
   releasePort,
 } from "./portOccupant.js";
 
-const DEFAULT_READY_REGEX = /Started\s+.+\s+in\s+[0-9.]+\s+seconds/i;
-const FRONTEND_READY_REGEX =
-  /(?:Local:\s+https?:\/\/|Ready in\s+[0-9.]+|Compiled successfully|webpack compiled|listening on|server running at|started server on|http:\/\/(?:localhost|127\.0\.0\.1):\d+)/i;
 const DEFAULT_START_TIMEOUT_MS = 90_000;
 const BASE_DEBUG_PORT = 5005;
 
@@ -120,6 +118,9 @@ interface ManagedInstance {
   lastError?: string;
   logBuffer?: RingLogBuffer;
   pendingRestart?: boolean;
+  progress?: BuildProgress;
+  pendingBuild?: Promise<void>;
+  cancelStart?: () => void;
   waitingOn?: string;
   waitingForService?: string;
   waitStartedAt?: number;
@@ -127,12 +128,13 @@ interface ManagedInstance {
 }
 
 export interface ServiceManagerCallbacks {
-  onStatusChange?: (info: Pick<ServiceRuntimeInfo, "needsBuild" | "missingDependencies" | "readinessIssues"> & {
+  onStatusChange?: (info: Pick<ServiceRuntimeInfo, "progress" | "needsBuild" | "missingDependencies" | "readinessIssues"> & {
     projectRoot: string;
     projectName?: string;
     serviceName: string;
     serviceId?: string;
     status: ServiceStatus;
+    lastError?: string;
     pid?: number;
     port?: number;
     waitingOn?: string;
@@ -217,8 +219,9 @@ export async function probeRuntime(service: Pick<DiscoveredService, "readiness" 
       if (!url) return { ...base, listenerPid, readinessState: "port_listening", readinessEvidence: "port_listening", readinessDetail: `已监听 TCP 127.0.0.1:${port}` };
       const res = await fetchLocalHealth(url.href, 800).catch(() => undefined);
       await res?.body?.cancel().catch(() => {});
+      if ((await listeningProcess(port, host))?.pid !== listenerPid) return { ...base, readinessState: "unknown", readinessEvidence: "unknown", readinessDetail: "监听进程已变化，等待重新检测" };
       if (!res?.ok && !service.readiness?.healthUrl) return { ...base, listenerPid, readinessState: "port_listening", readinessEvidence: "port_listening", readinessDetail: `受管进程已监听 TCP ${host}:${port}，未检测到可用的健康端点` };
-      if (res?.ok && (await listeningProcess(port, host))?.pid === listenerPid) return { ...base, listenerPid, readinessState: "ready", readinessEvidence: "health_endpoint", readinessDetail: `HTTP ${url.pathname} ${res.status}` };
+      if (res?.ok) return { ...base, listenerPid, readinessState: "ready", readinessEvidence: "health_endpoint", readinessDetail: `HTTP ${url.pathname} ${res.status}` };
     }
   } catch { /* 暂无健康响应。 */ }
   return { ...base, readinessState: "pending", readinessEvidence: "none", readinessDetail: "尚无就绪证据" };
@@ -226,6 +229,7 @@ export async function probeRuntime(service: Pick<DiscoveredService, "readiness" 
 
 export class ServiceManager {
   public readonly history = new OperationHistory();
+  private readonly removalGeneration = new Map<string, number>();
   private readonly registeredProjects = new Set<string>();
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly projectLogs = new Map<string, RingLogBuffer>();
@@ -309,6 +313,8 @@ export class ServiceManager {
       serviceName: inst.service.name,
       serviceId: `${projectName}/${inst.service.name}`,
       status: inst.status,
+      lastError: inst.lastError,
+      progress: inst.status === "starting" ? inst.progress : undefined,
       pid: inst.pid,
       port: inst.service.port,
       waitingOn: inst.waitingOn,
@@ -403,8 +409,7 @@ export class ServiceManager {
     for (const inst of this.instances.values()) {
       if (
         inst.service.projectRoot === resolved &&
-        liveManagedPid(inst) &&
-        (inst.status === "running" || inst.status === "starting")
+        (inst.child || inst.status === "starting")
       ) {
         activeInstances.push(inst);
       }
@@ -420,15 +425,16 @@ export class ServiceManager {
     const stoppedServices: string[] = [];
     if (activeInstances.length > 0 && force) {
       for (const inst of activeInstances) {
-        await this.stopService(resolved, inst.service.name);
+        const result = await this.stopService(resolved, inst.service.name);
+        if (!result.stopped) throw new Error(result.message);
         stoppedServices.push(inst.service.name);
       }
     }
 
+    this.removalGeneration.set(resolved, (this.removalGeneration.get(resolved) ?? 0) + 1);
     const existed = this.registeredProjects.delete(resolved);
     this.projectLogs.delete(resolved);
     this.discoveryCache.delete(resolved);
-    await this.projectIndex.remove(resolved);
     this.middlewareProbe.clear(resolved);
     for (const [key, inst] of [...this.instances.entries()]) {
       if (path.resolve(inst.service.projectRoot) === resolved) {
@@ -436,6 +442,7 @@ export class ServiceManager {
         this.instances.delete(key);
       }
     }
+    await this.projectIndex.remove(resolved);
     await this.fastCompiler.clearClasspathCacheForProject(resolved);
     if (this.registry) {
       await this.registry.remove(resolved);
@@ -459,7 +466,7 @@ export class ServiceManager {
     this.discoveryCache.delete(resolved);
     await this.projectIndex.remove(resolved);
     this.middlewareProbe.clear(resolved);
-    const services = await this.listServices(resolved);
+    const services = this.registeredProjects.has(resolved) ? await this.listServices(resolved) : [];
     this.emitProjects();
     return services;
   }
@@ -487,19 +494,23 @@ export class ServiceManager {
   /** Discover services from project-index.json when mtimes match; otherwise fork a short-lived scanner. */
   private async loadDiscovered(projectRoot: string, force = false): Promise<DiscoveredService[]> {
     const resolved = path.resolve(projectRoot);
+    const generation = this.removalGeneration.get(resolved);
+    if (generation && !this.registeredProjects.has(resolved)) return [];
     const adapterIds = this.currentAdapterIds();
     if (!force) {
       const fresh = await this.projectIndex.getEntryIfFresh(resolved, adapterIds);
+      if (generation !== this.removalGeneration.get(resolved)) return [];
       if (fresh) {
         this.discoveryCache.set(resolved, fresh.services);
         return fresh.services;
       }
     }
-    const inflightKey = resolved + "::" + adapterIds.join(",");
+    const inflightKey = JSON.stringify([resolved, generation, adapterIds]);
     const existing = this.scanInflight.get(inflightKey);
     if (existing) return existing;
     const p = (async () => {
       const bundle = await scanProjectBundleDeduped(resolved, adapterIds);
+      if (generation !== this.removalGeneration.get(resolved)) return [];
       await this.projectIndex.put(resolved, bundle.services, undefined, adapterIds, bundle.middleware);
       this.discoveryCache.set(resolved, bundle.services);
       return bundle.services;
@@ -709,7 +720,6 @@ export class ServiceManager {
     const identities = this.listProjectIdentities();
 
     const findInProject = async (projectRoot: string, name: string): Promise<ResolvedServiceRef> => {
-      this.registeredProjects.add(projectRoot);
       const services = await this.loadDiscovered(projectRoot);
       this.discoveryCache.set(projectRoot, services);
       const projectName = this.getProjectName(projectRoot);
@@ -893,7 +903,7 @@ export class ServiceManager {
     projectRootInput: string,
     serviceName: string
   ): Promise<DiscoveredService> {
-    const projectRoot = this.registerProject(projectRootInput);
+    const projectRoot = path.resolve(projectRootInput);
     const services = await this.loadDiscovered(projectRoot);
     this.discoveryCache.set(projectRoot, services);
 
@@ -931,16 +941,7 @@ export class ServiceManager {
   ): Promise<ServiceRuntimeInfo> {
     const inst = this.getOrCreateInstance(service);
 
-    // Reconcile managed process liveness from the ChildProcess, not a reused OS pid.
-    if (inst.status === "running" || inst.status === "starting") {
-      if (!liveManagedPid(inst)) {
-        if (inst.pid) inst.lastPid = inst.pid;
-        inst.status = inst.status === "starting" ? "failed" : "stopped";
-        inst.pid = undefined;
-        inst.child = undefined;
-      }
-    }
-
+    // Spawn and close callbacks own the child lifecycle, including the pre-spawn window.
     let status: ServiceStatus = inst.status;
     let externalProcess = undefined;
 
@@ -958,7 +959,7 @@ export class ServiceManager {
     }
 
     const uptimeSeconds =
-      status === "running" && inst.startedAt
+      (status === "running" || status === "starting") && inst.startedAt
         ? Math.max(0, Math.floor((Date.now() - Date.parse(inst.startedAt)) / 1000))
         : undefined;
 
@@ -990,6 +991,9 @@ export class ServiceManager {
             canKill: false,
           }
         : undefined;
+    const managedPid = liveManagedPid(inst);
+    const processState = inst.status === "starting" && managedPid ? "running"
+      : inst.status === "external_running" || (inst.status === "starting" && !inst.child) ? "stopped" : inst.status;
     const target = targetIdentity(service.projectRoot, identityProjectName, service.name);
     return {
       name: service.name,
@@ -1008,6 +1012,7 @@ export class ServiceManager {
       status,
       pid: inst.pid,
       debugPort: inst.debugPort,
+      progress: inst.status === "starting" ? inst.progress : undefined,
       startedAt: inst.startedAt,
       uptimeSeconds,
       lastError: inst.lastError,
@@ -1028,7 +1033,7 @@ export class ServiceManager {
         processState: "stopped" as const, readinessCheckedAt: new Date().toISOString(), ownershipSuspect: true,
         readinessState: "ownership_suspect" as const, readinessEvidence: "pid_mismatch" as const,
         readinessDetail: "端口由非受管进程监听", listenerPid: (await listeningProcess(service.port))?.pid,
-      } : await probeRuntime(service, inst.status === "external_running" ? "stopped" : inst.status, liveManagedPid(inst))),
+      } : await probeRuntime(service, processState, managedPid)),
       requiredJavaVersion: service.requiredJavaVersion,
       requiredNodeVersion: service.requiredNodeVersion,
       pythonFramework: service.pythonFramework,
@@ -1065,7 +1070,7 @@ export class ServiceManager {
 
   public async listServices(projectRootInput?: string): Promise<ServiceRuntimeInfo[]> {
     const projects = projectRootInput
-      ? [this.registerProject(this.resolveProjectRef(projectRootInput))]
+      ? [this.resolveProjectRef(projectRootInput)]
       : this.getRegisteredProjects();
 
     if (projects.length === 0) {
@@ -1189,27 +1194,10 @@ export class ServiceManager {
       "startup"
     );
 
-    await new Promise<void>((resolve, reject) => {
-      const child = spawnManagedProcess(mvn, args, {
-        cwd: service.projectRoot,
-        env: effectiveEnv?.env ?? process.env,
-        shell: isWindows(),
-      });
-
-      for (const stream of ["stdout", "stderr"] as const) {
-        const pipe = child[stream];
-        if (pipe) readProcessLines(pipe, line => { if (line) this.logs(inst).push(line, stream); });
-      }
-      child.once("error", (err) => reject(err));
-      child.once("close", (code) => {
-        if (code === 0) {
-          this.logs(inst).push("[asm-mcp] Upstream build succeeded.", "stdout", "startup");
-          resolve();
-        } else {
-          reject(new Error(`Upstream Maven build failed with exit code ${code}`));
-        }
-      });
-    });
+    const scope = buildExecution.getStore();
+    await executeBuildCommand({ bin: mvn, args, cwd: service.projectRoot }, effectiveEnv?.env ?? process.env,
+      scope?.signal ?? new AbortController().signal, (line, stream) => this.logs(inst).push(line, stream));
+    this.logs(inst).push("[asm-mcp] Upstream build succeeded.", "stdout", "startup");
   }
 
   private async buildLaunchSpec(
@@ -1418,6 +1406,7 @@ export class ServiceManager {
         : path.resolve(service.projectRoot, service.modulePath);
     if (await isMainClassCompiled(moduleDir, mainClass)) return;
 
+    buildExecution.getStore()?.progress?.({ phase: "compiling", startedAt: Date.now() });
     const classFile = mainClassToClassFile(moduleDir, mainClass);
     this.logs(inst).push(
       `[asm-mcp] ${mainClass} 尚未编译（缺少 ${classFile}），自动编译该模块后再以 java -cp / Manifest 启动`,
@@ -1431,8 +1420,9 @@ export class ServiceManager {
       mode: "full",
     });
     if (!result.ok) {
+      const diagnostic = result.errors[0]?.message || result.stderr.trim().split(/\r?\n/).at(-1);
       throw new Error(
-        `首次启动自动编译失败（无 spring-boot-maven-plugin，java -cp 需要 target/classes）：${result.message}`
+        `首次启动自动编译失败（无 spring-boot-maven-plugin，java -cp 需要 target/classes）：${result.message}${diagnostic ? " · " + diagnostic.slice(-500) : ""}`
       );
     }
     if (!(await isMainClassCompiled(moduleDir, mainClass))) {
@@ -1518,17 +1508,20 @@ export class ServiceManager {
   }
 
   public async startService(options: StartServiceOptions): Promise<StartServiceResult> {
-    const middlewareWarnings = await this.collectMiddlewareWarnings(options.projectRoot, options.serviceName);
-    const result = await this.executeStartService(options);
+    const root = this.registerProject(options.projectRoot);
+    const generation = this.removalGeneration.get(root);
+    const middlewareWarnings = await this.collectMiddlewareWarnings(root, options.serviceName);
+    const result = await this.executeStartService(options, generation);
     if (middlewareWarnings.length > 0) result.middlewareWarnings = middlewareWarnings;
     return result;
   }
 
-  private async executeStartService(options: StartServiceOptions): Promise<StartServiceResult> {
+  private async executeStartService(options: StartServiceOptions, generation: number | undefined): Promise<StartServiceResult> {
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const current = await this.buildRuntimeInfo(service);
 
-    if (current.status === "running" || current.status === "starting") {
+    const inst = this.getOrCreateInstance(service);
+    if (inst.status === "running" || inst.status === "starting" || inst.child) {
       return {
         service: current,
         ready: current.readinessState === "ready" || current.readinessState === "port_listening",
@@ -1581,307 +1574,268 @@ export class ServiceManager {
       }
     }
 
-    await this.pluginManager?.emitHook("beforeServiceStart", {
-      projectRoot: service.projectRoot,
-      serviceName: service.name,
-      service,
-      options,
-    });
-    const inst = this.getOrCreateInstance(service);
+    if (generation !== this.removalGeneration.get(service.projectRoot)) throw new Error("项目已移除");
+    if (inst.cancelStart || inst.child) return { service: await this.buildRuntimeInfo(service), ready: false, message: "正在启动" };
+    const preparing = new AbortController();
+    const queue = buildExecution.getStore();
+    const signal = preparing.signal;
+    const cancelPreparation = () => preparing.abort(queue?.signal?.reason);
+    if (queue?.signal?.aborted) cancelPreparation();
+    else queue?.signal?.addEventListener("abort", cancelPreparation, { once: true });
+    inst.cancelStart = cancelPreparation;
+    const progress = (value: BuildProgress | undefined) => {
+      if (!value || inst.cancelStart !== cancelPreparation) return;
+      if (inst.progress?.phase === "compiling" && value.phase === "compiling") value.startedAt = inst.progress.startedAt;
+      inst.progress = value;
+      queue?.progress?.(value);
+      this.emitStatus(inst);
+    };
+    const scope = { ...queue, signal, progress, log: (line: string, stream: "stdout" | "stderr") => this.logs(inst).push(line, stream) };
+    inst.progress = undefined;
+    inst.status = "starting";
+    inst.startedAt = undefined;
     this.logs(inst).clear();
     inst.lastError = undefined;
-    inst.status = "starting";
     this.emitStatus(inst);
-
-    let effectiveEnv: EffectiveServiceEnv | undefined;
-    if (this.envManager) {
-      effectiveEnv = await this.envManager.resolveEffectiveEnv(service);
-      if (effectiveEnv.preflightErrors.length > 0) {
-        const reason = effectiveEnv.preflightErrors.join("；");
-        inst.status = "failed";
-        inst.lastError = reason;
-        this.logs(inst).push("[asm-mcp] Pre-flight check failed: " + reason, "stderr", "startup");
-        this.emitStatus(inst);
-        return {
-          service: await this.buildRuntimeInfo(service),
-          ready: false,
-          message: "运行环境预检失败 (" + service.name + "): " + reason,
-          recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(15),
-        };
-      }
-      for (const w of effectiveEnv.warnings) {
-        this.logs(inst).push("[asm-mcp] Env warning: " + w, "stdout", "startup");
-      }
-    }
-
-    const activeProfile =
-      service.kind === "frontend"
-        ? (options.script ?? options.profile ?? service.defaultScript ?? "dev")
-        : (options.profile ?? service.defaultProfile);
-    const debugPort =
-      options.debugPort ?? (options.debug ? this.allocateDebugPort() : undefined);
-
-    inst.activeProfile = activeProfile;
-    inst.debugPort = debugPort;
-    inst.pendingRestart = false;
-    inst.waitingOn = undefined;
-
-    const startWall = Date.now();
-
-    if (options.buildUpstream) {
-      try {
-        await this.runUpstreamBuild(service, inst, effectiveEnv);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        inst.status = "failed";
-        inst.lastError = msg;
-        this.emitStatus(inst);
-        return {
-          service: await this.buildRuntimeInfo(service),
-          ready: false,
-          message: `Failed during upstream build for "${service.name}": ${msg}`,
-          recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
-        };
-      }
-    }
-
     try {
-      await this.ensureCompiledForDirectJavaLaunch(service, inst);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      inst.status = "failed";
-      inst.lastError = msg;
-      this.logs(inst).push(`[asm-mcp] ${msg}`, "stderr", "startup");
-      this.emitStatus(inst);
-      return {
-        service: await this.buildRuntimeInfo(service),
-        ready: false,
-        message: msg,
-        recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
-      };
-    }
-
-    const launchSpec = await this.buildLaunchSpec(service, {
-      profile: activeProfile,
-      script: service.kind === "frontend" ? activeProfile : options.script,
-      debugPort:
-        service.kind === "frontend" || service.kind === "python" || service.kind === "go"
-          ? undefined
-          : debugPort,
-      jvmArgs: options.jvmArgs,
-      env: options.env,
-      effectiveEnv,
-    });
-
-    for (const warning of launchSpec.warnings ?? []) {
-      this.logs(inst).push(`[asm-mcp] ${warning}`, "stdout", "startup");
-    }
-
-    this.logs(inst).push(
-      `[asm-mcp] Starting ${service.name}: ${launchSpec.command} ${launchSpec.args.join(" ")} (cwd: ${launchSpec.cwd})`,
-      "stdout",
-      "startup"
-    );
-
-    const readyPattern = service.readiness?.logPattern
-      ? new RegExp(service.readiness.logPattern, "i")
-      : service.kind === "frontend"
-        ? FRONTEND_READY_REGEX
-        : DEFAULT_READY_REGEX;
-
-    const timeoutMs =
-      options.timeoutMs ?? service.readiness?.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
-    const waitForReady = options.waitForReady ?? true;
-
-    let resolveReady!: (result: { ok: boolean; reason: string }) => void;
-    const readyPromise = new Promise<{ ok: boolean; reason: string }>((resolve) => {
-      resolveReady = resolve;
-    });
-
-    let settled = false;
-    const finishReady = (ok: boolean, reason: string) => {
-      if (settled) return;
-      settled = true;
-      resolveReady({ ok, reason });
-    };
-
-    const child = spawnManagedProcess(launchSpec.command, launchSpec.args, {
-      cwd: launchSpec.cwd,
-      env: launchSpec.env,
-      shell: launchSpec.shell,
-    });
-
-    inst.child = child;
-    inst.pid = child.pid;
-    if (child.pid) inst.lastPid = child.pid;
-    inst.startedAt = new Date().toISOString();
-    this.emitStatus(inst);
-    void this.pluginManager?.emitHook("afterServiceStart", {
-      projectRoot: service.projectRoot,
-      serviceName: service.name,
-      pid: child.pid,
-      service,
-    });
-
-    const onLine = (line: string) => {
-      if (settled) return;
-      if (inst.child === child && /APPLICATION FAILED TO START|Application run failed|Web server failed to start|Port .* was already in use|java\.lang\.(?:NoSuchMethodError|ClassNotFoundException):/i.test(line)) {
-        inst.status = "failed";
-        inst.lastError = line.trim();
-        this.emitStatus(inst);
-        finishReady(false, inst.lastError);
-        if (child.pid) void killProcessTree(child.pid);
-        return;
-      }
-      const customMatched = service.readiness?.logPattern ? readyPattern.test(line) : false;
-      const adapterMatch = !service.readiness?.logPattern
-        ? this.languageRegistry.detectReadiness(service, line)
-        : { ready: false };
-      if (
-        customMatched ||
-        adapterMatch.ready ||
-        (!this.languageRegistry.findForService(service) && readyPattern.test(line))
-      ) {
-        inst.status = "running";
-        this.logs(inst).setPhase("runtime");
-        this.emitStatus(inst);
-
-      }
-    };
-
-    for (const stream of ["stdout", "stderr"] as const) {
-      const pipe = child[stream];
-      if (pipe) readProcessLines(pipe, line => {
-        if (line && inst.child === child) onLine(this.logs(inst).push(line, stream).message);
-      });
-    }
-
-    child.once("error", (err) => {
-      if (inst.child !== child) return;
-      inst.status = "failed";
-      inst.lastError = err.message;
-      inst.pid = undefined;
-      inst.child = undefined;
-      this.logs(inst).push(`[asm-mcp] Spawn error: ${err.message}`, "stderr");
-      this.emitStatus(inst);
-      finishReady(false, `Process spawn error: ${err.message}`);
-    });
-
-    child.once("close", (code, signal) => {
-      // Restart/replace: ignore a late exit from the previous child.
-      if (inst.child !== child) return;
-      const wasStarting = inst.status === "starting" || (waitForReady && !settled);
-      inst.child = undefined;
-      inst.pid = undefined;
-      void this.arthasManager.onServiceStopped(service.projectRoot, service.name);
-
-      if (wasStarting) {
-        const reason = `Process exited prematurely (code=${code}, signal=${signal})`;
-        inst.status = "failed";
-        inst.lastError = reason;
-        this.logs(inst).push(`[asm-mcp] ${reason}`, "stderr");
-        this.emitStatus(inst);
-        finishReady(false, reason);
-      } else if (inst.status === "running") {
-        inst.status = code === 0 ? "stopped" : "failed";
-        if (code !== 0) {
-          inst.lastError = `Process exited unexpectedly (code=${code}, signal=${signal})`;
-        }
-        this.logs(inst).push(
-          `[asm-mcp] Process exited (code=${code}, signal=${signal})`,
-          code === 0 ? "stdout" : "stderr"
-        );
-        this.emitStatus(inst);
-      }
-    });
-
-    if (!waitForReady) {
-      return {
-        service: await this.buildRuntimeInfo(service),
-        ready: false,
-        message: `Started "${service.name}" (PID ${inst.pid}) without waiting for readiness.`,
-      };
-    }
-
-    let probing = false;
-    const pollInterval = setInterval(async () => {
-      if (settled || probing || inst.child !== child || !liveManagedPid(inst)) return;
-      probing = true;
-      try {
-        const evidence = await probeRuntime(service, inst.status === "starting" ? "starting" : "running", inst.pid);
-        if (settled || inst.child !== child || !liveManagedPid(inst)) return;
-        if (evidence.ownershipSuspect) {
-          finishReady(false, evidence.readinessDetail);
-        } else if (evidence.readinessState === "ready" || evidence.readinessState === "port_listening") {
-          inst.status = "running";
-          this.logs(inst).setPhase("runtime");
-          this.emitStatus(inst);
-          void this.pluginManager?.emitHook("serviceReady", {
-            projectRoot: service.projectRoot, serviceName: service.name, pid: inst.pid, reason: evidence.readinessDetail,
-          });
-          finishReady(true, evidence.readinessDetail);
-        }
-      } finally {
-        probing = false;
-      }
-    }, 250);
-
-    const timer = setTimeout(() => {
-      if (!settled) {
-        inst.lastError = `Timed out after ${timeoutMs}ms waiting for readiness`;
-        if (liveManagedPid(inst)) {
-          inst.status = "running";
-          this.logs(inst).setPhase("runtime");
-          this.emitStatus(inst);
-        } else {
+      await this.pluginManager?.emitHook("beforeServiceStart", { projectRoot: service.projectRoot, serviceName: service.name, service, options });
+      let effectiveEnv: EffectiveServiceEnv | undefined;
+      if (this.envManager) {
+        effectiveEnv = await this.envManager.resolveEffectiveEnv(service);
+        if (effectiveEnv.preflightErrors.length > 0) {
+          const reason = effectiveEnv.preflightErrors.join("；");
+          signal.throwIfAborted();
           inst.status = "failed";
+          inst.lastError = reason;
+          this.logs(inst).push("[asm-mcp] Pre-flight check failed: " + reason, "stderr", "startup");
+          this.emitStatus(inst);
+          return {
+            service: await this.buildRuntimeInfo(service),
+            ready: false,
+            message: "运行环境预检失败 (" + service.name + "): " + reason,
+            recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(15),
+          };
+        }
+        for (const w of effectiveEnv.warnings) {
+          this.logs(inst).push("[asm-mcp] Env warning: " + w, "stdout", "startup");
+        }
+      }
+
+      const activeProfile =
+        service.kind === "frontend"
+          ? (options.script ?? options.profile ?? service.defaultScript ?? "dev")
+          : (options.profile ?? service.defaultProfile);
+      const debugPort =
+        options.debugPort ?? (options.debug ? this.allocateDebugPort() : undefined);
+
+      inst.activeProfile = activeProfile;
+      inst.debugPort = debugPort;
+      inst.pendingRestart = false;
+      inst.waitingOn = undefined;
+
+      try {
+        const pending = buildExecution.run(scope, async () => {
+          signal.throwIfAborted();
+          if (options.buildUpstream) await this.runUpstreamBuild(service, inst, effectiveEnv);
+          signal.throwIfAborted();
+          await this.ensureCompiledForDirectJavaLaunch(service, inst);
+          signal.throwIfAborted();
+        });
+        inst.pendingBuild = pending;
+        await pending;
+      } catch (err) {
+        signal.throwIfAborted();
+        const message = err instanceof Error ? err.message : String(err);
+        inst.status = "failed";
+        inst.lastError = message;
+        this.logs(inst).push("[asm-mcp] " + message, "stderr", "startup");
+        this.emitStatus(inst);
+        return { service: await this.buildRuntimeInfo(service), ready: false, failureStage: "build",
+          message, recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25) };
+      } finally {
+        if (inst.cancelStart === cancelPreparation) inst.pendingBuild = undefined;
+      }
+
+      progress({ phase: "starting", startedAt: Date.now() });
+      const launchSpec = await buildExecution.run(scope, () => this.buildLaunchSpec(service, {
+        profile: activeProfile,
+        script: service.kind === "frontend" ? activeProfile : options.script,
+        debugPort:
+          service.kind === "frontend" || service.kind === "python" || service.kind === "go"
+            ? undefined
+            : debugPort,
+        jvmArgs: options.jvmArgs,
+        env: options.env,
+        effectiveEnv,
+      }));
+
+      for (const warning of launchSpec.warnings ?? []) {
+        this.logs(inst).push(`[asm-mcp] ${warning}`, "stdout", "startup");
+      }
+
+      this.logs(inst).push(
+        `[asm-mcp] Starting ${service.name}: ${launchSpec.command} ${launchSpec.args.join(" ")} (cwd: ${launchSpec.cwd})`,
+        "stdout",
+        "startup"
+      );
+
+      signal.throwIfAborted();
+      const timeoutMs =
+        options.timeoutMs ?? service.readiness?.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
+      const waitForReady = options.waitForReady ?? true;
+
+      let resolveReady!: (result: { ok: boolean; reason: string }) => void;
+      const readyPromise = new Promise<{ ok: boolean; reason: string }>((resolve) => {
+        resolveReady = resolve;
+      });
+
+      let settled = false;
+      let poll: NodeJS.Timeout | undefined;
+      let timer: NodeJS.Timeout | undefined;
+      const opId = this.history.context.getStore();
+      const finishReady = (ok: boolean, reason: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(poll);
+        clearTimeout(timer);
+        inst.cancelStart = undefined;
+        this.history.finishStart(opId, ok, reason, preparing.signal.aborted, child.exitCode);
+        resolveReady({ ok, reason });
+      };
+
+      const startWall = Date.now();
+      const child = spawnManagedProcess(launchSpec.command, launchSpec.args, {
+        cwd: launchSpec.cwd,
+        env: launchSpec.env,
+        shell: launchSpec.shell,
+      });
+
+      inst.cancelStart = () => {
+        preparing.abort();
+        finishReady(false, "启动已取消");
+      };
+      inst.progress = { phase: "waiting", startedAt: startWall };
+      queue?.progress?.(inst.progress);
+      inst.child = child;
+      inst.pid = child.pid;
+      if (child.pid) inst.lastPid = child.pid;
+      inst.startedAt = new Date().toISOString();
+      this.emitStatus(inst);
+      void this.pluginManager?.emitHook("afterServiceStart", {
+        projectRoot: service.projectRoot,
+        serviceName: service.name,
+        pid: child.pid,
+        service,
+      });
+
+      for (const stream of ["stdout", "stderr"] as const) {
+        const pipe = child[stream];
+        if (pipe) readProcessLines(pipe, line => {
+          if (!line || inst.child !== child) return;
+          this.logs(inst).push(line, stream);
+          if (!settled && /^APPLICATION FAILED TO START$/i.test(line.trim())) {
+            inst.status = "failed";
+            inst.lastError = line.trim();
+            finishReady(false, inst.lastError);
+            this.emitStatus(inst);
+            const pid = liveManagedPid(inst);
+            if (pid) void killProcessTree(pid);
+          }
+        });
+      }
+
+      child.once("error", (err) => {
+        if (inst.child !== child) return;
+        inst.status = "failed";
+        inst.lastError = err.message;
+        inst.pid = undefined;
+        inst.child = undefined;
+        this.logs(inst).push(`[asm-mcp] Spawn error: ${err.message}`, "stderr");
+        this.emitStatus(inst);
+        finishReady(false, `Process spawn error: ${err.message}`);
+      });
+
+      child.once("close", (code, signal) => {
+        // Restart/replace: ignore a late exit from the previous child.
+        if (inst.child !== child) return;
+        const wasStarting = inst.status === "starting";
+        inst.child = undefined;
+        inst.pid = undefined;
+        void this.arthasManager.onServiceStopped(service.projectRoot, service.name);
+
+        if (wasStarting) {
+          const reason = `Process exited prematurely (code=${code}, signal=${signal})`;
+          inst.status = "failed";
+          inst.lastError = reason;
+          this.logs(inst).push(`[asm-mcp] ${reason}`, "stderr");
+          this.emitStatus(inst);
+          finishReady(false, reason);
+        } else if (inst.status === "running") {
+          inst.status = code === 0 ? "stopped" : "failed";
+          if (code !== 0) {
+            inst.lastError = `Process exited unexpectedly (code=${code}, signal=${signal})`;
+          }
+          this.logs(inst).push(
+            `[asm-mcp] Process exited (code=${code}, signal=${signal})`,
+            code === 0 ? "stdout" : "stderr"
+          );
           this.emitStatus(inst);
         }
-        finishReady(false, inst.lastError);
-      }
-    }, timeoutMs);
+      });
 
-    const outcome = await readyPromise;
-    clearInterval(pollInterval);
-    clearTimeout(timer);
-
-    if (outcome.ok && (!inst.pid || !isProcessAlive(inst.pid))) {
-      inst.status = "failed";
-      inst.pid = undefined;
-      inst.child = undefined;
-      inst.lastError = "Process exited before staying ready (port may still be held by a previous process)";
-      this.emitStatus(inst);
-      const durationMs = Date.now() - startWall;
+      let slow = false;
+      const probe = async () => {
+        if (settled || inst.child !== child) return;
+        const evidence = await probeRuntime(service, "starting", liveManagedPid(inst));
+        if (settled || inst.child !== child) return;
+        if (liveManagedPid(inst) && (evidence.readinessState === "ready" || evidence.readinessState === "port_listening")) {
+          inst.status = "running";
+          this.logs(inst).setPhase("runtime");
+          finishReady(true, evidence.readinessDetail);
+          this.emitStatus(inst);
+          void this.pluginManager?.emitHook("serviceReady", { projectRoot: service.projectRoot, serviceName: service.name, pid: inst.pid, reason: evidence.readinessDetail });
+        } else {
+          poll = setTimeout(probe, slow ? 3000 : 250);
+          poll.unref();
+        }
+      };
+      poll = setTimeout(probe, 250);
+      timer = setTimeout(() => {
+        slow = true;
+        const reason = "启动较慢，继续等待就绪";
+        this.logs(inst).push("[asm-mcp] " + reason, "stdout");
+        this.emitStatus(inst);
+        resolveReady({ ok: false, reason });
+      }, timeoutMs);
+      const outcome = waitForReady ? await readyPromise : { ok: false, reason: "已启动，等待就绪" };
+      const monitoring = !settled;
       return {
         service: await this.buildRuntimeInfo(service),
-        ready: false,
-        startupDurationMs: durationMs,
-        message: `Service "${service.name}" did not become ready: ${inst.lastError}`,
-        recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
+        ready: outcome.ok,
+        monitoring,
+        cancelled: preparing.signal.aborted,
+        startupDurationMs: Date.now() - startWall,
+        recentErrorLogs: !monitoring && !outcome.ok && !preparing.signal.aborted ? this.logs(inst).getRecentErrorExcerpt(25) : undefined,
+        exitCode: child.exitCode,
+        message: outcome.reason,
       };
+    } catch (error) {
+      if (signal.aborted) {
+        if (inst.cancelStart === cancelPreparation) {
+          inst.status = "stopped";
+          inst.progress = undefined;
+          this.emitStatus(inst);
+        }
+        return { service: await this.buildRuntimeInfo(service), ready: false, cancelled: true, message: "启动已取消" };
+      }
+      inst.status = "failed";
+      inst.lastError = error instanceof Error ? error.message : String(error);
+      this.emitStatus(inst);
+      throw error;
+    } finally {
+      queue?.signal?.removeEventListener("abort", cancelPreparation);
+      if (inst.cancelStart === cancelPreparation) inst.cancelStart = undefined;
     }
-
-    const durationMs = Date.now() - startWall;
-    const runtimeInfo = await this.buildRuntimeInfo(service);
-
-    if (outcome.ok) {
-      inst.pendingRestart = false;
-      return {
-        service: runtimeInfo,
-        ready: runtimeInfo.readinessState === "ready" || runtimeInfo.readinessState === "port_listening",
-        startupDurationMs: durationMs,
-        message: `Service "${service.name}" is running on port ${service.port} (PID ${runtimeInfo.pid}${debugPort ? `, JDWP :${debugPort}` : ""}) in ${(durationMs / 1000).toFixed(2)}s.`,
-      };
-    }
-
-    return {
-      service: runtimeInfo,
-      ready: false,
-      startupDurationMs: durationMs,
-      exitCode: child.exitCode,
-      message: `Service "${service.name}" did not become ready: ${outcome.reason}`,
-      recentErrorLogs: this.logs(inst).getRecentErrorExcerpt(25),
-    };
   }
 
   public async stopService(
@@ -1891,6 +1845,7 @@ export class ServiceManager {
     const service = await this.resolveService(projectRootInput, serviceName);
     const current = await this.buildRuntimeInfo(service);
     const inst = this.getOrCreateInstance(service);
+    const targetChild = inst.child;
     const targetPid = liveManagedPid(inst);
 
     if (current.status === "external_running") {
@@ -1905,6 +1860,13 @@ export class ServiceManager {
       };
     }
 
+    if (inst.child && !targetPid && inst.child.exitCode === null && inst.child.signalCode === null) {
+      return { serviceName, projectRoot: service.projectRoot, stopped: false, previousStatus: current.status, message: "进程身份待确认，请稍后重试停止" };
+    }
+    const preparingBuild = inst.progress?.phase === "compiling" ? inst.pendingBuild : undefined;
+    inst.cancelStart?.();
+    if (preparingBuild) await preparingBuild.catch(() => undefined);
+    inst.cancelStart = undefined;
     if (!targetPid) {
       inst.status = "stopped";
       inst.pid = undefined;
@@ -1928,10 +1890,16 @@ export class ServiceManager {
     this.logs(inst).push(`[asm-mcp] Stopping process tree for PID ${targetPid}...`, "stdout");
 
     await this.arthasManager.onServiceStopped(service.projectRoot, service.name);
-    const killed = await killProcessTree(targetPid);
-    if (inst.pid) inst.lastPid = inst.pid;
-    inst.pid = undefined;
-    inst.child = undefined;
+    const killed = inst.child !== targetChild || liveManagedPid(inst) !== targetPid || await killProcessTree(targetPid);
+    if (inst.child === targetChild && inst.pid === targetPid) {
+      if (killed) {
+        inst.lastPid = targetPid;
+        inst.pid = undefined;
+        inst.child = undefined;
+      } else {
+        inst.status = "running";
+      }
+    }
     // Wait for socket linger only — never kill lastPid (OS may reuse it).
     await waitForPortIdle(service.port);
     this.emitStatus(inst);
@@ -2249,18 +2217,18 @@ export class ServiceManager {
   public async compileService(options: CompileServiceOptions): Promise<CompileServiceResult> {
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const projectName = this.getProjectName(service.projectRoot);
-    return this.fastCompiler.compileService(service, `${projectName}/${service.name}`, {
+    return buildExecution.run({ ...buildExecution.getStore(), log: (line, stream) => this.logs(this.getOrCreateInstance(service)).push(line, stream) }, () => this.fastCompiler.compileService(service, `${projectName}/${service.name}`, {
       ...options,
       projectRoot: service.projectRoot,
       serviceName: service.name,
-    });
+    }));
   }
 
   public async hotReloadService(options: HotReloadServiceOptions): Promise<HotReloadServiceResult> {
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const runtime = await this.buildRuntimeInfo(service);
     const effEnv = this.envManager ? await this.envManager.resolveEffectiveEnv(service) : undefined;
-    return this.hotSwapManager.hotReloadService(
+    return buildExecution.run({ ...buildExecution.getStore(), log: (line, stream) => this.logs(this.getOrCreateInstance(service)).push(line, stream) }, () => this.hotSwapManager.hotReloadService(
       service,
       runtime,
       {
@@ -2269,7 +2237,7 @@ export class ServiceManager {
         serviceName: service.name,
       },
       effEnv?.javaBin
-    );
+    ));
   }
 
   public async getServiceOverride(
@@ -2419,6 +2387,7 @@ export class ServiceManager {
     const blockedReason = new Map<string, string>();
 
     for (const name of sorted.order) {
+      buildExecution.getStore()?.signal?.throwIfAborted();
       const upstream = blockedByFailedUpstream(members, name, blocked);
       if (upstream) {
         const upReason = blockedReason.get(upstream) ?? "失败或未启动";
@@ -2458,6 +2427,8 @@ export class ServiceManager {
       });
       if (group.readyTimeoutSec && result.service.managedPid) {
         result.ready = false;
+        const child = inst.child;
+        const pid = result.service.managedPid;
         const deadline = Date.now() + group.readyTimeoutSec * 1000;
         inst.waitingForService = name;
         inst.waitStartedAt = Date.now();
@@ -2468,19 +2439,15 @@ export class ServiceManager {
         this.emitStatus(inst);
         try {
           while (Date.now() < deadline) {
-            const state = await Promise.race([probeRuntime(service, "running", liveManagedPid(inst)), timeout]);
+            const state = await Promise.race([probeRuntime(service, "running", pid), timeout]);
             if (!state) break;
             result.ready = state.readinessState === "ready" || state.readinessState === "port_listening";
             result.message = state.readinessDetail;
-            if (!liveManagedPid(inst)) {
+            if (inst.child !== child || liveManagedPid(inst) !== pid) {
               result.ready = false;
               break;
             }
-            if (result.ready) {
-              inst.status = "running";
-              this.logs(inst).setPhase("runtime");
-              break;
-            }
+            if (result.ready) break;
             if (state.ownershipSuspect) break;
             await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(250, deadline - Date.now()))));
           }
@@ -2601,6 +2568,9 @@ export class ServiceManager {
       const pid = liveManagedPid(inst);
       const port = inst.service.port;
       const waitPort = Boolean(pid || inst.lastPid);
+      if (inst.pendingBuild && inst.progress?.phase === "compiling") stops.push(inst.pendingBuild);
+      inst.cancelStart?.();
+      inst.cancelStart = undefined;
       inst.pid = undefined;
       inst.child = undefined;
       inst.status = "stopped";

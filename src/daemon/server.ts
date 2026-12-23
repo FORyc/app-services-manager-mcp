@@ -74,7 +74,7 @@ import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
-export const DAEMON_VERSION = "0.11.1";
+export const DAEMON_VERSION = "0.11.2";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -302,7 +302,7 @@ export class DaemonServer {
             this.systemLogger.error(
               "runtime",
               "service.failed",
-              `Service ${info.serviceId ?? info.serviceName} entered failed state`,
+              `Service ${info.serviceId ?? info.serviceName} entered failed state: ${info.lastError ?? "启动失败"}`,
               undefined,
               { projectRoot: info.projectRoot, serviceName: info.serviceName, pid: info.pid, port: info.port }
             );
@@ -471,6 +471,8 @@ export class DaemonServer {
     const explicitKey = ("idempotencyKey" in params && params.idempotencyKey) || req.headers["idempotency-key"];
     const key = JSON.stringify([kind, resolvedTarget.targetId, explicitKey || normalized]);
     const previous = this.operations.get(key);
+    const pending = kind === "start" && this.manager.history.pendingStart(resolvedTarget.targetId);
+    if (pending && (!explicitKey || previous?.opId === pending.opId)) return { resolvedTarget, opId: pending.opId, deduplicated: true, state: "running" } as const;
     if (previous && previous.expires > Date.now()) {
       const snapshot = this.taskQueue.snapshot();
       const active = [...snapshot.queued, ...snapshot.running].find(task => task.opId === previous.opId);
@@ -503,7 +505,9 @@ export class DaemonServer {
     try {
       const value = await result;
       const failed = inferOutcome(value).failed;
-      this.manager.history.finish(record, failed, value);
+      if (!(value && typeof value === "object" && "monitoring" in value && value.monitoring)) {
+        this.manager.history.finish(record, failed, value);
+      }
       if (!explicitKey && failed) {
         if (this.operations.get(key) === operation) this.operations.delete(key);
       }
@@ -1540,7 +1544,7 @@ export class DaemonServer {
           this.manager.startService(body), body
         );
         if (result.deduplicated) { sendJson(res, 200, result); return; }
-        this.logServiceAction("start", body.projectRoot, body.serviceName, result.ready, result.message);
+        this.logServiceAction("start", body.projectRoot, body.serviceName, result.ready || Boolean(result.monitoring || result.cancelled), result.message);
         sendJson(res, 200, result);
         return;
       }
@@ -1562,7 +1566,7 @@ export class DaemonServer {
           this.manager.restartService(body), body
         );
         if (result.deduplicated) { sendJson(res, 200, result); return; }
-        this.logServiceAction("restart", body.projectRoot, body.serviceName, result.ready, result.message);
+        this.logServiceAction("restart", body.projectRoot, body.serviceName, result.ready || Boolean(result.monitoring || result.cancelled), result.message);
         sendJson(res, 200, result);
         return;
       }
@@ -1882,7 +1886,7 @@ export class DaemonServer {
         limit: Number.isFinite(limit) ? limit : undefined,
       });
       const disk = await logger.systemFile.getDiskStats();
-      sendJson(res, 200, { ...result, disk });
+      sendJson(res, 200, { ...result, disk, daemonStartedAt: this.startedAt, sessionErrors: logger.sessionErrors });
       return true;
     }
 

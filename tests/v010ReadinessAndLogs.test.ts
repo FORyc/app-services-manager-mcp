@@ -160,3 +160,107 @@ it("进程归属允许多级子进程，无法闭合或成环的进程表返回�
   expect(ports.belongsToProcessTree(3, 10, table)).toBeUndefined();
   expect(ports.belongsToProcessTree(3, 11, table)).toBeUndefined();
 });
+
+it("慢启动维持同一次操作，停止后旧查询不会注册项目", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "asm-slow-"));
+  const daemon = new DaemonServer({ stateDir: root, port: 0, initialProjects: [root], writeStateFile: false });
+  let listener: number | undefined;
+  vi.spyOn(ports, "listeningProcess").mockImplementation(async () => listener ? { pid: listener } : undefined);
+  vi.spyOn(ports, "listenerBelongsTo").mockResolvedValue(true);
+  try {
+    await writeFile(path.join(root, ".app-services-mcp.yaml"), [
+      "services:", "  demo:", "    modulePath: .", "    port: 1",
+      "    command: " + JSON.stringify([process.execPath, "-e", "console.error('ERROR nonfatal');setInterval(() => {}, 1000)"]),
+    ].join("\n"));
+    const { port } = await daemon.start();
+    const base = "http://127.0.0.1:" + port;
+    const post = async (action: string, args = {}) => (await fetch(base + "/services/" + action, {
+      method: "POST", body: JSON.stringify({ projectRoot: root, serviceName: "demo", timeoutMs: 100, ...args }),
+    })).json();
+    const start = await post("start");
+    expect(start).toMatchObject({ ready: false, monitoring: true, service: { status: "starting", lastFailure: null } });
+    const duplicate = await post("start", { timeoutMs: 150 });
+    expect(duplicate).toMatchObject({ opId: start.opId, deduplicated: true });
+    await expect(daemon.manager.unregisterProject(root)).rejects.toThrow(/running/);
+    listener = start.service.pid;
+    await vi.waitFor(async () => {
+      const record = await (await fetch(base + "/api/operations/" + start.opId)).json();
+      expect(record.outcome).toBe("completed");
+    }, { timeout: 12000, interval: 150 });
+    expect((await daemon.manager.listServices(root))[0]).toMatchObject({ status: "running", lastFailure: null });
+    listener = undefined;
+    await post("stop");
+    const again = await post("start");
+    await post("stop");
+    expect((await (await fetch(base + "/api/operations/" + again.opId)).json()).outcome).toBe("cancelled");
+    await daemon.manager.unregisterProject(root);
+    await Promise.all([daemon.manager.listServices(root), daemon.manager.rescanProject(root)]);
+    expect(daemon.manager.getRegisteredProjects()).toEqual([]);
+  } finally {
+    await daemon.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("启动前刷新不会判失败，停止后迟到的准备结果不能覆盖新的进程", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "asm-preparing-"));
+  const daemon = new DaemonServer({ stateDir: root, port: 0, initialProjects: [root], writeStateFile: false });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await writeFile(path.join(root, ".app-services-mcp.yaml"), [
+      "services:", "  demo:", "    modulePath: .", "    port: 1",
+      "    command: " + JSON.stringify([process.execPath, "-e", "setInterval(() => {}, 1000)"]),
+    ].join("\n"));
+    await daemon.start();
+    const manager = daemon.manager;
+    const prepare = vi.spyOn(manager as unknown as { ensureCompiledForDirectJavaLaunch(): Promise<void> }, "ensureCompiledForDirectJavaLaunch")
+      .mockImplementationOnce(() => gate);
+    const options = { projectRoot: root, serviceName: "demo", waitForReady: false };
+    const old = manager.startService(options);
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled(), { timeout: 5000 });
+    expect((await manager.listServices(root))[0]).toMatchObject({ status: "starting", lastFailure: null });
+    await expect(manager.unregisterProject(root)).rejects.toThrow(/running/);
+    await manager.stopService(root, "demo");
+    const next = await manager.startService(options);
+    release();
+    expect(await old).toMatchObject({ cancelled: true });
+    expect((await manager.listServices(root))[0]).toMatchObject({ status: "starting", pid: next.service.pid });
+    expect(daemon.systemLogger.sessionErrors).toBe(0);
+  } finally {
+    release();
+    await daemon.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("旧启动的端口探测在重启后返回也不能改变新进程状态", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "asm-old-probe-"));
+  const daemon = new DaemonServer({ stateDir: root, initialProjects: [root], port: 0, writeStateFile: false });
+  const listener = vi.spyOn(ports, "listeningProcess").mockResolvedValue(undefined);
+  vi.spyOn(ports, "listenerBelongsTo").mockResolvedValue(true);
+  let release!: (value: { pid: number }) => void;
+  const delayed = new Promise<{ pid: number }>(resolve => { release = resolve; });
+  try {
+    await writeFile(path.join(root, ".app-services-mcp.yaml"), [
+      "services:", "  demo:", "    modulePath: .", "    port: 1",
+      "    command: " + JSON.stringify([process.execPath, "-e", "setInterval(() => {}, 1000)"]),
+    ].join("\n"));
+    await daemon.start();
+    const manager = daemon.manager;
+    const options = { projectRoot: root, serviceName: "demo", waitForReady: false };
+    const old = await manager.startService(options);
+    let probing = false;
+    listener.mockImplementationOnce(() => { probing = true; return delayed; });
+    await vi.waitFor(() => expect(probing).toBe(true), { timeout: 5000 });
+    const next = await manager.restartService(options);
+    expect(next.service.pid).not.toBe(old.service.pid);
+    release({ pid: old.service.pid! });
+    await new Promise(resolve => setImmediate(resolve));
+    expect((await manager.listServices(root))[0]).toMatchObject({ status: "starting", pid: next.service.pid });
+  } finally {
+    release({ pid: 0 });
+    await daemon.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});

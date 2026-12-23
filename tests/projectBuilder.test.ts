@@ -1,14 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonServer } from "../src/daemon/server.js";
 import { DaemonClient } from "../src/daemon/client.js";
 import { createSpringMcpServer } from "../src/mcp/server.js";
 import { TaskQueue } from "../src/runtime/taskQueue.js";
-import { executeBuildCommand, inspectReadiness, readinessCounts, resolveBuildCommands } from "../src/runtime/projectBuilder.js";
+import { buildExecution, runBuildProcess, executeBuildCommand, inspectReadiness, readinessCounts, resolveBuildCommands } from "../src/runtime/projectBuilder.js";
 import type { DiscoveredService } from "../src/types.js";
 
 let root: string;
@@ -110,6 +110,64 @@ it("检测 Python 和 Go 依赖并选择安装命令", async () => {
   expect((await inspectReadiness(go)).missingDependencies).toBe(false);
   expect((await resolveBuildCommands(go, "install", false))[0].args).toEqual(["mod", "download"]);
   expect((await resolveBuildCommands(go, "full_build", false))[0].args).toEqual(["build", "./..."]);
+});
+
+it("持续输出超过三分钟，静默仅提醒并可恢复，诊断保留脱敏的有限尾部", async () => {
+  const { setTimeout: realDelay } = await import("node:timers/promises");
+  const script = [
+    "const fs = require('fs'); let i = 0; console.log('ready');",
+    "const timer = setInterval(() => { if (!fs.existsSync('step'+i)) return;",
+    "console.error('step'+i+' token=fake-secret'); if (++i === 3) {",
+    "console.log(('x'.repeat(70000)+'\\n').repeat(8)); clearInterval(timer); } }, 10);",
+  ].join("");
+  const logs: string[] = [];
+  const events: boolean[] = [];
+  const controller = new AbortController();
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const running = buildExecution.run({ signal: controller.signal, progress: p => { if (p) events.push(!!p.quiet); },
+    log: line => logs.push(line) }, () => runBuildProcess({ cwd: root, bin: process.execPath, args: ["-e", script] }, process.env));
+  const waitLine = async (prefix: string) => {
+    for (let attempt = 0; !logs.some(s => s.startsWith(prefix)); attempt++) {
+      if (attempt >= 500) throw Error("未收到 " + prefix);
+      await realDelay(10);
+    }
+  };
+  try {
+    await waitLine("ready");
+    for (const i of [0, 1]) {
+      vi.advanceTimersByTime(120_000);
+      await write("step" + i);
+      await waitLine("step" + i);
+    }
+    expect(events).not.toContain(true);
+    vi.advanceTimersByTime(180_000);
+    expect(events.at(-1)).toBe(true);
+    expect(logs.at(-1)).toContain("暂时没有新输出");
+    await write("step2");
+    await waitLine("step2");
+    vi.advanceTimersByTime(1000);
+    const result = await running;
+    expect(result.exitCode).toBe(0);
+    expect(events.at(-1)).toBe(false);
+    expect(result.stderr).toContain("[REDACTED]");
+    expect(JSON.stringify([result, logs])).not.toContain("fake-secret");
+    expect(result.stdout.length).toBeLessThanOrEqual(32768);
+    expect(Math.max(...logs.map(s => s.length))).toBeLessThanOrEqual(8192);
+  } finally {
+    vi.useRealTimers();
+    controller.abort();
+    await running.catch(() => undefined);
+  }
+}, 15000);
+
+it("构建程序不存在时结束队列，短时查询保留独立超时", async () => {
+  const queue = new TaskQueue();
+  await expect(queue.enqueue({ kind: "full_build", projectRoot: root, serviceName: "demo" }, () =>
+    runBuildProcess({ cwd: root, bin: path.join(root, "fixture-missing-executable"), args: [] }, process.env)
+  )).rejects.toThrow();
+  expect(queue.snapshot()).toMatchObject({ counts: { running: 0 }, recent: [{ status: "failed" }] });
+  await expect(runBuildProcess({ cwd: root, bin: process.execPath, args: ["-e", "setInterval(()=>{},10000)"] },
+    process.env, undefined, undefined, undefined, 100)).rejects.toMatchObject({ name: "TimeoutError" });
 });
 
 it("运行中逐行输出日志，取消后终止子进程树", async () => {

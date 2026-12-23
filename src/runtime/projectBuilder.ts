@@ -1,7 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { RingLogBuffer } from "./logBuffer.js";
+import type { BuildProgress } from "../types.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { readProcessLines } from "./processLines.js";
+import { limitProcessLines, readProcessLines } from "./processLines.js";
 import type { spawn } from "node:child_process";
 import type { DiscoveredService, ServiceRuntimeInfo, TargetSelector } from "../types.js";
 import type { EffectiveServiceEnv } from "./envManager.js";
@@ -177,28 +180,88 @@ export async function resolveBuildCommands(service: DiscoveredService, action: B
   return [cmd(override ?? (maven ? "mvn" : "gradle"), ...args)];
 }
 
-export async function executeBuildCommand(command: BuildCommand, env: NodeJS.ProcessEnv, signal: AbortSignal,
-  log: (line: string, stream: "stdout" | "stderr") => void, setCancellable?: (enabled: boolean) => void) {
-  signal.throwIfAborted();
+type BuildLog = (line: string, stream: "stdout" | "stderr") => void;
+export const buildExecution = new AsyncLocalStorage<{
+  kind?: string;
+  signal?: AbortSignal;
+  setCancellable?: (enabled: boolean) => void;
+  progress?: (value: BuildProgress | undefined) => void;
+  log?: BuildLog;
+}>();
+
+export async function runBuildProcess(command: BuildCommand, env: NodeJS.ProcessEnv, signal?: AbortSignal,
+  log?: BuildLog, setCancellable?: (enabled: boolean) => void, timeoutMs?: number) {
+  const scope = buildExecution.getStore();
+  signal ??= scope?.signal;
+  const deadline = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+  signal?.throwIfAborted();
+  setCancellable ??= scope?.setCancellable;
+  log ??= scope?.log;
   const child = spawnCommand(command.bin, command.args, { cwd: command.cwd, env, windowsHide: true,
     detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+  const completed = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
   let killing: Promise<boolean> | undefined;
-  const cancel = () => { if (child.pid) killing = killProcessTree(child.pid); };
-  signal.addEventListener("abort", cancel, { once: true });
+  const cancel = () => { if (!killing && child.pid && child.exitCode === null && child.signalCode === null) killing = killProcessTree(child.pid); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  deadline?.addEventListener("abort", cancel, { once: true });
   if (child.pid) setCancellable?.(true);
+  const progress: BuildProgress = { phase: "compiling", startedAt: Date.now() };
+  const compiling = timeoutMs === undefined && scope?.kind !== "install";
+  const report = compiling ? scope?.progress : undefined;
+  report?.(progress);
+  const safeLines = new RingLogBuffer(1);
+  const tail = { stdout: "", stderr: "" };
+  let notifiedAt = 0;
+  let deferred: NodeJS.Timeout | undefined;
+  const notify = () => {
+    clearTimeout(deferred);
+    deferred = undefined;
+    notifiedAt = Date.now();
+    report?.(progress);
+  };
+  const quiet = compiling ? setTimeout(() => {
+    progress.quiet = true;
+    log?.("编译仍在运行，暂时没有新输出", "stdout");
+    report?.(progress);
+  }, 180_000).unref() : undefined;
   try {
     for (const stream of ["stdout", "stderr"] as const) {
-      readProcessLines(child[stream]!, line => log(line, stream));
+      const pipe = child[stream]!;
+      pipe.on("data", () => {
+        const resumed = progress.quiet;
+        progress.lastOutputAt = Date.now();
+        progress.quiet = false;
+        quiet?.refresh();
+        if (resumed) notify();
+        if (report && !deferred) deferred = setTimeout(notify, Math.max(0, 1000 - (Date.now() - notifiedAt))).unref();
+      });
+      readProcessLines(limitProcessLines(pipe, 16384), line => {
+        const safe = safeLines.push(line, stream).message.slice(0, 8192);
+        tail[stream] = (tail[stream] + safe + "\n").slice(-32768);
+        log?.(safe, stream);
+        progress.lastOutput = safe.slice(-256);
+      });
     }
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
+    const exitCode = await completed;
     await killing;
-    signal.throwIfAborted();
-    if (code !== 0) throw Object.assign(new Error(command.bin + " 退出码 " + code), { exitCode: code });
+    signal?.throwIfAborted();
+    deadline?.throwIfAborted();
+    return { exitCode, ...tail };
   } finally {
+    clearTimeout(quiet);
+    clearTimeout(deferred);
+    signal?.removeEventListener("abort", cancel);
+    deadline?.removeEventListener("abort", cancel);
     setCancellable?.(false);
-    signal.removeEventListener("abort", cancel);
+    report?.(undefined);
   }
+}
+
+export async function executeBuildCommand(command: BuildCommand, env: NodeJS.ProcessEnv, signal: AbortSignal,
+  log: BuildLog, setCancellable?: (enabled: boolean) => void) {
+  const { exitCode } = await runBuildProcess(command, env, signal, log, setCancellable);
+  if (exitCode !== 0) throw Object.assign(new Error(command.bin + " 退出码 " + exitCode), { exitCode });
 }

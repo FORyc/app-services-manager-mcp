@@ -3,7 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonServer } from "../src/daemon/server.js";
@@ -123,6 +123,38 @@ describe("MCP Server End-to-End", () => {
       "stop_launch_group",
       "stop_service",
     ]);
+  });
+
+  it("check_environment 仅对响应中的镜像地址脱敏", async () => {
+    const mirrors = {
+      preset: "custom" as const,
+      adoptiumBaseUrl: "https://jdk.example.test/dist?platform=win%20x64",
+      mavenBaseUrl: "https://fixture-private-user:fixture-private-password@m.example.test/releases?arch=x64&X-Amz-Signature=fixture-private-signature",
+      nodeBaseUrl: "invalid mirror?access_token=fixture-private-invalid",
+      npmRegistry: "https://fixture-private-bearer@n.example.test/npm/?%5FauthToken=fixture-private-one&_authToken=fixture-private-two&api_key=fixture-private-key&channel=lts",
+    };
+    const originalMirrors = (await daemon.envManager.loadConfig()).mirrors;
+    const detection = vi.spyOn(daemon.envManager, "ensureDetected").mockResolvedValue({
+      detectedAt: new Date().toISOString(), jdks: [], mavens: [], gradles: [], nodes: [], packageManagers: [], pythons: [], gos: [],
+    });
+    try {
+      await daemon.envManager.saveConfig({ mirrors });
+      const result = await mcpClient.callTool({ name: "check_environment", arguments: {} });
+      expect(result.isError).not.toBe(true);
+      expect(parseToolText(result).mirrors).toEqual({
+        preset: "custom", adoptiumBaseUrl: mirrors.adoptiumBaseUrl,
+        mavenBaseUrl: "https://m.example.test/releases?arch=x64",
+        nodeBaseUrl: "[REDACTED]", npmRegistry: "https://n.example.test/npm/?channel=lts",
+      });
+      expect(JSON.stringify(result)).not.toContain("fixture-private");
+      const [call] = daemon.systemLogger.queryAgentCalls({ tool: "check_environment" }).entries;
+      expect(call.resultSummary).toBeTruthy();
+      expect(call.resultSummary).not.toContain("fixture-private");
+      expect((await daemon.envManager.loadConfig()).mirrors).toEqual(mirrors);
+    } finally {
+      detection.mockRestore();
+      await daemon.envManager.saveConfig({ mirrors: originalMirrors });
+    }
   });
 
   it("invokes all 6 MCP tools end-to-end using default project resolution", async () => {
