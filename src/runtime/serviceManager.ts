@@ -2438,9 +2438,12 @@ export class ServiceManager {
         inst.waitingOn = name;
         this.emitStatus(inst);
         try {
-          while (Date.now() < deadline) {
-            const state = await Promise.race([probeRuntime(service, "running", pid), timeout]);
-            if (!state) break;
+          while (true) {
+            const state = Date.now() < deadline ? await Promise.race([probeRuntime(service, "running", pid), timeout]) : null;
+            if (!state) {
+              result.message = "等待就绪超时";
+              break;
+            }
             result.ready = state.readinessState === "ready" || state.readinessState === "port_listening";
             result.message = state.readinessDetail;
             if (inst.child !== child || liveManagedPid(inst) !== pid) {
@@ -2451,7 +2454,6 @@ export class ServiceManager {
             if (state.ownershipSuspect) break;
             await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(250, deadline - Date.now()))));
           }
-          if (!result.ready && Date.now() >= deadline) result.message = "等待就绪超时";
         } finally {
           clearTimeout(timer!);
           inst.waitingForService = undefined;
