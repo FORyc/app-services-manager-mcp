@@ -24,6 +24,11 @@ export class ServiceLogStore {
   private readonly maxFileBytes: number;
   private readonly maxRotatedFiles: number;
 
+  private pendingPath = "";
+  private pendingLines: string[] = [];
+  private pendingBytes = 0;
+  private flushTimer?: NodeJS.Immediate;
+
   constructor(options: LogStoreOptions) {
     this.logsRoot = path.join(options.stateDir, "logs");
     this.enabled = options.enabled ?? true;
@@ -39,15 +44,7 @@ export class ServiceLogStore {
     return path.join(this.getServiceLogDir(projectName, serviceName), "current.log");
   }
 
-  private rotateIfNeededSync(currentPath: string, incomingBytes: number): void {
-    let stat: fs.Stats | undefined;
-    try {
-      stat = fs.statSync(currentPath);
-    } catch {
-      return;
-    }
-    if (stat.size + incomingBytes <= this.maxFileBytes) return;
-
+  private rotate(currentPath: string): void {
     const dir = path.dirname(currentPath);
     // Remove oldest rotated file
     const oldest = path.join(dir, `current.${this.maxRotatedFiles}.log`);
@@ -82,16 +79,45 @@ export class ServiceLogStore {
     if (!this.enabled) return;
     const currentPath = this.getCurrentLogPath(projectName, serviceName);
     const line = `[${entry.timestamp}] [${entry.level}] [${entry.phase}] ${entry.message}\n`;
+    if (this.pendingPath !== currentPath && this.pendingLines.length) this.flush();
+    this.pendingPath = currentPath;
+    this.pendingLines.push(line);
+    this.pendingBytes += Buffer.byteLength(line);
+    if (this.pendingBytes >= 64 * 1024) this.flush();
+    else this.flushTimer ??= setImmediate(() => this.flush());
+  }
+
+  public flush(): void {
+    if (!this.pendingLines.length) return;
+    if (this.flushTimer) clearImmediate(this.flushTimer);
+    this.flushTimer = undefined;
+    const currentPath = this.pendingPath;
+    const lines = this.pendingLines;
+    this.pendingLines = [];
+    this.pendingBytes = 0;
     try {
       fs.mkdirSync(path.dirname(currentPath), { recursive: true });
-      this.rotateIfNeededSync(currentPath, Buffer.byteLength(line, "utf8"));
-      fs.appendFileSync(currentPath, line, "utf8");
+      let size = fs.statSync(currentPath, { throwIfNoEntry: false })?.size ?? 0;
+      let block = "";
+      for (const line of lines) {
+        const bytes = Buffer.byteLength(line);
+        if (size && size + bytes > this.maxFileBytes) {
+          if (block) fs.appendFileSync(currentPath, block);
+          this.rotate(currentPath);
+          block = "";
+          size = 0;
+        }
+        block += line;
+        size += bytes;
+      }
+      fs.appendFileSync(currentPath, block);
     } catch {
       // Never crash daemon due to disk log IO failure
     }
   }
 
   public async getStats(projectName: string, serviceName: string): Promise<LogFileStats> {
+    this.flush();
     const currentPath = this.getCurrentLogPath(projectName, serviceName);
     const dir = path.dirname(currentPath);
     let sizeBytes = 0;
@@ -122,6 +148,7 @@ export class ServiceLogStore {
   }
 
   public async readCurrentLog(projectName: string, serviceName: string): Promise<string> {
+    this.flush();
     const currentPath = this.getCurrentLogPath(projectName, serviceName);
     try {
       return await fsp.readFile(currentPath, "utf8");
@@ -131,6 +158,7 @@ export class ServiceLogStore {
   }
 
   public async readAllLogs(projectName: string, serviceName: string): Promise<string> {
+    this.flush();
     const dir = this.getServiceLogDir(projectName, serviceName);
     const parts: string[] = [];
     for (let i = this.maxRotatedFiles; i >= 1; i--) {
@@ -147,6 +175,7 @@ export class ServiceLogStore {
   }
 
   public async clear(projectName: string, serviceName: string): Promise<void> {
+    this.flush();
     if (!this.enabled) return;
     const dir = this.getServiceLogDir(projectName, serviceName);
     try {

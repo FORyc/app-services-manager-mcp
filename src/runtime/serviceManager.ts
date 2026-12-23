@@ -1,3 +1,4 @@
+import { readProcessLines } from "./processLines.js";
 import { OperationHistory } from "./operationHistory.js";
 import { targetIdentity } from "./targetIdentity.js";
 import fs from "node:fs/promises";
@@ -118,8 +119,6 @@ interface ManagedInstance {
   startedAt?: string;
   lastError?: string;
   logBuffer?: RingLogBuffer;
-  stdoutRemainder: string;
-  stderrRemainder: string;
   pendingRestart?: boolean;
   waitingOn?: string;
   waitingForService?: string;
@@ -862,8 +861,6 @@ export class ServiceManager {
       key,
       service,
       status: "stopped",
-      stdoutRemainder: "",
-      stderrRemainder: "",
     };
     this.instances.set(key, inst);
     return inst;
@@ -1199,14 +1196,12 @@ export class ServiceManager {
         shell: isWindows(),
       });
 
-      child.stdout?.on("data", (buf: Buffer) => {
-        this.logs(inst).pushChunk(buf.toString("utf8"), "stdout");
-      });
-      child.stderr?.on("data", (buf: Buffer) => {
-        this.logs(inst).pushChunk(buf.toString("utf8"), "stderr");
-      });
+      for (const stream of ["stdout", "stderr"] as const) {
+        const pipe = child[stream];
+        if (pipe) readProcessLines(pipe, line => { if (line) this.logs(inst).push(line, stream); });
+      }
       child.once("error", (err) => reject(err));
-      child.once("exit", (code) => {
+      child.once("close", (code) => {
         if (code === 0) {
           this.logs(inst).push("[asm-mcp] Upstream build succeeded.", "stdout", "startup");
           resolve();
@@ -1522,23 +1517,6 @@ export class ServiceManager {
     };
   }
 
-  private wireOutputStream(
-    inst: ManagedInstance,
-    stream: "stdout" | "stderr",
-    chunk: Buffer,
-    onLine: (line: string) => void
-  ): void {
-    const text = chunk.toString("utf8");
-    const key = stream === "stdout" ? "stdoutRemainder" : "stderrRemainder";
-    const combined = inst[key] + text;
-    const parts = combined.split(/\r?\n/);
-    inst[key] = parts.pop() ?? "";
-    for (const line of parts) {
-      if (line.length === 0) continue;
-      onLine(this.logs(inst).push(line, stream).message);
-    }
-  }
-
   public async startService(options: StartServiceOptions): Promise<StartServiceResult> {
     const middlewareWarnings = await this.collectMiddlewareWarnings(options.projectRoot, options.serviceName);
     const result = await this.executeStartService(options);
@@ -1611,8 +1589,6 @@ export class ServiceManager {
     });
     const inst = this.getOrCreateInstance(service);
     this.logs(inst).clear();
-    inst.stdoutRemainder = "";
-    inst.stderrRemainder = "";
     inst.lastError = undefined;
     inst.status = "starting";
     this.emitStatus(inst);
@@ -1773,8 +1749,12 @@ export class ServiceManager {
       }
     };
 
-    child.stdout?.on("data", (buf: Buffer) => this.wireOutputStream(inst, "stdout", buf, onLine));
-    child.stderr?.on("data", (buf: Buffer) => this.wireOutputStream(inst, "stderr", buf, onLine));
+    for (const stream of ["stdout", "stderr"] as const) {
+      const pipe = child[stream];
+      if (pipe) readProcessLines(pipe, line => {
+        if (line && inst.child === child) onLine(this.logs(inst).push(line, stream).message);
+      });
+    }
 
     child.once("error", (err) => {
       if (inst.child !== child) return;
@@ -1787,18 +1767,9 @@ export class ServiceManager {
       finishReady(false, `Process spawn error: ${err.message}`);
     });
 
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       // Restart/replace: ignore a late exit from the previous child.
       if (inst.child !== child) return;
-      if (inst.stdoutRemainder) {
-        this.logs(inst).push(inst.stdoutRemainder, "stdout");
-        inst.stdoutRemainder = "";
-      }
-      if (inst.stderrRemainder) {
-        this.logs(inst).push(inst.stderrRemainder, "stderr");
-        inst.stderrRemainder = "";
-      }
-
       const wasStarting = inst.status === "starting" || (waitForReady && !settled);
       inst.child = undefined;
       inst.pid = undefined;

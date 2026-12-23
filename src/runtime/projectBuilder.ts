@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { createInterface } from "node:readline";
+import { readProcessLines } from "./processLines.js";
 import type { spawn } from "node:child_process";
 import type { DiscoveredService, ServiceRuntimeInfo, TargetSelector } from "../types.js";
 import type { EffectiveServiceEnv } from "./envManager.js";
@@ -188,7 +188,7 @@ export async function executeBuildCommand(command: BuildCommand, env: NodeJS.Pro
   if (child.pid) setCancellable?.(true);
   try {
     for (const stream of ["stdout", "stderr"] as const) {
-      createInterface({ input: child[stream]!, crlfDelay: Infinity }).on("line", line => log(line, stream));
+      readProcessLines(child[stream]!, line => log(line, stream));
     }
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once("error", reject);

@@ -1,8 +1,11 @@
+import syncFs from "node:fs";
+import { PassThrough } from "node:stream";
+import { readProcessLines } from "../src/runtime/processLines.js";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ServiceLogStore } from "../src/runtime/logStore.js";
@@ -39,6 +42,33 @@ afterEach(async () => {
 });
 
 describe("Application Log Management & Error Aggregation", () => {
+  it("分块 UTF-8 与 CP936 日志在换行和流结束时完整解码", async () => {
+    const pipe = new PassThrough();
+    const lines: string[] = [];
+    readProcessLines(pipe, line => lines.push(line), true);
+    const ended = new Promise<void>(resolve => pipe.once("end", resolve));
+    const bytes = Buffer.concat([Buffer.from("INFO 中文\r\n"), Buffer.from([0xd6, 0xd0, 0xce, 0xc4])]);
+    for (const byte of bytes) pipe.write(Buffer.from([byte]));
+    pipe.end();
+    await ended;
+    expect(lines).toEqual(["INFO 中文", "中文"]);
+  });
+
+  it("连续 100 行构建日志只追加一次且可立即导出", async () => {
+    const store = new ServiceLogStore({ stateDir: await makeTempDir("asm-build-log-") });
+    const append = vi.spyOn(syncFs, "appendFileSync");
+    try {
+      for (let i = 0; i < 100; i++) {
+        store.append("项目", "reactor", { message: String(i), phase: "startup", level: "INFO", stream: "stdout", timestamp: "T" });
+      }
+      const logs = await store.readAllLogs("项目", "reactor");
+      expect(logs).toBe(Array.from({ length: 100 }, (_, i) => "[T] [INFO] [startup] " + i + "\n").join(""));
+      expect(append).toHaveBeenCalledTimes(1);
+    } finally {
+      append.mockRestore();
+    }
+  });
+
   it("rotates persistent log files on disk and clears them cleanly", async () => {
     const stateDir = await makeTempDir("spring-mcp-logstore-");
     const store = new ServiceLogStore({

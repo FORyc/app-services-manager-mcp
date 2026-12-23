@@ -2482,3 +2482,5 @@ body.sidebar-folded { --sidebar-width:0px; }
 .queue-item.status-cancelling .queue-status-pill::before { content:""; display:inline-block; width:.65em; height:.65em; margin-right:4px; border:1px solid currentColor; border-right-color:transparent; border-radius:50%; }
 @keyframes queue-spin { to { transform:rotate(360deg); } }
 @media (prefers-reduced-motion:no-preference) { .queue-item.status-cancelling .queue-status-pill::before { animation:queue-spin 1s linear infinite; } }
+
+#readinessBanner:not([hidden]), #selectionBar:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }

@@ -74,7 +74,7 @@ import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
-export const DAEMON_VERSION = "0.10.0";
+export const DAEMON_VERSION = "0.11.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -2125,6 +2125,7 @@ export class DaemonServer {
 
     this.taskQueue.dispose();
     await this.manager.shutdownAll();
+    this.logStore.flush();
 
     if (this.server) {
       const srv = this.server;

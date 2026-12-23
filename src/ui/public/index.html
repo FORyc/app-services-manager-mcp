@@ -146,6 +146,14 @@
             </div>
           </div>
           <div id="readinessBanner" hidden></div>
+          <div id="selectionBar" hidden>
+            <label><input type="checkbox" id="selectVisibleServices"> 全选可见服务</label>
+            <span id="selectionCount" aria-live="polite"></span>
+            <button class="btn btn-xs btn-ghost" data-selection="clear">清除</button>
+            <button class="btn btn-xs btn-success" data-selection="start">批量启动</button>
+            <button class="btn btn-xs btn-ghost" data-selection="stop">批量停止</button>
+            <button class="btn btn-xs btn-ghost" data-selection="restart">批量重启</button>
+          </div>
           <div id="servicesContainer" class="services-list"></div>
         </section>
 
@@ -208,8 +216,8 @@
             <button class="btn btn-xs btn-ghost" id="btnDownloadLogs">导出 .log</button>
             <button class="btn btn-xs btn-ghost danger-text" id="btnClearLogs">清空</button>
             <button class="btn btn-xs btn-ghost" id="btnCopyLogs">复制</button>
-            <button class="btn btn-xs btn-ghost" id="btnCloseLogs">关闭</button>
           </div>
+          <button class="btn btn-xs btn-ghost" id="btnCloseLogs">关闭</button>
         </div>
         <div class="operation-controls"><button class="op-pill" id="scopeChip"></button><button id="operationMore">加载更多</button></div>
         <pre class="log-body mono" id="operationLines"></pre>
