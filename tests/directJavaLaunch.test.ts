@@ -22,6 +22,8 @@ import {
   wrapManifest72,
   writeManifestClasspathJar,
 } from "../src/java/directJavaLaunch.js";
+import { buildExecution, runBuildProcess } from "../src/runtime/projectBuilder.js";
+import { TaskQueue } from "../src/runtime/taskQueue.js";
 import { FastCompiler } from "../src/java/fastCompiler.js";
 import * as directLaunch from "../src/java/directJavaLaunch.js";
 import {
@@ -810,11 +812,10 @@ server:
       return result;
     };
 
-    const started = await manager.startService({
-      projectRoot: rootDir,
-      serviceName: "order-service",
-      timeoutMs: 20000,
-    });
+    const phases: string[] = [];
+    const started = await buildExecution.run({ progress: p => { if (p) phases.push(p.phase); } },
+      () => manager.startService({ projectRoot: rootDir, serviceName: "order-service", timeoutMs: 20000 }));
+    expect(phases).toEqual(["compiling", "starting", "waiting"]);
     expect(compileCalls).toBe(1);
     expect(started.ready, started.message).toBe(true);
     const logs = await manager.getLogs({
@@ -827,7 +828,7 @@ server:
     expect(joined).toContain("自动编译成功");
   });
 
-  it("returns a clear error when first-time java -cp auto-compile fails", async () => {
+  it.each(["编译失败", "缺少主类", "取消"])("首次自动编译遇到%s时不启动 Java", async scenario => {
     const rootDir = await makeTempDir("asm-java-cp-compile-fail-");
     const stateDir = await makeTempDir("asm-java-cp-compile-fail-state-");
     const port = await getFreePort();
@@ -862,7 +863,7 @@ public class OrderApplication {}`
     managers.push(manager);
     manager.fastCompiler.compileService = async () =>
       ({
-        ok: false,
+        ok: scenario === "缺少主类",
         serviceId: "order-service/order-service",
         strategy: "mvn",
         durationMs: 9,
@@ -873,14 +874,40 @@ public class OrderApplication {}`
         message: "mvn compile failed with 1 error(s).",
       }) satisfies CompileServiceResult;
 
-    const started = await manager.startService({
-      projectRoot: rootDir,
-      serviceName: "order-service",
-      timeoutMs: 3000,
-    });
-    expect(started.ready, started.message).toBe(false);
-    expect(started.message).toContain("首次启动自动编译失败");
-    expect(started.message).toContain("mvn compile failed");
+    const options = { projectRoot: rootDir, serviceName: "order-service", timeoutMs: 3000 };
+    const launch = vi.spyOn(manager as unknown as { buildLaunchSpec(): Promise<unknown> }, "buildLaunchSpec");
+    if (scenario === "取消") {
+      const queue = new TaskQueue();
+      let ready!: (pid: number) => void;
+      const live = new Promise<number>(r => { ready = r; });
+      const original = manager.fastCompiler.compileService;
+      manager.fastCompiler.compileService = async (...args) => {
+        const script = "console.log(process.pid);setInterval(()=>{},10000)";
+        await runBuildProcess({ cwd: rootDir, bin: process.execPath, args: ["-e", script] }, process.env,
+          undefined, line => ready(Number(line)));
+        return original(...args);
+      };
+      const task = queue.enqueue({ kind: "start", ...options }, () => manager.startService(options));
+      const pid = await live;
+      const running = queue.snapshot().running[0];
+      expect(running).toMatchObject({ cancellable: true, progress: { phase: "compiling" } });
+      const [svc] = await manager.listServices(rootDir);
+      expect(svc).toMatchObject({ status: "starting", processState: "stopped", progress: { phase: "compiling" } });
+      expect(svc.pid).toBeUndefined();
+      expect(svc.startedAt).toBeUndefined();
+      const rejected = expect(task).rejects.toThrow();
+      queue.cancel(running.id);
+      await rejected;
+      expect(queue.snapshot().recent[0].status).toBe("cancelled");
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect((await manager.listServices(rootDir))[0].status).toBe("stopped");
+    } else {
+      const started = await manager.startService(options);
+      expect(started.ready).toBe(false);
+      expect(started.failureStage).toBe("build");
+      expect(started.message).toContain(scenario === "缺少主类" ? "自动编译后仍缺少" : "cannot find symbol");
+    }
+    expect(launch).not.toHaveBeenCalled();
   });
 });
 

@@ -150,6 +150,7 @@ export interface RuntimeReadiness {
 }
 
 export interface ServiceRuntimeInfo extends Partial<RuntimeReadiness>, Partial<ReturnType<import("./runtime/operationHistory.js").OperationHistory["snapshot"]>> {
+  progress?: BuildProgress;
   projectId?: string;
   targetId?: string;
   serviceName?: string;
@@ -346,6 +347,9 @@ export interface StartServiceOptions {
 }
 
 export interface StartServiceResult {
+  failureStage?: "build";
+  monitoring?: boolean;
+  cancelled?: boolean;
   exitCode?: number | null;
   service: ServiceRuntimeInfo;
   ready: boolean;
@@ -681,7 +685,16 @@ export interface QueueTaskSpec {
   source?: QueueTaskSource;
 }
 
+export interface BuildProgress {
+  phase: "compiling" | "starting" | "waiting";
+  startedAt: number;
+  lastOutputAt?: number;
+  lastOutput?: string;
+  quiet?: boolean;
+}
+
 export interface QueueTask {
+  progress?: BuildProgress;
   opId: string;
   targetId: string;
   projectId: string;
@@ -736,6 +749,7 @@ export type DaemonEvent =
   | { type: "projects_changed"; timestamp: string; projects: string[] }
   | {
       type: "service_status";
+      progress?: BuildProgress;
       needsBuild?: boolean;
       missingDependencies?: boolean;
       readinessIssues?: ServiceRuntimeInfo["readinessIssues"];

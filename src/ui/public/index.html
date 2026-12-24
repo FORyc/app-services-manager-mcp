@@ -180,7 +180,7 @@
         <div class="log-service-tabs" id="logServiceTabs"></div>
         <div class="log-header">
           <div class="log-title">
-            <span class="dot dot-online" id="logStreamDot"></span>
+            <span class="dot dot-idle" id="logStreamDot"></span>
             <strong id="logServiceName">日志排查</strong>
             <div class="log-chrome hidden" aria-hidden="true">
               <button class="btn btn-xs btn-ghost" id="btnLogMin" title="最小化">最小化</button>
@@ -219,7 +219,7 @@
           </div>
           <button class="btn btn-xs btn-ghost" id="btnCloseLogs">关闭</button>
         </div>
-        <div class="operation-controls"><button class="op-pill" id="scopeChip"></button><button id="operationMore">加载更多</button></div>
+        <div class="operation-controls"><button class="op-pill" id="scopeChip"></button><button class="btn btn-xs btn-ghost" id="operationMore">加载更多</button></div>
         <pre class="log-body mono" id="operationLines"></pre>
         <pre class="log-body mono" id="logBody">暂无日志</pre>
         <div class="error-groups-body hidden" id="errorGroupsBody"></div>

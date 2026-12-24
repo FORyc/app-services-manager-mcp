@@ -34,6 +34,25 @@ function formatJsonResult(data: unknown) {
   };
 }
 
+function mirrorUrlForResponse(value: string | undefined): string | undefined {
+  if (value === undefined || value === "") return value;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return "[REDACTED]";
+    const sensitiveKeys = [...url.searchParams.keys()].filter(key =>
+      /token|secret|password|passwd|credential|signature|api[-_]?key|access[-_]?key|authorization/i.test(key) ||
+      /(?:^|[-_.])(?:auth(?:entication|key)?|key|sig|pwd|pass|user(?:name)?|session(?:[-_]?id)?|cookie|code|jwt|bearer)(?:$|[-_.])/i.test(key)
+    );
+    if (!url.username && !url.password && !sensitiveKeys.length) return value;
+    url.username = "";
+    url.password = "";
+    for (const key of sensitiveKeys) url.searchParams.delete(key);
+    return url.href;
+  } catch {
+    return "[REDACTED]";
+  }
+}
+
 function formatErrorResult(err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
   return {
@@ -92,7 +111,7 @@ function summarizeToolResult(result: ToolResultLike | undefined): { ok: boolean;
         (typeof data.message === "string" && data.message) ||
         (typeof data.error === "string" && data.error) ||
         "ready=false";
-      if (/without waiting/i.test(errText)) {
+      if (data.monitoring || data.cancelled || /without waiting/i.test(errText)) {
         return { ok: true, summary };
       }
       return { ok: false, summary, error: errText.slice(0, 2000) };
@@ -168,7 +187,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.11.1",
+    version: "0.11.2",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -708,7 +727,13 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
           gradles: inv.gradles,
           nodes: inv.nodes.map((n) => ({ major: n.major, version: n.version, nodeHome: n.nodeHome, source: n.source })),
           packageManagers: inv.packageManagers,
-          mirrors: inv.config.mirrors,
+          mirrors: {
+            preset: inv.config.mirrors.preset,
+            adoptiumBaseUrl: mirrorUrlForResponse(inv.config.mirrors.adoptiumBaseUrl),
+            mavenBaseUrl: mirrorUrlForResponse(inv.config.mirrors.mavenBaseUrl),
+            nodeBaseUrl: mirrorUrlForResponse(inv.config.mirrors.nodeBaseUrl),
+            npmRegistry: mirrorUrlForResponse(inv.config.mirrors.npmRegistry),
+          },
           projects,
         });
       } catch (err) {

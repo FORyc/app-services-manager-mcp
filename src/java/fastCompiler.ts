@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { spawnManagedProcess, killProcessTree } from "../runtime/processTree.js";
+import { buildExecution, runBuildProcess } from "../runtime/projectBuilder.js";
 import type { EnvManager } from "../runtime/envManager.js";
 import { sanitizeRuntimeClasspath, splitClasspath } from "./directJavaLaunch.js";
 import { preferReactorClasses } from "./mavenReactorClasspath.js";
@@ -41,40 +41,8 @@ function defaultCommandRunner(
   args: string[],
   options: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }
 ): Promise<CommandRunResult> {
-  return new Promise((resolve, reject) => {
-    const useShell =
-      process.platform === "win32" &&
-      (command.endsWith(".cmd") || command.endsWith(".bat") || command === "mvn" || command === "mvnd" || command === "gradle");
-    const child = spawnManagedProcess(command, args, {
-      cwd: options.cwd,
-      env: options.env ?? process.env,
-      shell: useShell,
-    });
-
-    let stdout = "";
-    let stderr = "";
-    const timeoutMs = options.timeoutMs ?? 180000;
-    const timer = setTimeout(() => {
-      if (child.pid) void killProcessTree(child.pid);
-      reject(new Error(`Command "${command} ${args.join(" ")}" timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref?.();
-
-    child.stdout?.on("data", (d: Buffer) => {
-      stdout += d.toString("utf8");
-    });
-    child.stderr?.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
-    });
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      resolve({ exitCode: code, stdout, stderr });
-    });
-  });
+  return runBuildProcess({ bin: command, args, cwd: options.cwd }, options.env ?? process.env,
+    undefined, undefined, undefined, options.timeoutMs);
 }
 
 function findExecutableOnPath(names: string[], env?: NodeJS.ProcessEnv): string | null {
@@ -608,6 +576,7 @@ export class FastCompiler {
           // javac-fast failed (could be Lombok/MapStruct annotation processing or cross-file ABI)
           fallbackReason = `javac-fast exited with code ${javacRes.exitCode}; falling back to full Maven compile`;
         } catch (err) {
+          buildExecution.getStore()?.signal?.throwIfAborted();
           fallbackReason = `javac-fast unavailable (${err instanceof Error ? err.message : String(err)})`;
         }
       }

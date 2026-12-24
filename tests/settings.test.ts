@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { DaemonServer } from "../src/daemon/server.js";
+import { DaemonServer, getStateFilePath } from "../src/daemon/server.js";
 import { VersionManager } from "../src/runtime/versionManager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -174,22 +174,21 @@ describe("UI close / stop Daemon setting", () => {
     } catch {
       return; // requires built dist
     }
-    const port = 47950 + Math.floor(Math.random() * 40);
-    const child = spawn(process.execPath, [cli, "daemon", "--port", String(port)], {
-      env: { ...process.env, SPRING_MCP_STATE_DIR: stateDir },
+    const child = spawn(process.execPath, [cli, "daemon", "--port", "0"], {
+      env: { ...process.env, APP_SERVICES_MCP_STATE_DIR: stateDir, SPRING_MCP_STATE_DIR: stateDir },
       stdio: "ignore",
     });
     children.push(child);
-    const base = "http://127.0.0.1:" + port;
-    let up = false;
-    for (let i = 0; i < 60 && !up; i++) {
-      try {
-        up = (await fetch(base + "/api/health")).ok;
-      } catch {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-    }
-    expect(up).toBe(true);
+    const base = await vi.waitFor(async () => {
+      const state = JSON.parse(await fs.readFile(getStateFilePath(stateDir), "utf8"));
+      expect(state.pid).toBe(child.pid);
+      const url = "http://127.0.0.1:" + state.port;
+      const health = await fetch(url + "/api/health");
+      expect(health.ok).toBe(true);
+      expect((await health.json()).pid).toBe(child.pid);
+      return url;
+    }, { timeout: 20000, interval: 100 });
+    const exited = new Promise(resolve => child.once("exit", resolve));
 
     const res = await fetch(base + "/api/shutdown", {
       method: "POST",
@@ -198,13 +197,6 @@ describe("UI close / stop Daemon setting", () => {
     });
     expect(res.status).toBe(200);
 
-    const exited = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), 5000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-    });
-    expect(exited).toBe(true);
+    expect(await exited).toBe(0);
   });
 });

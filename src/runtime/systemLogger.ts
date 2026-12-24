@@ -484,6 +484,7 @@ function matchesKeyword(obj: unknown, keyword?: string): boolean {
 }
 
 export class SystemLogger {
+  public sessionErrors = 0;
   public readonly stateDir: string;
   public readonly logDir: string;
   public readonly systemFile: RotatingJsonlFile<SystemLogEntry>;
@@ -537,6 +538,7 @@ export class SystemLogger {
     if (input.meta && typeof input.meta === "object") {
       entry.meta = sanitizeForLog(input.meta) as Record<string, unknown>;
     }
+    if (entry.level === "ERROR") this.sessionErrors++;
     this.systemFile.append(entry);
     this.emit("system", entry);
     return entry;

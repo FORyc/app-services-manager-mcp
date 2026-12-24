@@ -168,7 +168,19 @@ function formatUptime(sec) {
   return h + "h " + (m % 60) + "m";
 }
 
-async function api(url, options) {
+const pendingSubmissions = new Map();
+function api(url, options) {
+  if (!options?.method || options.method === "GET") return requestApi(url, options);
+  const key = JSON.stringify([options.method, url, options.body]);
+  if (pendingSubmissions.has(key)) {
+    showToast("相同操作正在处理中");
+    return pendingSubmissions.get(key);
+  }
+  const request = requestApi(url, options).finally(() => pendingSubmissions.delete(key));
+  pendingSubmissions.set(key, request);
+  return request;
+}
+async function requestApi(url, options) {
   const headers = new Headers(options && options.headers);
   if (!headers.has("x-asm-client")) headers.set("x-asm-client", "ui");
   const res = await fetch(url, { ...(options || {}), headers });
@@ -233,7 +245,11 @@ function renderQueueChrome() {
   if (card) card.classList.toggle("is-paused", Boolean(q && q.config.paused));
 }
 
+let refreshSequence = 0;
+let lastAppliedRefresh = 0;
 async function refreshAll() {
+  const sequence = ++refreshSequence;
+  const project = state.selectedProject;
   const snapUrl = state.selectedProject
     ? "/api/snapshot?projectRoot=" + encodeURIComponent(state.selectedProject)
     : "/api/snapshot";
@@ -258,6 +274,8 @@ async function refreshAll() {
       launchGroups: lgRes.groups || [],
     };
   }
+  if (sequence < lastAppliedRefresh || project !== state.selectedProject) return;
+  lastAppliedRefresh = sequence;
   state.launchGroups = snap.launchGroups || [];
   state.projects = snap.projects || [];
   state.services = snap.services || [];
@@ -424,8 +442,8 @@ function renderSidebar() {
         </div>
         <div class="project-meta">
           <span class="pill-count">${p.running}/${p.totalServices}</span>
-          <button class="icon-btn" data-rescan="${escapeHtml(p.path)}" title="重新扫描">↻</button>
-          <button class="icon-btn danger" data-remove="${escapeHtml(p.path)}" title="移除项目">✕</button>
+          <button class="icon-btn" ${state.busyKeys.has("rescan:" + p.path) ? "disabled" : ""} data-rescan="${escapeHtml(p.path)}" title="重新扫描">↻</button>
+          <button class="icon-btn danger" ${state.busyKeys.has("remove:" + p.path) ? "disabled" : ""} data-remove="${escapeHtml(p.path)}" title="移除项目">✕</button>
         </div>
       </div>
     `;
@@ -512,16 +530,17 @@ function findServiceByKey(key) {
 
 function buildButton(action,label,svc) {
   const preview = svc?.readinessIssues?.find(issue=>issue.action === (action === "build" ? "full_build" : action))?.commandPreview || label;
-  return '<button class="btn btn-xs readiness-action" title="'+escapeHtml(preview)+'" data-build="'+action+'" data-service="'+escapeHtml(svc ? serviceKey(svc) : "")+'">'+label+'</button>';
+  const busy = state.busyKeys.has(JSON.stringify([action, svc?.projectRoot || state.selectedProject, svc?.name]));
+  return '<button class="btn btn-xs readiness-action" '+(busy ? 'disabled aria-busy="true"' : '')+' title="'+escapeHtml(preview)+'" data-build="'+action+'" data-service="'+escapeHtml(svc ? serviceKey(svc) : "")+'">'+label+'</button>';
 }
 function readinessActions(svc) {
   const task = findQueueTaskForService(svc.projectRoot,svc.name);
-  if (task && ["install","full_build","incremental_build"].includes(task.kind)) {
-    return buildButton("logs",QUEUE_KIND_LABELS[task.kind]+"中 · 查看日志",svc) + (task.cancellable === true ? buildButton("cancel","取消",svc) : '<button disabled title="为避免误杀外部进程，当前任务不支持中途取消">不可取消</button>');
+  if (task && (task.progress?.phase === "compiling" || ["install","full_build","incremental_build"].includes(task.kind))) {
+    return buildButton("logs",(task.progress ? progressLabel(task.progress) : QUEUE_KIND_LABELS[task.kind]+"中")+" · 查看日志",svc) + (task.cancellable === true ? buildButton("cancel","取消",svc) : '<button class="btn btn-xs btn-ghost" disabled title="为避免误杀外部进程，当前任务不支持中途取消">不可取消</button>');
   }
   const recent = state.queue?.recent?.find(t=>t.serviceName === svc.name && t.projectRoot === svc.projectRoot && ["install","full_build","incremental_build"].includes(t.kind));
   if (recent?.status === "failed" && (svc.missingDependencies || svc.needsBuild)) return buildButton("logs",QUEUE_KIND_LABELS[recent.kind]+"失败 · 查看日志",svc);
-  return (svc.missingDependencies ? buildButton("install","缺依赖 · 点击安装",svc) : "") + (svc.needsBuild ? buildButton("build","未编译 · 点击构建",svc) : "");
+  return (svc.missingDependencies ? buildButton("install","缺依赖 · 点击安装",svc) : "") + (svc.needsBuild ? '<span class="badge">未编译</span>' : "");
 }
 document.addEventListener("click", event => {
   const btn = event.target.closest("[data-build]");
@@ -535,7 +554,11 @@ document.addEventListener("click", event => {
   }
   if (btn.dataset.build === "initialize") {
     const project = state.selectedProject;
-    void queueTitleBuild("install",project).then(()=>queueTitleBuild("build",project)).catch(e=>showToast(e.message));
+    const key = JSON.stringify(["initialize", project, null]);
+    if (state.busyKeys.has(key)) return showToast("初始化正在处理中");
+    state.busyKeys.add(key);
+    void queueTitleBuild("install",project).then(()=>queueTitleBuild("build",project)).catch(e=>showToast(e.message))
+      .finally(() => { state.busyKeys.delete(key); renderServices(); });
     return;
   }
   if (btn.dataset.build === "logs" && svc) return openLogDrawer(svc.projectRoot,svc.name);
@@ -544,15 +567,15 @@ document.addEventListener("click", event => {
     if (task?.cancellable === true) void api("/api/queue/"+encodeURIComponent(task.id)+"/cancel",{method:"POST"}).catch(e=>showToast(e.message));
     return;
   }
-  void queueTitleBuild(btn.dataset.build, svc?.projectRoot || state.selectedProject, svc).catch(e=>showToast(e.message));
+  void queueTitleBuild(btn.dataset.build, btn.dataset.projectRoot || svc?.projectRoot || state.selectedProject, svc).catch(e=>showToast(e.message));
 },true);
-function warnAndQueueBadges(svc) {
+function warnAndQueueBadges(svc, compactBuild = false) {
   const warnBadges = (svc.envWarnings || []).filter(w => !(svc.missingDependencies && w === "缺少 node_modules"))
     .map((w) => `<span class="badge badge-warn badge-must" title="运行环境提示">⚠ ${escapeHtml(w)}</span>`)
     .join("");
   const qt = findQueueTaskForService(svc.projectRoot, svc.name);
-  const queueBadge = qt
-    ? `<span class="badge badge-queue badge-must">${qt.status === "running" ? "执行中" : "排队中"} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`
+  const queueBadge = qt && !compactBuild
+    ? `<span class="badge badge-queue badge-must">${qt.progress ? progressLabel(qt.progress) : qt.status === "running" ? "执行中" : "排队中"} · ${escapeHtml(QUEUE_KIND_LABELS[qt.kind] || qt.kind)}</span>`
     : "";
   const ovBadge = svc.hasOverride
     ? `<span class="badge badge-override badge-must">已覆盖</span>`
@@ -571,19 +594,21 @@ function warnAndQueueBadges(svc) {
         ? `<span class="badge badge-mw-miss" title="${escapeHtml(mwMiss.map((m) => mwLabel(m) + " :" + m.port).join("\n"))}">缺 ${mwMiss.length} 项依赖</span>`
         : "";
   const portBusy =
-    svc.status === "external_running" || svc.portOccupant
+    hasPortConflict(svc)
       ? `<span class="badge badge-port-busy badge-must" data-open-conflict="1">端口被占</span>`
       : "";
-  return readinessActions(svc) + warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + mwBadge + portBusy;
+  return (compactBuild ? "" : readinessActions(svc)) + warnBadges + queueBadge + ovBadge + pendingBadge + waitBadge + mwBadge + portBusy;
 }
 
 function renderServiceCard(svc) {
       const key = serviceKey(svc);
       const busy = state.busyKeys.has(key);
       const isRunning = svc.status === "running";
-      const isStarting = svc.status === "starting";
+      const isStarting = svc.status === "starting" || isQueuedStart(svc);
       const isExternal = svc.status === "external_running";
-      const statusLabel = STATUS_LABELS[svc.status] || svc.status;
+      const progress = serviceProgress(svc);
+      const compiling = progress?.phase === "compiling";
+      const statusLabel = compiling ? "编译中" : serviceStatusLabel(svc);
 
       const isFrontend = svc.kind === "frontend";
       const isPython = svc.kind === "python";
@@ -634,7 +659,7 @@ function renderServiceCard(svc) {
         : !isFrontend && svc.requiredJavaVersion
           ? `<span class="badge mono">Java ${escapeHtml(svc.requiredJavaVersion)}</span>`
           : "";
-      const mustBadges = warnAndQueueBadges(svc);
+      const mustBadges = warnAndQueueBadges(svc, compiling);
 
       const paramChips = [];
       if (svc.jvmArgs && svc.jvmArgs.length > 0) {
@@ -660,15 +685,18 @@ function renderServiceCard(svc) {
 
       const active = state.selectedServiceKey === key ? " active" : "";
       return `
-        <div class="service-card service-row${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
+        <div class="service-card service-row${compiling ? " is-compiling" : ""}${active}" data-key="${escapeHtml(key)}" data-select-service="${escapeHtml(key)}">
           ${state.selectedLaunchGroupId ? "" : `<input type="checkbox" data-check-service="${escapeHtml(selectionId(svc))}" aria-label="选择 ${escapeHtml(projectLabel(svc.projectRoot) + " / " + svc.name)}" ${state.checkedServices.has(selectionId(svc)) ? "checked" : ""}>`}
           <div class="service-top">
             <div class="service-id">
+              ${compiling ? '<div class="build-summary">' : ""}
               <span class="status-pill status-${svc.status} readiness-${escapeHtml(svc.readinessState)}" title="${escapeHtml([svc.readinessDetail,svc.readinessCheckedAt].filter(Boolean).join(" · "))}">
                 <span class="dot ${isRunning ? "dot-online" : svc.status === "failed" ? "dot-offline" : "dot-idle"}"></span>
-                ${statusLabel}${(isRunning || svc.readinessState === "ownership_suspect") && readinessLabels[svc.readinessState] ? " · " + readinessLabels[svc.readinessState] : ""}
+                ${statusLabel}${!compiling && (isRunning || svc.readinessState === "ownership_suspect") && readinessLabels[svc.readinessState] ? " · " + readinessLabels[svc.readinessState] : ""}
               </span>
-              <span class="service-name">${escapeHtml(svc.name)}</span>
+              ${compiling ? '<div class="build-identity">' : ""}
+              <span class="service-name" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</span>
+              ${compiling ? `<small class="log-meta">${buildElapsed(progress)}${progress.quiet ? " · 暂无新输出" : ""}</small></div></div>` : ""}
               ${svc.lastFailure ? `<button class="failure-link" data-failure-key="${escapeHtml(key)}">${failureLabels[svc.lastFailure.stage]} · 看摘要</button>` : ""}
               ${feBadge}
               ${isPython || isGo ? "" : `<span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>`}
@@ -685,10 +713,12 @@ function renderServiceCard(svc) {
                 : ""
             }
             ${
-              isRunning
-                ? `<button class="btn btn-xs btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
+              isStarting && serviceProgress(svc)?.phase === "compiling"
+                ? "" : isRunning || isStarting
+                ? `<button class="btn btn-xs btn-danger" ${state.busyKeys.has("stop:" + key) ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
                 : ""
             }
+            ${compiling && findQueueTaskForService(svc.projectRoot, svc.name)?.cancellable ? buildButton("cancel","取消",svc) : ""}
             <button class="btn btn-xs btn-ghost" data-action="logs" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">日志</button>
           </div>
           <select class="hidden" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
@@ -696,6 +726,37 @@ function renderServiceCard(svc) {
       `;
     }
 
+function isQueuedStart(svc) {
+  const task = findQueueTaskForService(svc.projectRoot, svc.name);
+  return task?.status === "running" && ["start","restart"].includes(task.kind) && !!task.progress;
+}
+
+function serviceProgress(svc) {
+  return findQueueTaskForService(svc.projectRoot, svc.name)?.progress || svc.progress;
+}
+
+function progressLabel(progress) {
+  if (progress.phase === "compiling") return progress.quiet ? "编译仍在运行，暂时没有新输出" : "编译中";
+  if (progress.phase === "starting") return "启动中";
+  return Date.now() - progress.startedAt >= 90000 ? "启动较慢 · 等待就绪" : "等待就绪";
+}
+
+function buildElapsed(progress) {
+  const elapsed = Math.floor((Date.now() - progress.startedAt) / 1000);
+  return `已耗时 <span data-build-start="${Number(progress.startedAt)}">${elapsed}</span> 秒`;
+}
+
+function buildDetails(progress) {
+  if (progress?.phase !== "compiling") return "";
+  return `<span class="log-meta">${buildElapsed(progress)}${progress.lastOutputAt ? " · 最后输出 " + fmtTime(new Date(progress.lastOutputAt).toISOString()) + " " + escapeHtml(progress.lastOutput) : ""}</span>`;
+}
+
+function serviceStatusLabel(svc) {
+  const progress = serviceProgress(svc);
+  if (progress) return progressLabel(progress);
+  if (svc.status === "starting" && svc.uptimeSeconds >= 90) return "启动较慢 · 等待就绪 " + formatUptime(svc.uptimeSeconds);
+  return STATUS_LABELS[svc.status] || svc.status;
+}
 const readinessLabels = { ready:"已就绪", port_listening:"端口已监听", pending:"就绪中", ownership_suspect:"进程归属存疑", unknown:"就绪状态未知" };
 const failureLabels = { install:"依赖安装失败", build:"构建失败", start:"启动失败", unknown:"操作失败" };
 let operationView;
@@ -712,7 +773,7 @@ function failureCard(f) {
   const exit = f.exitCode == null ? "退出码未知" : "exit " + f.exitCode;
   return `<section class="failure-card" tabindex="-1"><strong>${failureLabels[f.stage]}</strong> · ${escapeHtml(exit)} ${opPill(f.opId)}
     <pre title="${escapeHtml(f.firstFatalError)}">${escapeHtml(f.firstFatalError || "未提取到明确致命错误行，请查看本次完整日志")}</pre>
-    ${f.suggestion ? "<p>" + escapeHtml(f.suggestion) + "</p>" : ""}${opPill(f.opId,"查看本次日志")} <button data-copy-summary="${escapeHtml([f.opId,failureLabels[f.stage],exit,f.firstFatalError].filter(Boolean).join("\n"))}">复制摘要</button></section>`;
+    ${f.suggestion ? "<p>" + escapeHtml(f.suggestion) + "</p>" : ""}${opPill(f.opId,"查看本次日志")} <button class="btn btn-xs btn-ghost" data-copy-summary="${escapeHtml([f.opId,failureLabels[f.stage],exit,f.firstFatalError].filter(Boolean).join("\n"))}">复制摘要</button></section>`;
 }
 function renderDetailDrawer() {
   const drawer = document.getElementById("detailDrawer");
@@ -720,6 +781,7 @@ function renderDetailDrawer() {
   if (!drawer || !body) return;
   const svc = state.selectedServiceKey ? findServiceByKey(state.selectedServiceKey) : null;
   if (!svc) {
+    renderPortConflictBanner(null);
     drawer.classList.add("hidden");
     return;
   }
@@ -728,10 +790,10 @@ function renderDetailDrawer() {
   const busy = state.busyKeys.has(key);
   const isFrontend = svc.kind === "frontend";
   const isRunning = svc.status === "running";
-  const isStarting = svc.status === "starting";
+  const isStarting = svc.status === "starting" || isQueuedStart(svc);
   const isExternal = svc.status === "external_running";
   document.getElementById("detailTitle").textContent = svc.name;
-  document.getElementById("detailSubtitle").innerHTML = breadcrumb(svc) + (svc.lastOperation ? " · 最近操作 " + opPill(svc.lastOperation.opId) + ` <button data-copy-summary="${escapeHtml(svc.lastOperation.opId)}">复制</button>` : "");
+  document.getElementById("detailSubtitle").innerHTML = breadcrumb(svc) + (svc.lastOperation ? " · 最近操作 " + opPill(svc.lastOperation.opId) + ` <button class="btn btn-xs btn-ghost" data-copy-summary="${escapeHtml(svc.lastOperation.opId)}">复制</button>` : "");
   const headBadges = document.getElementById("detailHeadBadges");
   if (headBadges) {
     headBadges.innerHTML =
@@ -769,10 +831,11 @@ function renderDetailDrawer() {
   body.innerHTML = `
     ${failureCard(operationView && operationView.targetId === svc.targetId ? operationView.failureSummary : svc.lastFailure)}
     <div class="ready-diagnostics"><div>进程状态　${escapeHtml(STATUS_LABELS[svc.processState || svc.status])} · PID ${escapeHtml(svc.pid ?? "未知")} · ${formatUptime(svc.uptimeSeconds)}</div>
-    <div>就绪状态　${readinessLabels[svc.readinessState] || "未知"} · ${escapeHtml(svc.readinessDetail)}</div>
-    <div>检测时间　${svc.readinessCheckedAt ? fmtTime(svc.readinessCheckedAt) : "未知"} <button data-recheck title="重新检测">↻</button></div>
+    <div>就绪状态　${svc.status === "starting" ? serviceStatusLabel(svc) + " · " : ""}${readinessLabels[svc.readinessState] || "未知"} · ${escapeHtml(svc.readinessDetail)}</div>
+    ${buildDetails(serviceProgress(svc))}
+    <div>检测时间　${svc.readinessCheckedAt ? fmtTime(svc.readinessCheckedAt) : "未知"} <button class="btn btn-xs btn-ghost" aria-label="重新检测" data-recheck title="重新检测">↻</button></div>
     ${svc.readinessState === "ownership_suspect" ? `<div class="ownership-warning">受管 PID ${escapeHtml(svc.managedPid ?? "未知")} · 监听 PID ${escapeHtml(svc.listenerPid ?? "未知")}</div>` : ""}</div>
-    ${svc.missingDependencies || svc.needsBuild ? '<div class="readiness-guide">'+readinessActions(svc)+(svc.readinessIssues || []).map(issue=>'<small class="mono">'+escapeHtml(issue.commandPreview || issue.label)+'</small>').join("")+'</div>' : ""}
+    ${svc.missingDependencies || svc.needsBuild ? '<div class="readiness-guide">'+(svc.readinessIssues || []).map(issue=>'<small class="mono">'+escapeHtml(issue.commandPreview || issue.label)+'</small>').join("")+'</div>' : ""}
     <div class="service-badges">${warnAndQueueBadges(svc)}</div>
     <div class="service-specs">
       <span class="spec-item">端口: <strong>${portHtml}</strong></span>
@@ -786,7 +849,7 @@ function renderDetailDrawer() {
     ${renderLocalDepsBlock(svc)}
     <select class="select select-sm" data-profile-for="${escapeHtml(key)}">${profileOptions}</select>
     <div class="service-actions" style="flex-wrap:wrap">
-      ${buildButton("install","安装依赖",svc)} ${svc.kind !== "python" ? buildButton("build","全量编译",svc) : ""}
+      ${buildButton("install","安装依赖",svc)}
       ${restartNow}
       ${
         !isRunning && !isStarting && !isExternal
@@ -796,8 +859,9 @@ function renderDetailDrawer() {
       }
       ${
         isRunning
-          ? `<button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">重启</button>
-             <button class="btn btn-sm btn-danger" ${busy ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
+          ? `<button class="btn btn-sm btn-secondary" ${busy ? "disabled" : ""} data-action="restart" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">重启</button>` : ""
+      }
+      ${isStarting && serviceProgress(svc)?.phase === "compiling" ? "" : isRunning || isStarting ? `<button class="btn btn-sm btn-danger" ${state.busyKeys.has("stop:" + key) ? "disabled" : ""} data-action="stop" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">停止</button>`
           : ""
       }
       ${
@@ -817,19 +881,41 @@ function renderDetailDrawer() {
   `;
 }
 
+function hasPortConflict(svc) {
+  if (!svc) return false;
+  if (svc.managedPid && svc.listenerPid === svc.managedPid) return false;
+  if (svc.status === "starting" || svc.status === "running") {
+    return !!(svc.managedPid && svc.listenerPid && svc.readinessState === "ownership_suspect");
+  }
+  return svc.status === "external_running" || !!svc.portOccupant;
+}
+
+function diagnoseServicePort(svc) {
+  return api("/api/ports/diagnose?" + new URLSearchParams({projectRoot: svc.projectRoot, serviceName: svc.name}));
+}
+
 function renderPortConflictBanner(svc) {
   const el = document.getElementById("detailConflict");
   if (!el) return;
-  const occupied = svc.status === "external_running" || svc.portOccupant;
-  if (!occupied) {
+  const pid = svc?.listenerPid || svc?.portOccupant?.pid || svc?.externalProcess?.pid;
+  let view = state.portOccupantCache;
+  if (view?.svc !== svc || view?.pid !== pid || view?.port !== svc?.port || !hasPortConflict(svc)) {
+    state.portOccupantCache = view = null;
+    state.portKillArmed = null;
+  }
+  if (!hasPortConflict(svc) || view?.vacant) {
     el.classList.add("hidden");
     el.innerHTML = "";
     return;
   }
   el.classList.remove("hidden");
-  const occ = state.portOccupantCache && state.portOccupantCache.key === serviceKey(svc) ? state.portOccupantCache.occupant : svc.portOccupant;
-  const pid = occ && occ.pid ? occ.pid : svc.externalProcess && svc.externalProcess.pid;
-  const canKill = occ && occ.canKill;
+  if (!view) {
+    view = state.portOccupantCache = { svc, pid, port: svc.port, occupant: null };
+    void loadPortOccupant(view);
+  }
+  const occ = view.occupant;
+  const displayPid = occ?.pid || pid;
+  const canKill = occ?.canKill && occ.pid;
   const deny = occ && occ.denyReason;
   const armed = state.portKillArmed && state.portKillArmed.key === serviceKey(svc);
   const armedAction = armed ? state.portKillArmed.action : "";
@@ -837,29 +923,40 @@ function renderPortConflictBanner(svc) {
   const releaseLabel = armed && armedAction === "release" ? `确认终止 PID ${armedPid}?` : "释放端口";
   const startLabel = armed && armedAction === "release-start" ? `确认终止 PID ${armedPid}?` : "释放并启动";
   el.innerHTML = `
-    <div><strong>端口 ${svc.port} 被占用</strong> · ${escapeHtml((occ && occ.processName) || "未知进程")} · PID ${pid || "?"}</div>
+    <div><strong>端口 ${svc.port} 被占用</strong> · ${escapeHtml((occ && occ.processName) || "未知进程")} · PID ${displayPid || "?"}</div>
     ${occ && occ.commandLine ? `<div class="conflict-cmd">${escapeHtml(occ.commandLine)}</div>` : ""}
     ${deny ? `<div class="ov-hint">${escapeHtml(deny)}</div>` : ""}
     <div class="port-conflict-actions">
-      <button class="btn btn-xs btn-danger-outline" data-port-action="release" ${!canKill || !pid ? "disabled" : ""}>${releaseLabel}</button>
-      <button class="btn btn-xs btn-danger-outline" data-port-action="release-start" ${!canKill || !pid ? "disabled" : ""}>${startLabel}</button>
+      <button class="btn btn-xs btn-danger-outline" data-port-action="release" ${!canKill ? "disabled" : ""}>${releaseLabel}</button>
+      <button class="btn btn-xs btn-danger-outline" data-port-action="release-start" ${!canKill ? "disabled" : ""}>${startLabel}</button>
     </div>
   `;
-  if (occupied && (!occ || !occ.processName)) void loadPortOccupant(svc);
+
 }
 
-async function loadPortOccupant(svc) {
+function isCurrentPortView(view) {
+  if (!view || view !== state.portOccupantCache) return false;
+  const svc = findServiceByKey(state.selectedServiceKey);
+  return svc === view.svc && svc.port === view.port && hasPortConflict(svc)
+    && (svc.listenerPid || svc.portOccupant?.pid || svc.externalProcess?.pid) === view.pid;
+}
+
+async function loadPortOccupant(view) {
   try {
-    const res = await api(
-      "/api/ports/diagnose?projectRoot=" +
-        encodeURIComponent(svc.projectRoot) +
-        "&serviceName=" +
-        encodeURIComponent(svc.name)
-    );
-    state.portOccupantCache = { key: serviceKey(svc), occupant: res.occupant };
-    if (state.selectedServiceKey === serviceKey(svc)) renderPortConflictBanner(svc);
+    const { occupant } = await diagnoseServicePort(view.svc);
+    if (!isCurrentPortView(view)) return;
+    if (!occupant) {
+      view.vacant = true;
+      state.portKillArmed = null;
+      renderPortConflictBanner(view.svc);
+      return;
+    }
+    if (occupant.port === view.port && (!view.pid || occupant.pid === view.pid)) {
+      view.occupant = occupant;
+      renderPortConflictBanner(view.svc);
+    }
   } catch {
-    // ignore
+    // 诊断不可用时保留快照提示，禁用释放按钮。
   }
 }
 
@@ -966,10 +1063,11 @@ function renderProjectGroup(project, services) {
           <span class="pill-count ${running > 0 ? "pill-running" : ""}">${running} / ${total} 运行中</span>
         </div>
         <div class="project-group-actions">
+          <button class="btn btn-xs btn-secondary" data-build="build" data-project-root="${escapeHtml(project.path)}" ${state.busyKeys.has(JSON.stringify(["build",project.path,null])) ? "disabled" : ""}>全量编译</button>
           <button class="btn btn-xs btn-success" data-action="start-all" data-root="${escapeHtml(project.path)}" title="将已停止服务按队列并发逐个启动">全部启动</button>
           <button class="btn btn-xs btn-ghost" data-action="stop-all" data-root="${escapeHtml(project.path)}" title="立即停止本项目受管运行中的服务（不排队）">全部停止</button>
-          <button class="btn btn-xs btn-ghost" data-rescan="${escapeHtml(project.path)}">重新扫描</button>
-          <button class="btn btn-xs btn-ghost danger-text" data-remove="${escapeHtml(project.path)}">移除项目</button>
+          <button class="btn btn-xs btn-ghost" ${state.busyKeys.has("rescan:" + project.path) ? "disabled" : ""} data-rescan="${escapeHtml(project.path)}">重新扫描</button>
+          <button class="btn btn-xs btn-ghost danger-text" ${state.busyKeys.has("remove:" + project.path) ? "disabled" : ""} data-remove="${escapeHtml(project.path)}">移除项目</button>
         </div>
       </header>
       <div class="project-group-body">${cards}</div>
@@ -1150,6 +1248,7 @@ async function handleCheckedServices(action) {
     state.pendingTwoStep = null;
   }
   for (const svc of targets) state.busyKeys.add(serviceKey(svc));
+  renderServices();
   const results = await Promise.allSettled(targets.map(s => {
     const profile = document.querySelector(`[data-profile-for="${CSS.escape(serviceKey(s))}"]`)?.value || undefined;
     return postServiceAction(action, s.projectRoot, s.name, action === "stop" ? undefined : profile);
@@ -1230,6 +1329,7 @@ function topoOrderMembers(members) {
 }
 
 setInterval(() => {
+  document.querySelectorAll("[data-build-start]").forEach(el => { el.textContent = String(Math.floor((Date.now() - Number(el.dataset.buildStart)) / 1000)); });
   document.querySelectorAll("[data-wait-start]").forEach(el => {
     el.textContent = String(Math.min(Number(el.dataset.waitLimit), Math.floor((Date.now() - Number(el.dataset.waitStart)) / 1000)));
   });
@@ -1321,7 +1421,7 @@ async function handleProjectBatchAction(action, projectRoot, opts) {
     ? state.services.filter((s) => s.projectRoot === projectRoot)
     : state.services;
   if (action === "start-all") {
-    const targets = svcs.filter((s) => s.status === "stopped" || s.status === "failed");
+    const targets = svcs.filter((s) => !state.busyKeys.has(serviceKey(s)) && (s.status === "stopped" || s.status === "failed"));
     if (targets.length === 0) {
       showToast("没有可启动的已停止服务");
       return;
@@ -1369,7 +1469,7 @@ async function handleProjectBatchAction(action, projectRoot, opts) {
     return;
   }
   if (action === "stop-all") {
-    const targets = svcs.filter((s) => s.status === "running" || s.status === "starting");
+    const targets = svcs.filter(s => !state.busyKeys.has("stop:" + serviceKey(s)) && (s.status === "running" || s.status === "starting"));
     if (targets.length === 0) {
       showToast("没有可停止的受管服务");
       return;
@@ -1385,6 +1485,9 @@ async function handleProjectBatchAction(action, projectRoot, opts) {
       return;
     }
     state.pendingTwoStep = null;
+    for (const s of targets) state.busyKeys.add("stop:" + serviceKey(s));
+    renderServices();
+    renderDetailDrawer();
     const results = await Promise.allSettled(
       targets.map((s) =>
         api("/services/stop", {
@@ -1395,6 +1498,7 @@ async function handleProjectBatchAction(action, projectRoot, opts) {
       )
     );
     const failed = results.filter((r) => r.status === "rejected").length;
+    for (const s of targets) state.busyKeys.delete("stop:" + serviceKey(s));
     showToast(failed ? `已停止部分服务（${failed} 个失败）` : `已停止 ${targets.length} 个服务`);
     await refreshAll();
   }
@@ -1406,6 +1510,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
     return;
   }
   const key = projectRoot + "::" + serviceName;
+  const selectionAtStart = state.selectedServiceKey;
   const profEl = document.querySelector(`[data-profile-for="${CSS.escape(key)}"]`);
   const profile = profEl && profEl.value ? profEl.value : undefined;
 
@@ -1432,7 +1537,9 @@ async function handleServiceAction(action, projectRoot, serviceName) {
     return;
   }
 
-  state.busyKeys.add(key);
+  const busyKey = action === "stop" ? "stop:" + key : key;
+  if (state.busyKeys.has(busyKey)) return showToast("相同操作正在处理中");
+  state.busyKeys.add(busyKey);
   renderServices();
   renderDetailDrawer();
   try {
@@ -1445,9 +1552,11 @@ async function handleServiceAction(action, projectRoot, serviceName) {
         showToast(res.message || (res.ready ? "启动成功" : "启动未就绪"), 4000);
       }
       if (res.portConflict) {
-        state.selectedServiceKey = key;
-        state.detailTab = "overview";
-        state.portOccupantCache = { key, occupant: res.portConflict.occupant };
+        if (state.selectedServiceKey === selectionAtStart) {
+          state.selectedServiceKey = key;
+          state.detailTab = "overview";
+        }
+
         renderDetailDrawer();
       } else if (!res.ready) openLogDrawer(projectRoot, serviceName);
     } else if (action === "restart") {
@@ -1499,7 +1608,7 @@ async function handleServiceAction(action, projectRoot, serviceName) {
   } catch (e) {
     showToast("操作失败: " + e.message, 4000);
   } finally {
-    state.busyKeys.delete(key);
+    state.busyKeys.delete(busyKey);
     await refreshAll();
   }
 }
@@ -1597,7 +1706,9 @@ function persistActiveLogFilters() {
 
 function logTabStatusDot(tab) {
   const svc = findServiceByKey(tab.key);
-  const st = svc ? svc.status : "stopped";
+  if (svc) tab.status = svc.status;
+  const st = tab.status;
+  if (st === "starting") return "dot-unready";
   if (st === "running" || st === "external_running") return "dot-online";
   if (st === "failed") return "dot-offline";
   return "dot-idle";
@@ -1610,6 +1721,9 @@ function renderLogServiceTabs() {
     el.innerHTML = "";
     return;
   }
+  const activeTab = state.logServiceTabs.find(tab => tab.key === state.activeLogServiceKey);
+  const dot = document.getElementById("logStreamDot");
+  if (dot) dot.className = "dot " + (activeTab ? logTabStatusDot(activeTab) : "dot-idle");
   el.innerHTML = state.logServiceTabs
     .map((tab) => {
       const active = tab.key === state.activeLogServiceKey ? " active" : "";
@@ -1652,6 +1766,8 @@ function applyActiveLogService(key) {
     closeLogDrawer();
     return;
   }
+  document.getElementById("logErrorCountBadge").classList.add("hidden");
+  for (const id of ["logBody","errorGroupsBody","logMeta","logDiskSize"]) document.getElementById(id).textContent = "";
   state.activeLogServiceKey = key;
   state.activeLogService = { projectRoot: tab.projectRoot, serviceName: tab.serviceName };
   state.logAutoScroll = tab.autoScroll;
@@ -1670,8 +1786,7 @@ function applyActiveLogService(key) {
   }
   document.getElementById("logDrawer").classList.remove("hidden");
   setLogTab(tab.view);
-  void fetchLogs();
-  void fetchLogErrors();
+  if (tab.view !== "errors") void fetchLogErrors();
   connectLogStream(tab.projectRoot, tab.serviceName);
   ensureLogPoller();
   renderLogServiceTabs();
@@ -1740,13 +1855,6 @@ function connectLogStream(projectRoot, serviceName) {
   if (new URLSearchParams(location.search).has("nosse")) return;
   const qs = new URLSearchParams({ projectRoot, serviceName });
   const es = new EventSource("/api/logs/stream?" + qs.toString());
-  const dot = document.getElementById("logStreamDot");
-  es.onopen = () => {
-    if (dot) dot.className = "dot dot-online";
-  };
-  es.onerror = () => {
-    if (dot) dot.className = "dot dot-idle";
-  };
   es.addEventListener("log_line", () => {
     if (state.logRefreshTimer || state.logEventSource !== es) return;
     state.logRefreshTimer = setTimeout(() => {
@@ -1770,12 +1878,16 @@ function openLogDrawer(projectRoot, serviceName, initialTab = "live") {
 }
 
 function closeLogDrawer() {
+  if (state.activityView === "logs") setActivityView("services");
   closeSysLogsModal();
   clearTimeout(sysState.refreshTimer);
   resetOperationView();
   state.activeLogService = null;
   state.activeLogServiceKey = null;
   state.logServiceTabs = [];
+  document.getElementById("logServiceName").textContent = "日志排查";
+  document.getElementById("logStreamDot").className = "dot dot-idle";
+  document.getElementById("logErrorCountBadge").classList.add("hidden");
   clearInterval(state.logTimer);
   closeLogStream();
   renderLogServiceTabs();
@@ -1828,14 +1940,16 @@ async function fetchLogs() {
   }
 }
 
+let logErrorsSequence = 0;
 async function fetchLogErrors() {
   if (!state.activeLogService) return;
   const target = state.activeLogService;
+  const request = ++logErrorsSequence;
   const { projectRoot, serviceName } = target;
   const qs = new URLSearchParams({ projectRoot, serviceName });
   try {
     const res = await api("/api/logs/errors?" + qs.toString());
-    if (state.activeLogService !== target) return;
+    if (state.activeLogService !== target || request !== logErrorsSequence) return;
     const badge = document.getElementById("logErrorCountBadge");
     if (res.totalErrors > 0) {
       badge.textContent = String(res.totalErrors);
@@ -1867,7 +1981,7 @@ async function fetchLogErrors() {
       )
       .join("");
   } catch (e) {
-    if (state.activeLogService !== target) return;
+    if (state.activeLogService !== target || request !== logErrorsSequence) return;
     document.getElementById("errorGroupsBody").textContent = "异常分析加载失败: " + e.message;
   }
 }
@@ -2280,7 +2394,29 @@ function connectSse() {
       }
     } catch {}
   });
-  es.addEventListener("service_status", () => {
+  es.addEventListener("service_status", ev => {
+    const event = JSON.parse(ev.data);
+    const tab = state.logServiceTabs.find(t => t.projectRoot === event.projectRoot && t.serviceName === event.serviceName);
+    if (tab) tab.status = event.status;
+    const service = findServiceByKey(makeLogServiceKey(event.projectRoot, event.serviceName));
+    if (service) {
+      const previous = service.progress;
+      if (service.status !== event.status) {
+        service.portOccupant = undefined;
+        service.listenerPid = undefined;
+        service.externalProcess = undefined;
+        if (state.selectedServiceKey === serviceKey(service)) state.portKillArmed = null;
+      }
+      service.status = event.status;
+      if (state.selectedServiceKey === serviceKey(service)) renderPortConflictBanner(service);
+      service.progress = event.progress;
+      if (event.progress?.phase === "compiling" && previous?.phase === "compiling") {
+        renderServices();
+        if (state.detailTab === "overview") renderDetailDrawer();
+        return;
+      }
+    }
+    renderLogServiceTabs();
     void refreshAll();
   });
   es.addEventListener("projects_changed", () => {
@@ -2327,13 +2463,7 @@ document.getElementById("projectNav").addEventListener("click", async (e) => {
   if (rescanBtn) {
     e.stopPropagation();
     const p = rescanBtn.getAttribute("data-rescan");
-    await api("/api/projects/rescan", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: p }),
-    });
-    showToast("重新扫描完成");
-    await refreshAll();
+    await changeProject("rescan", p);
     return;
   }
 
@@ -2358,13 +2488,7 @@ document.getElementById("projectNav").addEventListener("click", async (e) => {
     }
     state.pendingTwoStep = null;
     try {
-      await api("/api/projects", {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: p }),
-      });
-      showToast("已移除项目");
-      await refreshAll();
+      await changeProject("remove", p);
     } catch (err) {
       showToast(err.message, 4000);
     }
@@ -2421,13 +2545,7 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
   const rescanBtn = e.target.closest("[data-rescan]");
   if (rescanBtn) {
     e.stopPropagation();
-    await api("/api/projects/rescan", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: rescanBtn.getAttribute("data-rescan") }),
-    });
-    showToast("重新扫描完成");
-    await refreshAll();
+    await changeProject("rescan", rescanBtn.getAttribute("data-rescan"));
     return;
   }
   const removeBtn = e.target.closest("[data-remove]");
@@ -2451,13 +2569,7 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
     }
     state.pendingTwoStep = null;
     try {
-      await api("/api/projects", {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: p }),
-      });
-      showToast("已移除项目");
-      await refreshAll();
+      await changeProject("remove", p);
     } catch (err) {
       showToast(err.message, 4000);
     }
@@ -2780,10 +2892,11 @@ function fmtTime(ts) {
   return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()) + "." + p(d.getMilliseconds(), 3);
 }
 
+let badgeDaemon = 0;
 let lastKnownSysErrorCount = 0;
 function getAckedSysErrorCount() {
   try {
-    const v = Number.parseInt(localStorage.getItem("asm_acked_sys_errors") || "0", 10);
+    const v = Number.parseInt(localStorage.getItem("asm_acked_sys_errors_" + badgeDaemon) || "0", 10);
     return Number.isFinite(v) && v >= 0 ? v : 0;
   } catch {
     return 0;
@@ -2791,7 +2904,7 @@ function getAckedSysErrorCount() {
 }
 function setAckedSysErrorCount(n) {
   try {
-    localStorage.setItem("asm_acked_sys_errors", String(Math.max(0, n || 0)));
+    localStorage.setItem("asm_acked_sys_errors_" + badgeDaemon, String(Math.max(0, n || 0)));
   } catch {
     // ignore
   }
@@ -2811,10 +2924,16 @@ function updateSysErrBadge(count) {
   badge.classList.toggle("hidden", unread <= 0);
 }
 
+function applySysErrorCount(res) {
+  if (!res.daemonStartedAt || res.daemonStartedAt < badgeDaemon) return;
+  if (badgeDaemon !== res.daemonStartedAt) lastKnownSysErrorCount = 0;
+  badgeDaemon = res.daemonStartedAt;
+  updateSysErrBadge(Math.max(lastKnownSysErrorCount, res.sessionErrors));
+}
 async function refreshSysErrBadge() {
   try {
     const res = await api("/api/system-logs?level=ERROR&limit=1");
-    updateSysErrBadge(res.errorCount);
+    applySysErrorCount(res);
   } catch {
     // ignore
   }
@@ -2903,7 +3022,7 @@ async function fetchSystemLogs() {
   try {
     const res = await api("/api/system-logs?" + qs.toString());
     sysState.entries = res.entries || [];
-    updateSysErrBadge(res.errorCount);
+    applySysErrorCount(res);
     renderSystemLogs();
     if (sysState.tab === "system") {
       document.getElementById("sysLogsMeta").textContent = "匹配 " + res.total + " 条 · ERROR " + (res.errorCount || 0);
@@ -2958,7 +3077,7 @@ function setSysTab(tab) {
 }
 
 function scheduleSysRefresh() {
-  if (!document.getElementById("sysLogsLive").checked) return;
+  if (document.getElementById("logDrawer").classList.contains("hidden") || !["system","agent"].includes(state.activeLogTab) || !document.getElementById("sysLogsLive").checked) return;
   clearTimeout(sysState.refreshTimer);
   sysState.refreshTimer = setTimeout(refreshSysLogsPanel, 250);
 }
@@ -2967,6 +3086,7 @@ function connectSysLogStream() {
   if (sysNoSse() || sysState.es || typeof EventSource === "undefined") return;
   try {
     const es = new EventSource("/api/system-logs/stream");
+    es.onopen = refreshSysErrBadge;
     es.addEventListener("system_log", (ev) => {
       try {
         const e = JSON.parse(ev.data);
@@ -2982,6 +3102,7 @@ function connectSysLogStream() {
 }
 
 function openSysLogsModal(tab) {
+  if (state.activityView === "settings") setActivityView("logs");
   const drawer = document.getElementById("logDrawer");
   if (drawer) drawer.classList.remove("hidden");
   setLogTab(tab === "agent" ? "agent" : "system");
@@ -2992,10 +3113,7 @@ function openSysLogsModal(tab) {
 
 function closeSysLogsModal() {
   document.getElementById("sysLogsModal").classList.add("hidden");
-  if (sysState.es) {
-    sysState.es.close();
-    sysState.es = null;
-  }
+
 }
 
 document.getElementById("btnOpenSysLogs").addEventListener("click", () => openSysLogsModal("system"));
@@ -3043,8 +3161,8 @@ document.getElementById("btnClearSysLogs").addEventListener("click", async () =>
     body: JSON.stringify({ kind: sysState.tab }),
   });
   if (sysState.tab === "system") {
-    setAckedSysErrorCount(0);
-    updateSysErrBadge(0);
+    setAckedSysErrorCount(lastKnownSysErrorCount);
+    updateSysErrBadge(lastKnownSysErrorCount);
   }
   showToast("已清空" + label);
   void fetchSystemLogs();
@@ -3165,6 +3283,7 @@ window.addEventListener("unhandledrejection", (ev) => {
   };
 })();
 
+connectSysLogStream();
 setTimeout(() => void refreshSysErrBadge(), 300);
 
 
@@ -4423,7 +4542,9 @@ async function resetOverrideFromForm() {
 }
 
 async function handlePortRelease(svc, action) {
-  const occ = state.portOccupantCache && state.portOccupantCache.key === serviceKey(svc) ? state.portOccupantCache.occupant : svc.portOccupant;
+  const view = state.portOccupantCache;
+  if (!isCurrentPortView(view) || view.svc !== svc || !view.occupant?.canKill) return;
+  const occ = view.occupant;
   const currentPid = occ && occ.pid;
   const key = serviceKey(svc);
   if (!state.portKillArmed || state.portKillArmed.key !== key || state.portKillArmed.action !== action) {
@@ -4444,6 +4565,14 @@ async function handlePortRelease(svc, action) {
   }
   state.portKillArmed = null;
   try {
+    const { occupant } = await diagnoseServicePort(svc);
+    if (!isCurrentPortView(view)) return;
+    if (!occupant?.canKill || occupant.port !== view.port || occupant.pid !== armedPid) {
+      state.portOccupantCache = null;
+      renderPortConflictBanner(svc);
+      await refreshAll();
+      return;
+    }
     const res = await api("/api/ports/release", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -4704,7 +4833,7 @@ async function loadQueueSnapshot() {
       '">' +
       '<div class="queue-item-main">' +
       '<div class="queue-item-title">' +
-      escapeHtml(kind) +
+      escapeHtml(task.progress ? progressLabel(task.progress) : kind) +
       " · " +
       breadcrumb(task) + " " + opPill(task.opId) + (task.deduplicated === true || reusedOperations.has(task.opId) ? ' <span class="badge">复用已有操作</span>' : "") +
       "</div>" +
@@ -4713,6 +4842,7 @@ async function loadQueueSnapshot() {
       pos +
       dur +
       "</div>" +
+      buildDetails(task.progress) +
       (msg ? '<div class="queue-item-msg">' + escapeHtml(msg) + "</div>" : "") +
       "</div>" +
       '<div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">' +
@@ -4723,7 +4853,7 @@ async function loadQueueSnapshot() {
         ? '<button class="btn btn-xs btn-ghost danger-text" data-cancel-task="' +
           escapeHtml(task.id) +
           '">取消</button>'
-        : task.state === "finished" ? opPill(task.opId,"看日志") : `<button disabled title="为避免误杀外部进程，当前任务不支持中途取消">${task.state === "cancelling" ? "清理中…" : "不可取消"}</button>`) +
+        : task.state === "finished" ? opPill(task.opId,"看日志") : `<button class="btn btn-xs btn-ghost" disabled title="为避免误杀外部进程，当前任务不支持中途取消">${task.state === "cancelling" ? "清理中…" : "不可取消"}</button>`) +
       "</div></div>"
     );
   }
@@ -5609,6 +5739,11 @@ const titleMenus = {
 };
 async function queueTitleBuild(action, projectRoot, service) {
   if (!projectRoot) return showToast("请先选择项目或服务");
+  const buildKey = JSON.stringify([action, projectRoot, service?.name]);
+  if (state.busyKeys.has(buildKey)) return showToast("操作正在处理中");
+  state.busyKeys.add(buildKey);
+  renderServices();
+  renderDetailDrawer();
   const pending = api("/api/" + (service ? "services" : "projects") + "/" + (action === "install" ? "install" : "build"), {
     method:"POST", headers:{"content-type":"application/json"},
     body:JSON.stringify({projectRoot, serviceName:service?.name, mode:action === "incremental" ? "incremental" : "full"})
@@ -5625,7 +5760,7 @@ async function queueTitleBuild(action, projectRoot, service) {
   updateTab(prefix);
   try { await pending; updateTab(prefix+"✓ 完成 ("+((Date.now()-started)/1000).toFixed(1)+"s) "); }
   catch (error) { updateTab(prefix+"✕ 失败 "); throw error; }
-  finally { renderLogServiceTabs(); await refreshAll(); }
+  finally { state.busyKeys.delete(buildKey); renderServices(); renderDetailDrawer(); await refreshAll(); }
 }
 document.getElementById("projectBuildMenu").onchange = event => {
   const action = event.target.value;
@@ -5774,14 +5909,38 @@ function showCtxMenu(x, y, items) {
   };
 }
 
-async function removeProjectByPath(p) {
-  await api("/api/projects", {
-    method: "DELETE",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ path: p }),
-  });
-  showToast("已移除项目");
-  await refreshAll();
+async function changeProject(action, p) {
+  const key = action + ":" + p;
+  if (state.busyKeys.has(key)) return showToast("操作正在处理中");
+  state.busyKeys.add(key);
+  renderSidebar();
+  renderServices();
+  try {
+    const remove = action === "remove";
+    await api(remove ? "/api/projects" : "/api/projects/rescan", {
+      method: remove ? "DELETE" : "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: p }),
+    });
+    if (remove) {
+      lastAppliedRefresh = ++refreshSequence;
+      if (state.selectedProject === p) state.selectedProject = null;
+      if (state.launchGroups.find(group => group.id === state.selectedLaunchGroupId)?.projectRoot === p || state.editingLaunchGroup?.projectRoot === p) {
+        state.selectedLaunchGroupId = null;
+        state.editingLaunchGroup = null;
+      }
+      if (state.selectedServiceKey?.startsWith(p + "::")) state.selectedServiceKey = null;
+      for (const tab of [...state.logServiceTabs]) if (tab.projectRoot === p) closeOneLogServiceTab(tab.key);
+    }
+    showToast(remove ? "已移除项目" : "重新扫描完成");
+    await refreshAll();
+  } catch (error) {
+    showToast(error.message, 4000);
+  } finally {
+    state.busyKeys.delete(key);
+    renderSidebar();
+    renderServices();
+  }
 }
 
 document.addEventListener("contextmenu", (e) => {
@@ -5800,7 +5959,7 @@ document.addEventListener("contextmenu", (e) => {
         run: () => handleServiceAction("stop", svc.projectRoot, svc.name),
       },
       { id: "svc-restart:" + serviceKey(svc), label: "重启", run: () => handleServiceAction("restart", svc.projectRoot, svc.name) },
-      ...[["install","安装依赖"],...(svc.kind === "python" ? [] : [["build","全量编译"]]),...(["maven","gradle"].includes(svc.buildTool) ? [["incremental","增量编译"]] : [])].map(([action,label]) => ({id:action,label,run:()=>queueTitleBuild(action,svc.projectRoot,svc)})),
+      ...[["install","安装依赖"],...(["maven","gradle"].includes(svc.buildTool) ? [["incremental","增量编译"]] : [])].map(([action,label]) => ({id:action,label,run:()=>queueTitleBuild(action,svc.projectRoot,svc)})),
       { id: "svc-logs:" + serviceKey(svc), label: "日志", run: () => handleServiceAction("logs", svc.projectRoot, svc.name) },
     ]);
     return;
@@ -5815,13 +5974,7 @@ document.addEventListener("contextmenu", (e) => {
         id: "proj-rescan:" + p,
         label: "重新扫描",
         run: async () => {
-          await api("/api/projects/rescan", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ path: p }),
-          });
-          showToast("重新扫描完成");
-          await refreshAll();
+          await changeProject("rescan", p);
         },
       },
       ...[["install","安装项目依赖"],["build","全量编译项目"],["incremental","增量编译"]].map(([action,label]) => ({
@@ -5841,7 +5994,7 @@ document.addEventListener("contextmenu", (e) => {
         label: "移除项目",
         danger: true,
         confirm: "确认移除?",
-        run: () => removeProjectByPath(p),
+        run: () => changeProject("remove", p),
       },
     ]);
     return;
