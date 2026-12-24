@@ -1,3 +1,5 @@
+import { readPom } from "../java/mavenReactorClasspath.js";
+import { SCAN_MAX_MODULES } from "../discovery/scanLimits.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { RingLogBuffer } from "./logBuffer.js";
 import type { BuildProgress } from "../types.js";
@@ -118,7 +120,9 @@ export async function resolveBuildCommands(service: DiscoveredService, action: B
       if (install || (await manifest(workspace)).scripts?.build) cwd = workspace;
     }
     if (!install && !(await manifest(cwd)).scripts?.build) return [];
-    const pm = await packageManager(service);
+    if (effective?.preflightErrors.length) throw new Error(effective.preflightErrors.join("；"));
+    const manager = await packageManager(service);
+    const pm = effective?.packageManager === manager ? effective.packageManagerBin ?? manager : manager;
     return [install ? cmd(pm, "install") : cmd(pm, "run", "build")];
   }
   if (service.kind === "go") {
@@ -147,12 +151,33 @@ export async function resolveBuildCommands(service: DiscoveredService, action: B
   if (!maven && service.buildTool !== "gradle") return [];
   const args: string[] = [];
   if (maven) {
-    for (const parent of ancestors(service)) {
-      if (parent === cwd) continue;
-      const pom = path.join(parent, "pom.xml");
-      if (!await exists(pom)) continue;
-      const modules = (await fs.readFile(pom, "utf8")).replace(/<!--[\s\S]*?-->/g, "").matchAll(/<module>\s*([^<]+?)\s*<\/module>/g);
-      if (Array.from(modules).some(m => path.resolve(parent, m[1]) === cwd)) cwd = parent;
+    const root = await fs.realpath(service.projectRoot);
+    for (const candidate of [...ancestors(service)].reverse()) {
+      if (candidate === service.moduleDir) break;
+      const pending = [candidate];
+      const seen = new Set<string>();
+      while (pending.length) {
+        const dir = pending.pop()!;
+        const real = await fs.realpath(dir).catch(() => undefined);
+        if (!real || seen.has(real)) continue;
+        const inside = path.relative(root, real);
+        if (inside.split(path.sep)[0] === ".." || path.isAbsolute(inside)) continue;
+        if (seen.size >= SCAN_MAX_MODULES) throw new Error("Maven 模块数量超出扫描范围");
+        seen.add(real);
+        const pom = path.join(dir, "pom.xml");
+        const document = await readPom(pom);
+        const modules = document && Array.from(document.children).find(node => node.localName === "modules");
+        for (const module of Array.from(modules?.children ?? [])) {
+          if (module.localName !== "module" || !module.textContent?.trim()) continue;
+          const child = path.resolve(dir, module.textContent.trim());
+          const relative = path.relative(service.projectRoot, child);
+          if (relative.split(path.sep)[0] === ".." || path.isAbsolute(relative)) continue;
+          pending.push(child);
+          if (child === service.moduleDir) cwd = candidate;
+        }
+        if (cwd === candidate) break;
+      }
+      if (cwd === candidate) break;
     }
     if (!project && cwd !== service.moduleDir) {
       args.push("-pl", path.relative(cwd, service.moduleDir).split(path.sep).join("/"));

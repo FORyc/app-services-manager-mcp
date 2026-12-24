@@ -668,6 +668,8 @@ export async function discoverServices(
       if (override.actuatorBasePath !== undefined)
         existing.actuatorBasePath = override.actuatorBasePath;
       if (override.defaultProfile !== undefined) existing.defaultProfile = override.defaultProfile;
+      if (override.programArgs !== undefined) existing.programArgs = override.programArgs;
+      if (override.workingDirectory !== undefined) existing.workingDirectory = path.resolve(projectRoot, override.workingDirectory);
       if (override.jvmArgs !== undefined) existing.jvmArgs = override.jvmArgs;
       if (override.env !== undefined) existing.env = override.env;
       if (override.readiness !== undefined) existing.readiness = override.readiness;
@@ -696,6 +698,8 @@ export async function discoverServices(
         actuatorBasePath: override.actuatorBasePath ?? "/actuator",
         profiles: override.defaultProfile ? [override.defaultProfile] : [],
         defaultProfile: override.defaultProfile,
+        programArgs: override.programArgs,
+        workingDirectory: override.workingDirectory && path.resolve(projectRoot, override.workingDirectory),
         jvmArgs: override.jvmArgs,
         env: override.env,
         readiness: override.readiness,

@@ -4,7 +4,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import crossSpawn from "cross-spawn";
+const spawnSync = crossSpawn.sync;
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,7 +25,7 @@ try {
   const res = spawnSync(
     npmCmd,
     ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
-    { cwd: staging, stdio: "inherit", shell: process.platform === "win32" }
+    { cwd: staging, stdio: "inherit" }
   );
   if (res.status !== 0) {
     // Fall back to copying production deps from the local node_modules if the registry is unreachable.
@@ -32,7 +33,6 @@ try {
     const ls = spawnSync(npmCmd, ["ls", "--omit=dev", "--all", "--parseable"], {
       cwd: root,
       encoding: "utf8",
-      shell: process.platform === "win32",
     });
     const localNm = path.join(root, "node_modules");
     fs.mkdirSync(path.join(staging, "node_modules"), { recursive: true });

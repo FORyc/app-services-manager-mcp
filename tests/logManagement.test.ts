@@ -1,3 +1,4 @@
+import * as builder from "../src/runtime/projectBuilder.js";
 import syncFs from "node:fs";
 import { PassThrough } from "node:stream";
 import { readProcessLines } from "../src/runtime/processLines.js";
@@ -139,6 +140,46 @@ describe("Application Log Management & Error Aggregation", () => {
     expect(groups[1].count).toBe(2);
     expect(groups[1].rootCause).toContain("SQLTransientConnectionException");
     expect(groups[1].lines.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("已注册项目的错误查询隔离服务与项目构建，不产生查询 500", async () => {
+    const stateDir = await makeTempDir("asm-log-state-");
+    const root = await makeTempDir("asm-log-project-");
+    await fs.writeFile(path.join(root, "package.json"), JSON.stringify({
+      name: "sample", scripts: { dev: "vite", build: "vite build" },
+    }));
+    const daemon = new DaemonServer({ port: 0, stateDir });
+    daemons.push(daemon);
+    const { port } = await daemon.start();
+    const base = "http://127.0.0.1:" + port;
+    const { services } = await daemon.manager.importProject(root);
+    const errors = (params: Record<string, string>) => fetch(base + "/api/logs/errors?" + new URLSearchParams(params));
+    const target = { projectRoot: root, serviceName: "@project" };
+    const empty = await errors(target);
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toMatchObject({ groups: [], totalErrors: 0, uniqueErrors: 0 });
+    const run = vi.spyOn(builder, "executeBuildCommand").mockRejectedValue(new Error("ERROR 示例构建失败 password=test-private"));
+    try {
+      await expect(daemon.manager.runBuild(root, undefined, "full_build", {}, new AbortController().signal)).rejects.toThrow("示例构建失败");
+      expect(run).toHaveBeenCalled();
+    } finally { run.mockRestore(); }
+    const result = await errors(target);
+    expect(result.status).toBe(200);
+    const body = await result.json();
+    expect(body.totalErrors).toBeGreaterThan(0);
+    expect(JSON.stringify(body.groups)).toContain("示例构建失败");
+    expect(JSON.stringify(body)).not.toContain("test-private");
+    const otherRoot = await makeTempDir("asm-log-other-");
+    await daemon.manager.importProject(otherRoot);
+    const otherProject = await errors({ projectRoot: otherRoot, serviceName: "@project" });
+    expect(otherProject.status).toBe(200);
+    expect(await otherProject.json()).toMatchObject({ groups: [], totalErrors: 0 });
+    const service = await errors({ ...target, serviceId: services[0].serviceId });
+    expect(service.status).toBe(200);
+    expect(await service.json()).toMatchObject({ totalErrors: 0 });
+    const logs = await (await fetch(base + "/api/system-logs?keyword=http.error")).json();
+    expect(logs.entries).toHaveLength(0);
+    expect((await errors({ ...target, projectRoot: stateDir })).ok).toBe(false);
   });
 
   it("supports /api/logs/errors, /api/logs/download, /api/logs/stream, /api/logs/clear, and MCP errorsOnly", async () => {

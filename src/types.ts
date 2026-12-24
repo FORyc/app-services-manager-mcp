@@ -423,6 +423,7 @@ export interface DaemonStateFile {
 }
 
 export interface RegisteredProject {
+  identity?: string;
   path: string;
   addedAt: string;
   alias?: string;
@@ -676,6 +677,7 @@ export type QueueTaskStatus =
 export type QueueTaskSource = "ui" | "mcp" | "api";
 
 export interface QueueTaskSpec {
+  retryOf?: string;
   opId?: string;
   kind: QueueTaskKind;
   projectRoot: string;
@@ -694,6 +696,8 @@ export interface BuildProgress {
 }
 
 export interface QueueTask {
+  retryOf?: string;
+  waitingReason?: string;
   progress?: BuildProgress;
   opId: string;
   targetId: string;
@@ -862,6 +866,7 @@ export interface LogErrorsResult {
 export interface VersionInfo {
   currentVersion: string;
   nodeVersion: string;
+  nodePath?: string;
   platform: string;
   arch: string;
   updateRepo: string | null;

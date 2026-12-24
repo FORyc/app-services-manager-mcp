@@ -2521,3 +2521,11 @@ body.sidebar-folded { --sidebar-width:0px; }
 @media (prefers-reduced-motion:no-preference) { .queue-item.status-cancelling .queue-status-pill::before { animation:queue-spin 1s linear infinite; } }
 
 #readinessBanner:not([hidden]), #selectionBar:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+
+.action-confirm { position:fixed; z-index:20000; background:var(--panel,Canvas); color:var(--text,CanvasText); border:2px solid var(--accent,currentColor); border-radius:6px; padding:10px; max-width:min(28rem,95vw); overflow-wrap:anywhere }
+.action-confirm button { margin:8px 6px 0 0 }
+.service-row:has([data-check-service]:checked) { outline:2px solid var(--accent,currentColor); outline-offset:-2px }
+
+.action-loading { cursor:progress; background-image:repeating-linear-gradient(135deg, transparent 0 5px, color-mix(in srgb,var(--text-muted) 22%,transparent) 5px 10px) }
+
+.audit-panel { width:min(1050px,94vw); max-height:88vh; overflow:auto }

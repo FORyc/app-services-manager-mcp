@@ -6,7 +6,7 @@ import { isMiddlewareConfigFile } from "./middlewareFiles.js";
 import { SCAN_FINGERPRINT_MAX_FILES, SCAN_MAX_DEPTH, SCAN_SKIP_DIRS } from "./scanLimits.js";
 
 export const PROJECT_INDEX_FILENAME = "project-index.json";
-export const PROJECT_INDEX_VERSION = 1;
+export const PROJECT_INDEX_VERSION = 2;
 
 const MARKER_FILES = [
   "pom.xml",

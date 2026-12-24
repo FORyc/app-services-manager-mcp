@@ -1,0 +1,58 @@
+name: 独立 MCP 候选包
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 三端验收后发布本次候选包
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build:mcp
+      - run: npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-candidate
+          path: "*.tgz"
+  smoke:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-candidate
+      - run: npm run smoke:npm -- *.tgz
+        shell: bash
+  publish:
+    needs: smoke
+    if: inputs.publish
+    environment: npm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-candidate
+      - run: npm publish *.tgz
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

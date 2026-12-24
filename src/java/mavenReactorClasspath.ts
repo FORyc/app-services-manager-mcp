@@ -5,7 +5,7 @@ import path from "node:path";
 import { resolvePomPath } from "../discovery/mavenPlugin.js";
 import { SCAN_MAX_MODULES } from "../discovery/scanLimits.js";
 
-async function readPom(file: string): Promise<Element | undefined> {
+export async function readPom(file: string): Promise<Element | undefined> {
   try {
     const xml = await fs.readFile(file, "utf8");
     if (/<!DOCTYPE\b/i.test(xml)) return;

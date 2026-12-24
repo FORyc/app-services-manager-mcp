@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
+import { execFile, type spawn } from "node:child_process";
 import { promisify } from "node:util";
 import type {
   DetectedBuildTool,
@@ -24,6 +26,7 @@ import type {
   RuntimeSource,
 } from "../types.js";
 
+const spawnCommand: typeof spawn = createRequire(import.meta.url)("cross-spawn");
 const execFileAsync = promisify(execFile);
 
 export const MIRROR_PRESETS: Record<"official" | "china", EnvMirrorConfig> = {
@@ -145,18 +148,17 @@ async function execCapture(
   args: string[],
   timeoutMs = 3500
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  try {
-    const res = await execFileAsync(bin, args, {
-      timeout: timeoutMs,
-      windowsHide: true,
-      maxBuffer: 512 * 1024,
-      shell: isWin() && /\.(cmd|bat)$/i.test(bin),
-    });
-    return { ok: true, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
-  } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string };
-    return { ok: false, stdout: e.stdout ?? "", stderr: e.stderr ?? "" };
-  }
+  return new Promise(resolve => {
+    const child = spawnCommand(bin, args, { timeout: timeoutMs, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const output = { stdout: "", stderr: "" };
+    for (const stream of ["stdout","stderr"] as const) {
+      child[stream]!.setEncoding("utf8").on("data", chunk => {
+        output[stream] = (output[stream] + chunk).slice(-512 * 1024);
+      });
+    }
+    child.on("error", () => resolve({ ok: false, ...output }));
+    child.on("close", code => resolve({ ok: code === 0, ...output }));
+  });
 }
 
 async function findOnPath(names: string[]): Promise<string[]> {
@@ -694,13 +696,6 @@ export class EnvManager {
       const home = path.basename(binDir).toLowerCase() === "bin" ? path.dirname(binDir) : binDir;
       candidates.push({ nodeBin: bin, nodeHome: home, source: "system" });
     }
-    const currentNode = process.execPath;
-    if (currentNode && path.basename(currentNode).toLowerCase().startsWith("node")) {
-      const binDir = path.dirname(currentNode);
-      const home = path.basename(binDir).toLowerCase() === "bin" ? path.dirname(binDir) : binDir;
-      candidates.push({ nodeBin: currentNode, nodeHome: home, source: "system" });
-    }
-
     const nvmDirs: string[] = [path.join(os.homedir(), ".nvm", "versions", "node")];
     if (process.env.NVM_HOME) nvmDirs.push(process.env.NVM_HOME);
     if (isWin()) {
@@ -1253,10 +1248,15 @@ export class EnvManager {
       svcOverride.mavenSettingsPath ?? projOverride.mavenSettingsPath ?? defaults.mavenSettingsPath,
       resolvedRoot
     );
-    const mavenLocalRepo = resolveConfigPath(
+    let mavenLocalRepo = resolveConfigPath(
       svcOverride.mavenLocalRepo ?? projOverride.mavenLocalRepo ?? defaults.mavenLocalRepo,
       resolvedRoot
     );
+    if (service.buildTool === "maven" && (await fsp.stat(path.join(resolvedRoot, ".git")).catch(() => null))?.isFile()) {
+      const root = await fsp.realpath(resolvedRoot);
+      const key = createHash("sha256").update(root).digest("hex").slice(0, 24);
+      mavenLocalRepo = path.join(mavenLocalRepo || this.stateDir, "asm-worktrees", key);
+    }
     const gradleInitScript = resolveConfigPath(
       svcOverride.gradleInitScript ?? projOverride.gradleInitScript ?? defaults.gradleInitScript,
       resolvedRoot
@@ -1430,7 +1430,10 @@ export class EnvManager {
     } else {
       // Frontend service: Node.js + package manager + .npmrc
       const reqNodeMajor = parseMajorVersion(service.requiredNodeVersion);
-      const autoMatchedNode = reqNodeMajor
+      const pinnedVersion = /^v?(\d+(?:\.\d+){0,2})$/.exec(service.requiredNodeVersion?.trim() ?? "")?.[1];
+      const autoMatchedNode = pinnedVersion
+        ? detected.nodes.find((n) => n.version === pinnedVersion || n.version.startsWith(pinnedVersion + "."))
+        : reqNodeMajor
         ? detected.nodes.find((n) => n.major === reqNodeMajor) ??
           detected.nodes.find((n) => n.major >= reqNodeMajor) ??
           detected.nodes[0]
@@ -1470,7 +1473,7 @@ export class EnvManager {
         nodeBin = path.join(binDir, nodeExe);
         if (await pathExists(nodeBin)) {
           prependBins.push(binDir);
-        } else if (autoMatchedNode?.nodeBin && (await pathExists(autoMatchedNode.nodeBin))) {
+        } else if (autoMatchedNode?.nodeHome === nodeHome && autoMatchedNode?.nodeBin && (await pathExists(autoMatchedNode.nodeBin))) {
           // nodeHome may be a flat layout (nvm-windows or wrapper dirs) without bin/
           nodeBin = autoMatchedNode.nodeBin;
           prependBins.push(path.dirname(nodeBin));
@@ -1506,14 +1509,12 @@ export class EnvManager {
             );
           }
         } else {
-          const pmInfo = detected.packageManagers.find((p) => p.name === pm);
-          if (pmInfo?.available && pmInfo.bin) {
-            packageManagerBin = pmInfo.bin;
-          } else if (nodeHome && pm === "npm") {
-            const candidate = isWin()
-              ? path.join(nodeHome, "npm.cmd")
-              : path.join(nodeHome, "bin", "npm");
-            if (await pathExists(candidate)) packageManagerBin = candidate;
+          const localNpm = nodeHome && pm === "npm" ? path.join(nodeHome, isWin() ? "npm.cmd" : "bin/npm") : undefined;
+          if (localNpm && await pathExists(localNpm)) {
+            packageManagerBin = localNpm;
+          } else {
+            const pmInfo = detected.packageManagers.find((p) => p.name === pm);
+            if (pmInfo?.available) packageManagerBin = pmInfo.bin;
           }
           if (!packageManagerBin) {
             preflightErrors.push(

@@ -99,3 +99,16 @@ it("断开客户端保留后台任务，失败后仅显式幂等键复用旧回�
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("同树项目构建等待服务写入，另一工作树能立即运行", async () => {
+  const queue = new TaskQueue({ concurrency: 2 });
+  let finish!: () => void;
+  const first = queue.enqueue({kind:"install",projectRoot:"a",serviceName:"api"}, () => new Promise<void>(resolve => { finish = resolve; }));
+  const second = queue.enqueue({kind:"full_build",projectRoot:"a",serviceName:"@project"}, async () => "a");
+  const other = queue.enqueue({kind:"full_build",projectRoot:"b",serviceName:"api"}, async () => "b");
+  expect(await other).toBe("b");
+  expect(queue.snapshot().queued[0]?.waitingReason).toContain("同一工作树");
+  finish();
+  await first;
+  expect(await second).toBe("a");
+});

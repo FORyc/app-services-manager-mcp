@@ -1,3 +1,4 @@
+import { DaemonServer } from "../src/daemon/server.js";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -496,6 +497,62 @@ describe("FastCompiler.resolveMavenRuntimeClasspath", () => {
     const { entries } = sanitizeRuntimeClasspath(jars);
     const names = entries.map((e) => path.basename(e));
     expect(names).toEqual(["log4j-over-slf4j-1.7.26.jar", "slf4j-api-1.7.26.jar"]);
+  });
+
+  it("运行时 classpath 报告脱敏的首条 Maven 错误，缺输出时保留原提示", async () => {
+    const root = await makeTempDir("asm-cp-error-");
+    await writeFixture(root, "pom.xml", "<project><artifactId>sample</artifactId></project>");
+    const svc: DiscoveredService = {
+      name: "sample", kind: "spring-boot", projectRoot: root, moduleDir: root, modulePath: ".",
+      buildTool: "maven", port: 8080, actuatorBasePath: "/actuator", profiles: [],
+    };
+    for (const stream of ["stdout", "stderr"]) {
+      const compiler = new FastCompiler({ stateDir: root, commandRunner: async () => ({
+        exitCode: 1, stdout: "", stderr: "", [stream]: "[INFO] Scanning\n[ERROR]  \n[ERROR] Could not resolve dependencies: demo:core:1-SNAPSHOT from https://sample:private@repo.invalid password=private\n[ERROR] 次要错误",
+      }) });
+      const err = await compiler.resolveMavenRuntimeClasspath(svc).catch((error: Error) => error.message);
+      expect(err).toContain("Could not resolve dependencies: demo:core:1-SNAPSHOT");
+      expect(err).not.toMatch(/private|次要错误/);
+    }
+    const streamed = new FastCompiler({ stateDir: root, commandRunner: async (_bin, _args, options) => {
+      options.onLine?.("[ERROR] Could not resolve first:artifact");
+      return {exitCode: 1, stdout: "x".repeat(32768), stderr: "[ERROR] 次要错误"};
+    } });
+    await expect(streamed.resolveMavenRuntimeClasspath(svc)).rejects.toThrow("Could not resolve first:artifact");
+    const empty = new FastCompiler({ stateDir: root, commandRunner: async () => ({exitCode: 0, stdout: "", stderr: ""}) });
+    await expect(empty.resolveMavenRuntimeClasspath(svc)).rejects.toThrow("did not produce a cache");
+  });
+
+  it("启动接口和系统日志保留 classpath 的具体失败，后台刷新失败不影响编译结果", async () => {
+    const root = await makeTempDir("asm-start-cp-");
+    const stateDir = await makeTempDir("asm-start-cp-state-");
+    await writeFixture(root, "pom.xml", "<project><artifactId>sample</artifactId></project>");
+    await writeFixture(root, "src/main/java/demo/App.java", "package demo;\n@SpringBootApplication\npublic class App {}");
+    await writeFixture(root, "src/main/resources/application.yml", "server:\n  port: " + await getFreePort());
+    await writeFixture(root, ".run/App.run.xml", '<component name="ProjectRunConfigurationManager"><configuration name="App" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot"><option name="SPRING_BOOT_MAIN_CLASS" value="demo.App" /></configuration></component>');
+    await writeFixture(root, "target/classes/demo/App.class", "fixture");
+    const daemon = new DaemonServer({ port: 0, stateDir, writeStateFile: false });
+    const compiler = new FastCompiler({stateDir, mvndDetector: () => null, commandRunner: async (_bin, args) =>
+      args.includes("compile") ? {exitCode: 0, stdout: "", stderr: ""} :
+      {exitCode: 1, stdout: "[ERROR]\n[ERROR] Could not resolve dependencies: demo:missing:1-SNAPSHOT token=test-private", stderr: ""} });
+    vi.spyOn(daemon.manager.fastCompiler, "resolveMavenRuntimeClasspath").mockImplementation(compiler.resolveMavenRuntimeClasspath.bind(compiler));
+    vi.spyOn(daemon.envManager, "resolveEffectiveEnv").mockResolvedValue({env: {}, warnings: [], preflightErrors: []});
+    try {
+      const base = "http://127.0.0.1:" + (await daemon.start()).port;
+      const { services } = await daemon.manager.importProject(root);
+      const response = await fetch(base + "/services/start", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectRoot: root, serviceName: services[0].name }),
+      });
+      const reason = "Could not resolve dependencies: demo:missing:1-SNAPSHOT";
+      const body = await response.json();
+      expect(body.error ?? body.message).toContain(reason);
+      const logs = await (await fetch(base + "/api/system-logs?keyword=demo%3Amissing")).json();
+      expect(logs.entries.some((entry: { message: string }) => entry.message.includes(reason))).toBe(true);
+      expect(JSON.stringify([body, logs.entries])).not.toContain("test-private");
+      const svc = { ...services[0], projectRoot: root, moduleDir: root };
+      expect((await compiler.compileService(svc, services[0].serviceId, {mode: "auto"})).ok).toBe(true);
+    } finally { await daemon.stop(); }
   });
 
   it("asks Maven dependency:build-classpath for runtime scope, not test", async () => {

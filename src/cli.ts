@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { getAppEnv, LOG_PREFIX, DEFAULT_DAEMON_PORT, resolveStateDir } from "./runtime/appPaths.js";
+import { resolveDaemonNode } from "./runtime/daemonNode.js";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -219,6 +220,18 @@ Environment Variables (legacy SPRING_MCP_* names are still accepted):
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv.slice(2));
 
+  if (Number(process.versions.node.split(".")[0]) < 20 || (parsed.command === "daemon" && getAppEnv("NODE"))) {
+    const runtime = resolveDaemonNode();
+    if (runtime !== fs.realpathSync.native(process.execPath)) {
+      const child = spawn(runtime, [...process.execArgv, ...process.argv.slice(1)], { stdio: "inherit", windowsHide: true });
+      for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => child.kill(signal));
+      await new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code) => { process.exitCode = code ?? 1; resolve(); });
+      });
+      return;
+    }
+  }
   if (parsed.command === "help") {
     printHelp();
     return;
