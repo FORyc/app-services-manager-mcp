@@ -142,7 +142,8 @@ describe("Desktop UI, Persistent Project Registry, SSE & MCP Sync", () => {
       expect(jsText).not.toContain("/api/version/token");
       expect(jsText).not.toContain("保存 Token");
       expect(jsText).toContain("function setActivityView");
-      expect(jsText).toContain("pendingTwoStep");
+      expect(jsText).toContain("confirmBeside");
+      expect(jsText).toContain("cancel.focus()");
       expect(jsText).toContain("showCtxMenu");
       expect(jsText).toContain("skipConfirm");
       expect(jsText).toContain('handleProjectBatchAction("stop-all", p, { skipConfirm: true })');

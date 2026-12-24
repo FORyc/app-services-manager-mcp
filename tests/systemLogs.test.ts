@@ -268,7 +268,7 @@ describe("Software system logs & Agent call audit", () => {
     const { base } = await startDaemon(stateDir);
     const html = await (await fetch(base + "/")).text();
     expect(html).toContain("sysLogsModal");
-    expect(html).toContain("Agent 调用记录");
+    expect(html).toContain("Agent 请求记录");
     const js = await (await fetch(base + "/app.js")).text();
     expect(js).toContain("unhandledrejection");
     expect(js).toContain("/api/system-logs/report");

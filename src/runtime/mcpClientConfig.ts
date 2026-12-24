@@ -124,7 +124,7 @@ export function resolveServeCommand(explicit?: McpStdioServer): McpStdioServer {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const installed = path.resolve(here,"..","mcp-stdio.js");
   const entry = fs.existsSync(installed) ? installed : path.resolve(here,"../../dist/mcp-stdio.js");
-  return {command: process.execPath, args:[entry]};
+  return {command: fs.realpathSync.native(process.execPath), args:[entry]};
 }
 
 export function getMcpClientConfigPath(id: McpClientId, homeDir = os.homedir()): string {

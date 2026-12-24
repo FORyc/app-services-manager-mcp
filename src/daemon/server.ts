@@ -1,3 +1,4 @@
+import type { BuildAction, BuildRequest } from "../runtime/projectBuilder.js";
 import { randomUUID } from "node:crypto";
 import { targetIdentity } from "../runtime/targetIdentity.js";
 import { resolveStateDir, getAppEnv, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT } from "../runtime/appPaths.js";
@@ -74,7 +75,7 @@ import { diagnosePort, releasePort } from "../runtime/portOccupant.js";
 import { envKeysOnly } from "../runtime/serviceOverrides.js";
 
 export { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT };
-export const DAEMON_VERSION = "0.11.2";
+export const DAEMON_VERSION = "0.12.0";
 
 export function getDefaultStateDir(): string {
   return resolveStateDir();
@@ -362,6 +363,7 @@ export class DaemonServer {
     version: {
       currentVersion: string;
       nodeVersion: string;
+      nodePath: string;
       platform: NodeJS.Platform;
       arch: string;
     };
@@ -387,6 +389,7 @@ export class DaemonServer {
       version: {
         currentVersion: this.versionManager.version,
         nodeVersion: process.version,
+        nodePath: process.execPath,
         platform: process.platform,
         arch: process.arch,
       },
@@ -459,6 +462,7 @@ export class DaemonServer {
     return "api";
   }
 
+  private readonly failedBuilds = new Map<string, { projectRoot: string; service?: string; kind: BuildAction; options: BuildRequest }>();
   private readonly operations = new Map<string, { opId: string; targetId: string; kind: QueueTaskKind; explicit: boolean; expires: number; result: Promise<unknown> }>();
 
   private async runQueued<T>(
@@ -492,7 +496,7 @@ export class DaemonServer {
     }
     const opId = "op_" + randomUUID();
     const record = this.manager.history.begin(opId, resolvedTarget, kind);
-    const result = Promise.resolve().then(() => this.taskQueue.enqueue({ kind, projectRoot, ...resolvedTarget, opId, source: this.detectRequestSource(req) }, (signal, setCancellable) => {
+    const result = Promise.resolve().then(() => this.taskQueue.enqueue({ kind, projectRoot, ...resolvedTarget, opId, source: this.detectRequestSource(req), retryOf: "retryOf" in params ? String(params.retryOf) : undefined }, (signal, setCancellable) => {
       record.state = "running";
       return this.manager.history.context.run(opId, run, signal, setCancellable);
     }))
@@ -660,6 +664,7 @@ export class DaemonServer {
           host: this.host,
           port: this.actualPort,
           version: DAEMON_VERSION,
+          protocolVersion: 1,
           uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
         });
         return;
@@ -849,7 +854,7 @@ export class DaemonServer {
       const queryTarget = () => this.manager.resolveServiceRef(Object.fromEntries(reqUrl.searchParams));
       // Log Management APIs (errors, clear, download, real-time SSE stream)
       if (method === "GET" && pathname === "/api/logs/errors") {
-        const { projectRoot, serviceName } = await queryTarget();
+        const { projectRoot, serviceName } = await this.manager.resolveServiceRef(Object.fromEntries(reqUrl.searchParams), { allowProjectLogs: true });
         const result = await this.manager.getLogErrors(projectRoot, serviceName);
         sendJson(res, 200, result);
         return;
@@ -1313,6 +1318,20 @@ export class DaemonServer {
         return;
       }
 
+      const retry = /^\/api\/operations\/([^/]+)\/retry$/.exec(pathname);
+      if (method === "POST" && retry) {
+        const old = this.failedBuilds.get(retry[1]);
+        const task = this.taskQueue.snapshot().recent.find(item => item.opId === retry[1]);
+        if (!old || task?.outcome !== "failed" || !this.manager.getRegisteredProjects().includes(old.projectRoot)) {
+          sendJson(res, 409, { error: "当前任务不适用重试" });
+          return;
+        }
+        const result = await this.runQueued(req, old.kind, old.projectRoot, old.service ?? "@project",
+          (signal, cancel) => this.manager.runBuild(old.projectRoot, old.service, old.kind, old.options, signal, cancel),
+          { retryOf: retry[1], idempotencyKey: retry[1] });
+        sendJson(res, 200, result);
+        return;
+      }
       const buildRoute = /^\/api\/(projects|services)\/(install|build)$/.exec(pathname);
       if (method === "POST" && buildRoute) {
         const { z } = await import("zod");
@@ -1329,14 +1348,30 @@ export class DaemonServer {
         const roots = this.manager.getRegisteredProjects();
         const requested = project ? this.manager.resolveProjectRef(project) : undefined;
         if (requested && !roots.includes(requested)) { sendJson(res, 404, { error: "项目未导入" }); return; }
+        for (const selector of [body.projectRoot,body.projectId,body.project,body.projectName]) {
+          if (selector && this.manager.resolveProjectRef(selector) !== requested) {
+            sendJson(res, 400, { error: "项目选择与工作树不一致" });
+            return;
+          }
+        }
         const ref = buildRoute[1] === "services" || body.targetId ? await this.manager.resolveServiceRef({
           ...body, projectRoot: requested, serviceName: body.serviceId ?? body.serviceName ?? "",
         }) : undefined;
+        if (ref && requested && ref.projectRoot !== requested) {
+          sendJson(res, 400, { error: "目标标识与请求工作树不一致" });
+          return;
+        }
         const projectRoot = ref?.projectRoot ?? requested ?? (roots.length === 1 ? roots[0] : undefined);
         if (!projectRoot) { sendJson(res, 400, { error: "请选择一个项目" }); return; }
         const service = buildRoute[1] === "services" && ref?.serviceName !== "@project" ? ref?.serviceName : undefined;
         const result = await this.runQueued(req, kind, projectRoot, service ?? "@project",
-          (signal, setCancellable) => this.manager.runBuild(projectRoot, service, kind, body, signal, setCancellable), body);
+          (signal, setCancellable) => this.manager.runBuild(projectRoot, service, kind, body, signal, setCancellable), body).catch(error => {
+            if (error.opId && !this.failedBuilds.has(error.opId)) {
+              if (this.failedBuilds.size >= 80) this.failedBuilds.delete(this.failedBuilds.keys().next().value!);
+              this.failedBuilds.set(error.opId, {projectRoot, service, kind, options:body});
+            }
+            throw error;
+          });
         sendJson(res, 200, result);
         return;
       }
@@ -2066,6 +2101,7 @@ export class DaemonServer {
         pid: process.pid,
         port: this.actualPort,
         nodeVersion: process.version,
+        nodePath: process.execPath,
         platform: process.platform,
         arch: process.arch,
         stateDir: this.stateDir,

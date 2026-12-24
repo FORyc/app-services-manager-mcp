@@ -1,7 +1,9 @@
+let savedView = {};
+try { savedView = JSON.parse(localStorage.getItem("asm.serviceView") || "{}") || {}; } catch {}
 const state = {
   projects: [],
   services: [],
-  selectedProject: null, // null = all projects
+  selectedProject: typeof savedView.root === "string" ? savedView.root : null, // null = all projects
   stats: null,
   activeLogService: null, // { projectRoot, serviceName }
   logServiceTabs: [],
@@ -15,7 +17,7 @@ const state = {
   browseParent: null,
   browseCurrent: null,
   busyKeys: new Set(),
-  checkedServices: new Set(),
+  checkedServices: new Set(Array.isArray(savedView.selected) ? savedView.selected : []),
   collapsedProjects: new Set(),
   queue: null,
   statusFilter: "",
@@ -33,7 +35,6 @@ const state = {
   overrideResetArmed: null,
   launchGroupsCollapsed: false,
   activityView: "services", // services | groups | logs | settings
-  pendingTwoStep: null,
   middleware: null,
   mwPopoverOpen: false,
 };
@@ -42,7 +43,7 @@ const STATUS_LABELS = {
   running: "运行中",
   starting: "启动中",
   stopped: "已停止",
-  failed: "启动失败",
+  failed: "已失败",
   external_running: "外部运行",
 };
 
@@ -169,23 +170,101 @@ function formatUptime(sec) {
 }
 
 const pendingSubmissions = new Map();
+const buttonLocks = new Map();
+let actionButton;
+
+function buttonIdentity(button) {
+  if (!button) return "";
+  if (button.dataset.build) {
+    const target = findServiceByKey(button.dataset.service);
+    return JSON.stringify(["build",button.dataset.build,target?.projectRoot || button.dataset.projectRoot || state.selectedProject,target?.name]);
+  }
+  if (button.id) return button.id;
+  return Object.keys(button.dataset).length ? JSON.stringify(button.dataset) : "";
+}
+
+function syncLockedButtons() {
+  if (!buttonLocks.size) return;
+  for (const lock of buttonLocks.values()) {
+    for (const element of lock.buttons.keys()) if (!element.isConnected) lock.buttons.delete(element);
+  }
+  for (const button of document.querySelectorAll("button")) {
+    const lock = buttonLocks.get(buttonIdentity(button));
+    if (!lock) continue;
+    if (!lock.buttons.has(button)) lock.buttons.set(button, button.disabled);
+    button.disabled = true;
+    button.setAttribute("aria-busy","true");
+    button.classList.toggle("action-loading", lock.loading);
+  }
+}
+
+const lockObserver = new MutationObserver(syncLockedButtons);
+function lockButton(button) {
+  const id = buttonIdentity(button);
+  if (!id) return () => {};
+  let lock = buttonLocks.get(id);
+  if (!lock) {
+    lock = { buttons:new Map(), count:0, loading:false };
+    buttonLocks.set(id,lock);
+    lockObserver.observe(document.body,{childList:true,subtree:true});
+    lock.timer = setTimeout(() => { lock.loading = true; syncLockedButtons(); },150);
+  }
+  lock.count++;
+  syncLockedButtons();
+  return () => {
+    if (--lock.count) return;
+    clearTimeout(lock.timer);
+    buttonLocks.delete(id);
+    for (const [element, disabled] of lock.buttons) {
+      if (!element.isConnected) continue;
+      element.disabled = disabled;
+      element.removeAttribute("aria-busy");
+      element.classList.remove("action-loading");
+    }
+    if (!buttonLocks.size) lockObserver.disconnect();
+  };
+}
+
+document.addEventListener("click", event => {
+  const button = event.target.closest("button");
+  if (buttonLocks.has(buttonIdentity(button))) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  actionButton = button;
+  setTimeout(() => { if (actionButton === button) actionButton = null; }, 0);
+}, true);
 function api(url, options) {
   if (!options?.method || options.method === "GET") return requestApi(url, options);
   const key = JSON.stringify([options.method, url, options.body]);
-  if (pendingSubmissions.has(key)) {
-    showToast("相同操作正在处理中");
-    return pendingSubmissions.get(key);
-  }
-  const request = requestApi(url, options).finally(() => pendingSubmissions.delete(key));
+  if (pendingSubmissions.has(key)) return pendingSubmissions.get(key);
+  const unlock = lockButton(actionButton);
+  const request = requestApi(url, options).finally(() => {
+    pendingSubmissions.delete(key);
+    unlock();
+  });
   pendingSubmissions.set(key, request);
   return request;
 }
 async function requestApi(url, options) {
   const headers = new Headers(options && options.headers);
   if (!headers.has("x-asm-client")) headers.set("x-asm-client", "ui");
+  let receiptKey;
+  if (globalThis.crypto?.subtle && options?.method === "POST" && /^\/(?:api\/(?:services|projects)\/(?:build|install)|services\/(?:start|restart|stop))$/.test(url)) {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url + (options.body || "")));
+    receiptKey = "asm.pending." + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,"0")).join("");
+    try {
+      const pending = JSON.parse(sessionStorage.getItem(receiptKey) || "null");
+      const requestId = pending && pending.until > Date.now() ? pending.id : crypto.randomUUID();
+      sessionStorage.setItem(receiptKey, JSON.stringify({id:requestId, until:Date.now()+20000}));
+      headers.set("idempotency-key", requestId);
+    } catch {}
+  }
   const res = await fetch(url, { ...(options || {}), headers });
+  if (receiptKey) { try { sessionStorage.removeItem(receiptKey); } catch {} }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || data.message || "HTTP " + res.status);
+  if (!res.ok) throw Object.assign(new Error(data.error || data.message || "HTTP " + res.status), {opId:data.opId});
   if (data.deduplicated === true && data.opId) {
     reusedOperations.add(data.opId);
     if (reusedOperations.size > 100) reusedOperations.delete(reusedOperations.values().next().value);
@@ -287,6 +366,12 @@ async function refreshAll() {
     state.selectedProject = null;
   }
 
+  if (savedView.log && state.services.some(s => s.projectRoot === savedView.log.projectRoot && s.name === savedView.log.serviceName)) {
+    const {log} = savedView;
+    savedView.log = null;
+    openLogDrawer(log.projectRoot, log.serviceName);
+    state.restoreLog = { ...log, scroll:Number(savedView.scroll) || 0, autoScroll:savedView.autoScroll !== false };
+  }
   renderSidebar();
   renderStats();
   renderQueueChrome();
@@ -539,7 +624,7 @@ function readinessActions(svc) {
     return buildButton("logs",(task.progress ? progressLabel(task.progress) : QUEUE_KIND_LABELS[task.kind]+"中")+" · 查看日志",svc) + (task.cancellable === true ? buildButton("cancel","取消",svc) : '<button class="btn btn-xs btn-ghost" disabled title="为避免误杀外部进程，当前任务不支持中途取消">不可取消</button>');
   }
   const recent = state.queue?.recent?.find(t=>t.serviceName === svc.name && t.projectRoot === svc.projectRoot && ["install","full_build","incremental_build"].includes(t.kind));
-  if (recent?.status === "failed" && (svc.missingDependencies || svc.needsBuild)) return buildButton("logs",QUEUE_KIND_LABELS[recent.kind]+"失败 · 查看日志",svc);
+  if (recent?.status === "failed" && (svc.missingDependencies || svc.needsBuild)) return opPill(recent.opId || recent.id, QUEUE_KIND_LABELS[recent.kind]+"失败 · 查看日志");
   return (svc.missingDependencies ? buildButton("install","缺依赖 · 点击安装",svc) : "") + (svc.needsBuild ? '<span class="badge">未编译</span>' : "");
 }
 document.addEventListener("click", event => {
@@ -608,7 +693,7 @@ function renderServiceCard(svc) {
       const isExternal = svc.status === "external_running";
       const progress = serviceProgress(svc);
       const compiling = progress?.phase === "compiling";
-      const statusLabel = compiling ? "编译中" : serviceStatusLabel(svc);
+      const statusLabel = compiling && !isRunning ? "编译中" : serviceStatusLabel(svc);
 
       const isFrontend = svc.kind === "frontend";
       const isPython = svc.kind === "python";
@@ -628,11 +713,6 @@ function renderServiceCard(svc) {
             `<option value="${escapeHtml(pr)}" ${pr === selectedVal ? "selected" : ""}>${escapeHtml(pr)}</option>`
         ),
       ].join("");
-
-      const ideaBadge =
-        svc.configSource === "idea"
-          ? `<span class="badge badge-idea" title="来自 IDEA 运行配置: ${escapeHtml(svc.ideaConfigName || "")}">IDEA · ${escapeHtml(svc.ideaConfigName || "RunConfig")}</span>`
-          : "";
 
       const buildBadgeCls = isFrontend
         ? "badge-pm"
@@ -654,11 +734,6 @@ function renderServiceCard(svc) {
           : isGo
             ? `<span class="badge badge-go">GO</span>`
             : "";
-      const envReqBadge = isFrontend && svc.requiredNodeVersion
-        ? `<span class="badge mono">Node ${escapeHtml(svc.requiredNodeVersion)}</span>`
-        : !isFrontend && svc.requiredJavaVersion
-          ? `<span class="badge mono">Java ${escapeHtml(svc.requiredJavaVersion)}</span>`
-          : "";
       const mustBadges = warnAndQueueBadges(svc, compiling);
 
       const paramChips = [];
@@ -698,15 +773,16 @@ function renderServiceCard(svc) {
               <span class="service-name" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</span>
               ${compiling ? `<small class="log-meta">${buildElapsed(progress)}${progress.quiet ? " · 暂无新输出" : ""}</small></div></div>` : ""}
               ${svc.lastFailure ? `<button class="failure-link" data-failure-key="${escapeHtml(key)}">${failureLabels[svc.lastFailure.stage]} · 看摘要</button>` : ""}
+              ${svc.lastBuild ? opPill(svc.lastBuild.opId, "最近构建 · " + ({completed:"通过", failed:"失败",cancelled:"取消"}[svc.lastBuild.outcome] || "进行中")) : ""}
               ${feBadge}
               ${isPython || isGo ? "" : `<span class="badge ${buildBadgeCls}">${escapeHtml(svc.buildTool.toUpperCase())}</span>`}
-              ${ideaBadge}
-              ${envReqBadge}
+              ${state.listFilter === "compare" ? `<small class="project-group-path mono">${escapeHtml(svc.projectRoot)}</small>` : ""}
               <span class="service-badges">${mustBadges}</span>
             </div>
           </div>
           <span class="spec-item">端口 <strong>${portHtml}</strong></span>
           <div class="service-actions">
+            ${buildButton("build", "重新编译", svc)}
             ${
               !isRunning && !isStarting && !isExternal
                 ? `<button class="btn btn-xs btn-success" ${busy ? "disabled" : ""} data-action="start" data-root="${escapeHtml(svc.projectRoot)}" data-name="${escapeHtml(svc.name)}">启动</button>`
@@ -758,7 +834,7 @@ function serviceStatusLabel(svc) {
   return STATUS_LABELS[svc.status] || svc.status;
 }
 const readinessLabels = { ready:"已就绪", port_listening:"端口已监听", pending:"就绪中", ownership_suspect:"进程归属存疑", unknown:"就绪状态未知" };
-const failureLabels = { install:"依赖安装失败", build:"构建失败", start:"启动失败", unknown:"操作失败" };
+const failureLabels = { install:"依赖安装失败", build:"构建失败", start:"启动失败", runtime:"运行中退出", unknown:"操作失败" };
 let operationView;
 let operationRequest = 0;
 const reusedOperations = new Set();
@@ -1063,7 +1139,7 @@ function renderProjectGroup(project, services) {
           <span class="pill-count ${running > 0 ? "pill-running" : ""}">${running} / ${total} 运行中</span>
         </div>
         <div class="project-group-actions">
-          <button class="btn btn-xs btn-secondary" data-build="build" data-project-root="${escapeHtml(project.path)}" ${state.busyKeys.has(JSON.stringify(["build",project.path,null])) ? "disabled" : ""}>全量编译</button>
+          <button class="btn btn-xs btn-secondary" data-build="build" data-project-root="${escapeHtml(project.path)}" ${state.busyKeys.has(JSON.stringify(["build",project.path,null])) ? "disabled" : ""}>重新编译项目</button>
           <button class="btn btn-xs btn-success" data-action="start-all" data-root="${escapeHtml(project.path)}" title="将已停止服务按队列并发逐个启动">全部启动</button>
           <button class="btn btn-xs btn-ghost" data-action="stop-all" data-root="${escapeHtml(project.path)}" title="立即停止本项目受管运行中的服务（不排队）">全部停止</button>
           <button class="btn btn-xs btn-ghost" ${state.busyKeys.has("rescan:" + project.path) ? "disabled" : ""} data-rescan="${escapeHtml(project.path)}">重新扫描</button>
@@ -1095,11 +1171,14 @@ function renderServices() {
   const count = state.services.filter(s=>s.projectRoot === state.selectedProject && (s.missingDependencies || s.needsBuild)).length;
   if (!count || state.dismissedReadiness !== state.selectedProject) state.dismissedReadiness = null;
   banner.hidden = !count || state.dismissedReadiness === state.selectedProject;
-  banner.innerHTML = count ? "检测到 "+count+" 个服务缺少依赖或未编译 "+buildButton("initialize","一键安装并编译")+buildButton("install","安装项目依赖")+buildButton("build","全量编译项目")+buildButton("dismiss","收起") : "";
+  const projectServices = state.services.filter(s => s.projectRoot === state.selectedProject);
+  banner.innerHTML = count ? "缺少依赖 " + projectServices.filter(s => s.missingDependencies).length + " · 未编译 " + projectServices.filter(s => s.needsBuild).length + " "+buildButton("initialize","一键安装并编译")+buildButton("install","安装项目依赖")+buildButton("build","全量编译项目")+buildButton("dismiss","收起") : "";
   const container = document.getElementById("servicesContainer");
   const query = (document.getElementById("serviceSearch").value || "").trim().toLowerCase();
   const filtered = state.services.filter((s) => {
     const lf = state.listFilter || "all";
+    if (lf === "compare" && !state.services.some(other => other.name === s.name && other.projectRoot !== s.projectRoot)) return false;
+    if (lf === "deps" && !s.missingDependencies || lf === "unbuilt" && !s.needsBuild) return false;
     if (lf === "running" && s.status !== "running") return false;
     if (lf === "failed" && s.status !== "failed") return false;
     if (lf === "backend" && s.kind === "frontend") return false;
@@ -1181,7 +1260,11 @@ function renderServices() {
   container.innerHTML = visible.map((g) => renderProjectGroup(g.project, g.svcs)).join("");
 }
 
-let selectionScope;
+let selectionScope = state.selectedProject;
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) return;
+  try { localStorage.setItem("asm.serviceView", JSON.stringify({root:state.selectedProject, selected:[...state.checkedServices], log:state.activeLogService, autoScroll:state.logAutoScroll, scroll:document.getElementById("logBody").scrollTop})); } catch {}
+});
 let selectableServices = [];
 
 function updateSelectionBar(services) {
@@ -1221,6 +1304,63 @@ async function postServiceAction(action, projectRoot, serviceName, profile, debu
   });
 }
 
+let closeConfirmation;
+function confirmBeside(anchor, description) {
+  closeConfirmation?.();
+  if (!(anchor instanceof HTMLElement) || !anchor.isConnected) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const box = document.createElement("div");
+    box.className = "action-confirm";
+    box.setAttribute("role", "alertdialog");
+    box.setAttribute("aria-label", description);
+    const text = document.createElement("div");
+    text.textContent = description;
+    const cancel = document.createElement("button");
+    cancel.className = "btn";
+    cancel.textContent = "取消";
+    const yes = document.createElement("button");
+    yes.className = "btn danger-text";
+    yes.textContent = "确认";
+    box.append(text, cancel, yes);
+    document.body.append(box);
+    const rect = anchor.getBoundingClientRect();
+    box.style.left = Math.max(4, Math.min(innerWidth - box.offsetWidth - 4, rect.left)) + "px";
+    box.style.top = (rect.bottom + box.offsetHeight + 6 < innerHeight ? rect.bottom + 4 : Math.max(0, rect.top - box.offsetHeight - 4)) + "px";
+    let timer;
+    const abort = new AbortController();
+    const finish = ok => {
+      closeConfirmation = undefined;
+      clearTimeout(timer);
+      abort.abort();
+      box.remove();
+      if (anchor.isConnected) anchor.focus();
+      if (ok && anchor.isConnected) {
+        actionButton = anchor;
+        setTimeout(() => { if (actionButton === anchor) actionButton = null; }, 0);
+      }
+      resolve(ok && anchor.isConnected);
+    };
+    closeConfirmation = () => finish(false);
+    cancel.onclick = closeConfirmation;
+    yes.onclick = () => finish(true);
+    cancel.focus();
+    document.addEventListener("pointerdown", event => {
+      if (!box.contains(event.target)) finish(false);
+    }, { capture:true, signal:abort.signal });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") finish(false);
+    }, { signal:abort.signal });
+    const check = () => {
+      if (abort.signal.aborted) return;
+      clearTimeout(timer);
+      if (!box.matches(":hover, :focus-within")) timer = setTimeout(() => finish(false), 8000);
+    };
+    box.onpointerleave = check;
+    box.onfocusout = () => queueMicrotask(check);
+    box.onfocusin = box.onpointerenter = () => clearTimeout(timer);
+  });
+}
+
 document.getElementById("selectionBar").addEventListener("click", event => {
   const action = event.target.closest("[data-selection]")?.dataset.selection;
   if (action) void handleCheckedServices(action);
@@ -1239,13 +1379,7 @@ async function handleCheckedServices(action) {
     (action === "start" ? ["failed", "stopped"].includes(s.status) : s.status === "running"));
   if (!targets.length) return showToast("当前状态不可执行，已跳过 " + selected.length + " 项");
   if (action !== "start") {
-    const confirmKey = JSON.stringify([action, targets.map(selectionId)]);
-    if (state.pendingTwoStep !== confirmKey) {
-      state.pendingTwoStep = confirmKey;
-      setTimeout(() => { if (state.pendingTwoStep === confirmKey) state.pendingTwoStep = null; }, 3000);
-      return showToast("请再次点击确认" + (action === "stop" ? "停止 " : "重启 ") + targets.length + " 项", 3000);
-    }
-    state.pendingTwoStep = null;
+    if (!await confirmBeside(document.activeElement, (action === "stop" ? "停止 " : "重启 ") + targets.length + " 个已选服务？")) return;
   }
   for (const svc of targets) state.busyKeys.add(serviceKey(svc));
   renderServices();
@@ -1474,17 +1608,7 @@ async function handleProjectBatchAction(action, projectRoot, opts) {
       showToast("没有可停止的受管服务");
       return;
     }
-    const armKey = "stop-all:" + (projectRoot || "all");
-    const skipConfirm = Boolean(opts && opts.skipConfirm);
-    if (!skipConfirm && state.pendingTwoStep !== armKey) {
-      state.pendingTwoStep = armKey;
-      showToast("再点一次确认全部停止", 3500);
-      setTimeout(() => {
-        if (state.pendingTwoStep === armKey) state.pendingTwoStep = null;
-      }, 4000);
-      return;
-    }
-    state.pendingTwoStep = null;
+    if (!opts?.skipConfirm && !await confirmBeside(document.activeElement, "停止 " + (projectRoot || "所有项目") + " 的 " + targets.length + " 个服务？")) return;
     for (const s of targets) state.busyKeys.add("stop:" + serviceKey(s));
     renderServices();
     renderDetailDrawer();
@@ -1827,8 +1951,7 @@ function setLogTab(tab) {
   if (tabAgent) tabAgent.classList.toggle("active", agent);
   document.getElementById("logBody").classList.toggle("hidden", !live);
   document.getElementById("errorGroupsBody").classList.toggle("hidden", !errors);
-  const embed = document.getElementById("sysLogsEmbed");
-  if (embed) embed.classList.toggle("hidden", !system && !agent);
+
   const controls = document.getElementById("logControlsLive");
   if (controls) controls.classList.toggle("hidden", system || agent);
   if (system || agent) {
@@ -1931,7 +2054,11 @@ async function fetchLogs() {
           `<div class="log-line-${escapeHtml(e.level)}">[${escapeHtml(e.timestamp.slice(11, 23))}] [${escapeHtml(e.level)}] ${escapeHtml(e.message)}</div>`
       )
       .join("");
-    if (state.logAutoScroll) {
+    if (state.restoreLog?.projectRoot === target.projectRoot && state.restoreLog.serviceName === target.serviceName) {
+      state.logAutoScroll = state.restoreLog.autoScroll;
+      body.scrollTop = state.logAutoScroll ? body.scrollHeight : state.restoreLog.scroll;
+      state.restoreLog = null;
+    } else if (state.logAutoScroll) {
       body.scrollTop = body.scrollHeight;
     }
   } catch (e) {
@@ -1995,6 +2122,7 @@ function renderVersionInfo(info) {
   const platName =
     info.platform === "darwin" ? "macOS" : info.platform === "win32" ? "Windows" : info.platform;
   document.getElementById("verPlatform").textContent = platName + " · " + info.arch;
+  document.getElementById("verNode").textContent = [info.nodeVersion, info.nodePath].filter(Boolean).join(" · ") || "未知";
   document.getElementById("verLatest").textContent = info.latestVersion
     ? "v" + info.latestVersion
     : info.checkStatus === "unconfigured"
@@ -2471,22 +2599,7 @@ document.getElementById("projectNav").addEventListener("click", async (e) => {
   if (removeBtn) {
     e.stopPropagation();
     const p = removeBtn.getAttribute("data-remove");
-    const armKey = "remove:" + p;
-    if (state.pendingTwoStep !== armKey) {
-      state.pendingTwoStep = armKey;
-      const prev = removeBtn.getAttribute("data-orig-label") || removeBtn.textContent;
-      removeBtn.setAttribute("data-orig-label", prev);
-      removeBtn.textContent = "确认移除?";
-      showToast("再点一次确认移除项目", 3500);
-      setTimeout(() => {
-        if (state.pendingTwoStep === armKey) {
-          state.pendingTwoStep = null;
-          removeBtn.textContent = prev;
-        }
-      }, 4000);
-      return;
-    }
-    state.pendingTwoStep = null;
+    if (!await confirmBeside(removeBtn, "从列表移除项目 " + p + "？")) return;
     try {
       await changeProject("remove", p);
     } catch (err) {
@@ -2552,22 +2665,7 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
   if (removeBtn) {
     e.stopPropagation();
     const p = removeBtn.getAttribute("data-remove");
-    const armKey = "remove:" + p;
-    if (state.pendingTwoStep !== armKey) {
-      state.pendingTwoStep = armKey;
-      const prev = removeBtn.getAttribute("data-orig-label") || removeBtn.textContent;
-      removeBtn.setAttribute("data-orig-label", prev);
-      removeBtn.textContent = "确认移除?";
-      showToast("再点一次确认移除项目", 3500);
-      setTimeout(() => {
-        if (state.pendingTwoStep === armKey) {
-          state.pendingTwoStep = null;
-          removeBtn.textContent = prev;
-        }
-      }, 4000);
-      return;
-    }
-    state.pendingTwoStep = null;
+    if (!await confirmBeside(removeBtn, "从列表移除项目 " + p + "？")) return;
     try {
       await changeProject("remove", p);
     } catch (err) {
@@ -2609,6 +2707,7 @@ document.getElementById("servicesContainer").addEventListener("click", async (e)
   }
   const delGroup = e.target.closest("[data-delete-group]");
   if (delGroup) {
+    if (!await confirmBeside(delGroup, "删除启动组 " + delGroup.dataset.deleteGroup + "？")) return;
     try {
       await api("/api/launch-groups/" + encodeURIComponent(delGroup.getAttribute("data-delete-group")), {
         method: "DELETE",
@@ -2775,6 +2874,7 @@ document.getElementById("btnDownloadLogs").addEventListener("click", () => {
 });
 document.getElementById("btnClearLogs").addEventListener("click", async () => {
   if (!state.activeLogService) return;
+  if (!await confirmBeside(document.getElementById("btnClearLogs"), "清空 " + state.activeLogService.serviceName + " 的日志？")) return;
   await api("/api/logs/clear", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -3077,7 +3177,7 @@ function setSysTab(tab) {
 }
 
 function scheduleSysRefresh() {
-  if (document.getElementById("logDrawer").classList.contains("hidden") || !["system","agent"].includes(state.activeLogTab) || !document.getElementById("sysLogsLive").checked) return;
+  if (document.getElementById("sysLogsModal").classList.contains("hidden") || !document.getElementById("sysLogsLive").checked) return;
   clearTimeout(sysState.refreshTimer);
   sysState.refreshTimer = setTimeout(refreshSysLogsPanel, 250);
 }
@@ -3102,12 +3202,9 @@ function connectSysLogStream() {
 }
 
 function openSysLogsModal(tab) {
-  if (state.activityView === "settings") setActivityView("logs");
-  const drawer = document.getElementById("logDrawer");
-  if (drawer) drawer.classList.remove("hidden");
-  setLogTab(tab === "agent" ? "agent" : "system");
-  void fetchSystemLogs();
-  void fetchAgentCalls();
+  document.getElementById("sysLogsModal").classList.remove("hidden");
+  document.getElementById("auditTitle").textContent = tab === "agent" ? "Agent 请求记录" : "系统日志";
+  setSysTab(tab === "agent" ? "agent" : "system");
   connectSysLogStream();
 }
 
@@ -3116,6 +3213,7 @@ function closeSysLogsModal() {
 
 }
 
+document.getElementById("btnOpenAgentLogs").onclick = () => openSysLogsModal("agent");
 document.getElementById("btnOpenSysLogs").addEventListener("click", () => openSysLogsModal("system"));
 document.getElementById("btnCloseSysLogs").addEventListener("click", closeSysLogsModal);
 document.getElementById("tabSysLogs").addEventListener("click", () => setSysTab("system"));
@@ -3138,23 +3236,11 @@ document.getElementById("btnMarkSysLogsRead").addEventListener("click", () => {
   updateSysErrBadge(lastKnownSysErrorCount);
   showToast("已清除系统日志红点提示");
 });
-let clearSysLogsConfirmTimer = null;
+
 document.getElementById("btnClearSysLogs").addEventListener("click", async () => {
   const btn = document.getElementById("btnClearSysLogs");
   const label = sysState.tab === "agent" ? "Agent 调用记录" : "软件运行日志";
-  if (btn.dataset.armed !== "1") {
-    btn.dataset.armed = "1";
-    btn.textContent = "确认清空？";
-    clearTimeout(clearSysLogsConfirmTimer);
-    clearSysLogsConfirmTimer = setTimeout(() => {
-      btn.dataset.armed = "";
-      btn.textContent = "清空日志";
-    }, 4000);
-    return;
-  }
-  clearTimeout(clearSysLogsConfirmTimer);
-  btn.dataset.armed = "";
-  btn.textContent = "清空日志";
+  if (!await confirmBeside(btn, "清空全部" + label + "？")) return;
   await api("/api/system-logs/clear", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -4360,7 +4446,9 @@ async function installMcpClientFromUi(client) {
   }
   if (stopGroup) {
     stopGroup.addEventListener("click", async () => {
-      if (!state.selectedLaunchGroupId) return;
+      const group = state.launchGroups.find(g => g.id === state.selectedLaunchGroupId);
+      if (!group || !await confirmBeside(stopGroup, "停止启动组 " + group.name + " 中的 " + group.members.length + " 个服务？")) return;
+      if (state.selectedLaunchGroupId !== group.id) return;
       try {
         const res = await api("/api/launch-groups/" + encodeURIComponent(state.selectedLaunchGroupId) + "/stop", {
           method: "POST",
@@ -4391,6 +4479,10 @@ async function installMcpClientFromUi(client) {
     const btn = e.target.closest("[data-list-filter]");
     if (!btn) return;
     state.listFilter = btn.getAttribute("data-list-filter") || "all";
+    if (state.listFilter === "compare" && state.selectedProject) {
+      state.selectedProject = null;
+      void refreshAll();
+    }
     state.statusFilter = "";
     bar.querySelectorAll(".filter-capsule").forEach((el) => {
       el.classList.toggle("active", el === btn);
@@ -4674,6 +4766,16 @@ async function saveLaunchGroupFromEditor() {
 // ---------------------------------------------------------------------------
 // Setting: stop the MCP / Daemon service when the desktop UI is closed
 // ---------------------------------------------------------------------------
+window.asmRequestClose = async () => {
+  const active = (state.queue?.counts?.running || 0) + (state.queue?.counts?.queued || 0);
+  if (active && !sessionStorage.getItem("asm.closeExplained")) {
+    await loadAppSettings();
+    const effect = uiCloseSetting.stopDaemonOnUiClose ? "退出后将停止后台和受管服务" : "关窗后任务将在后台继续";
+    if (!window.confirm("当前有 " + active + " 项任务。" + effect + "。确认关闭？")) return;
+    sessionStorage.setItem("asm.closeExplained","1");
+  }
+  await window.__TAURI__.core.invoke("quit_app");
+};
 const uiCloseSetting = { stopDaemonOnUiClose: false, loaded: false };
 
 function isTauriShell() {
@@ -4839,7 +4941,7 @@ async function loadQueueSnapshot() {
       "</div>" +
       '<div class="queue-item-meta mono">' +
       escapeHtml(SOURCE[task.source] || task.source) +
-      pos +
+      pos + escapeHtml(task.waitingReason || "") + (task.retryOf ? " · 重试自 " + opPill(task.retryOf) : "") +
       dur +
       "</div>" +
       buildDetails(task.progress) +
@@ -4967,6 +5069,22 @@ async function loadQueueSnapshot() {
     });
   }
 
+  const retryFailed = document.getElementById("btnRetryFailed");
+  retryFailed.onclick = async () => {
+    const seen = new Set();
+    const eligible = (state.queue?.recent || []).filter(task => {
+      const key = task.targetId + ":" + task.kind;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return task.outcome === "failed" && ["install","full_build","incremental_build"].includes(task.kind) && state.projects.some(p => p.path === task.projectRoot);
+    });
+    if (!eligible.length) return showToast("没有适用的失败构建");
+    retryFailed.disabled = true;
+    try {
+      const results = await Promise.allSettled(eligible.map(task => api("/api/operations/" + encodeURIComponent(task.opId) + "/retry", {method:"POST"})));
+      showToast("重试 " + eligible.length + " 项，失败 " + results.filter(r => r.status === "rejected").length + " 项");
+    } finally { retryFailed.disabled = false; }
+  };
   if (btnClearRecent) {
     btnClearRecent.addEventListener("click", async () => {
       try {
@@ -5669,7 +5787,7 @@ function handleNativeMenu(action) {
       break;
     }
     case "drawer": document.getElementById("logDrawer").classList.toggle("hidden"); break;
-    case "quit": if (desktopWindow) void window.__TAURI__.core.invoke("quit_app"); else showToast("请关闭当前浏览器标签页"); break;
+    case "quit": if (desktopWindow) void window.asmRequestClose(); else showToast("请关闭当前浏览器标签页"); break;
     case "log-dir": if (desktopWindow) void window.__TAURI__.core.invoke("open_log_dir"); else showToast("请在桌面端打开日志目录"); break;
     case "import":
       if (typeof window.openImportModal === "function") window.openImportModal();
@@ -5746,7 +5864,7 @@ async function queueTitleBuild(action, projectRoot, service) {
   renderDetailDrawer();
   const pending = api("/api/" + (service ? "services" : "projects") + "/" + (action === "install" ? "install" : "build"), {
     method:"POST", headers:{"content-type":"application/json"},
-    body:JSON.stringify({projectRoot, serviceName:service?.name, mode:action === "incremental" ? "incremental" : "full"})
+    body:JSON.stringify({projectRoot, serviceName:service?.name, clean:false, mode:action === "incremental" ? "incremental" : "full"})
   });
   openLogDrawer(projectRoot, service?.name || "@project");
   const tabKey = state.activeLogServiceKey;
@@ -5758,8 +5876,12 @@ async function queueTitleBuild(action, projectRoot, service) {
   const started = Date.now();
   const prefix = action === "install" ? "[安装]" : action === "incremental" ? "[增量编译]" : "[全量编译]";
   updateTab(prefix);
-  try { await pending; updateTab(prefix+"✓ 完成 ("+((Date.now()-started)/1000).toFixed(1)+"s) "); }
-  catch (error) { updateTab(prefix+"✕ 失败 "); throw error; }
+  try {
+    const result = await pending;
+    const status = result.state === "finished" ? (result.message || "完成") : result.state === "queued" ? "已排队" : "执行中";
+    updateTab(prefix + status + " (" + ((Date.now()-started)/1000).toFixed(1) + "s)");
+  }
+  catch (error) { updateTab(prefix+"失败"); if (error.opId) await loadOperation(error.opId); throw error; }
   finally { state.busyKeys.delete(buildKey); renderServices(); renderDetailDrawer(); await refreshAll(); }
 }
 document.getElementById("projectBuildMenu").onchange = event => {
@@ -5882,28 +6004,13 @@ function showCtxMenu(x, y, items) {
   const top = Math.min(y, Math.max(8, window.innerHeight - rect.height - 8));
   el.style.left = left + "px";
   el.style.top = top + "px";
-  el.onclick = (ev) => {
+  el.onclick = async (ev) => {
     ev.stopPropagation();
     const btn = ev.target.closest("[data-ctx-id]");
     if (!btn) return;
     const item = items.find((it) => it.id === btn.getAttribute("data-ctx-id"));
     if (!item) return;
-    if (item.danger) {
-      const armKey = "ctx:" + item.id;
-      if (state.pendingTwoStep !== armKey) {
-        state.pendingTwoStep = armKey;
-        btn.textContent = item.confirm || "再点一次确认";
-        showToast("再点一次确认", 3500);
-        setTimeout(() => {
-          if (state.pendingTwoStep === armKey) {
-            state.pendingTwoStep = null;
-            hideCtxMenu();
-          }
-        }, 4000);
-        return;
-      }
-      state.pendingTwoStep = null;
-    }
+    if (item.danger && !await confirmBeside(btn, item.impact || item.label + "（" + item.id.split(":").slice(1).join(":") + "）？")) return;
     hideCtxMenu();
     void Promise.resolve().then(() => item.run()).catch(err => showToast(err.message));
   };
@@ -5984,6 +6091,7 @@ document.addEventListener("contextmenu", (e) => {
       { id: "proj-start:" + p, label: "全部启动", run: () => handleProjectBatchAction("start-all", p) },
       {
         id: "proj-stop:" + p,
+        impact: "停止项目 " + p + " 中 " + state.services.filter(s=>s.projectRoot === p && ["running","starting"].includes(s.status)).length + " 个受管服务？",
         label: "全部停止",
         danger: true,
         confirm: "确认全部停止?",
@@ -6016,7 +6124,6 @@ document.addEventListener("contextmenu", (e) => {
       {
         id: "lg-stop:" + gid,
         label: "全部停止",
-        danger: true,
         confirm: "确认全部停止?",
         run: () => {
           state.selectedLaunchGroupId = gid;

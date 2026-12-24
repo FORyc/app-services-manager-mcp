@@ -138,11 +138,17 @@ export class TaskQueue {
     this.emitChange();
   }
 
+  private conflict(task: QueueTask) {
+    return this.runningByService.has(serviceKey(task)) || Array.from(this.running.values()).some(active =>
+      active.projectRoot === task.projectRoot && (active.serviceName === "@project" || task.serviceName === "@project" ||
+        (["install", "full_build", "incremental_build", "compile", "hot_reload"].includes(task.kind) && ["install", "full_build", "incremental_build", "compile", "hot_reload"].includes(active.kind))));
+  }
+
   public snapshot(): TaskQueueSnapshot {
     return {
       config: this.getConfig(),
       running: Array.from(this.running.values()).map((t) => ({ ...t })),
-      queued: this.pending.map((p, i) => ({ ...p.task, position: i + 1 })),
+      queued: this.pending.map((p, i) => ({ ...p.task, position: i + 1, waitingReason: this.paused ? "队列暂停" : this.conflict(p.task) ? "等待同一工作树的写操作" : "等待全局并发配额" })),
       recent: this.recent.map((t) => ({ ...t })),
       counts: {
         running: this.running.size,
@@ -157,7 +163,7 @@ export class TaskQueue {
     const task: QueueTask = {
       id, opId: id, state: "queued", cancellable: true,
       ...targetIdentity(spec.projectRoot, spec.projectName ?? path.basename(spec.projectRoot), spec.serviceName, spec.serviceId),
-      kind: spec.kind,
+      kind: spec.kind, retryOf: spec.retryOf,
       projectRoot: spec.projectRoot,
       source: spec.source ?? "api",
       status: "queued",
@@ -240,7 +246,7 @@ export class TaskQueue {
   private pump(): void {
     if (this.paused) return;
     while (this.running.size < this.concurrency) {
-      const idx = this.pending.findIndex((p) => !this.runningByService.has(serviceKey(p.task)));
+      const idx = this.pending.findIndex(({ task }) => !this.conflict(task));
       if (idx < 0) break;
       const item = this.pending.splice(idx, 1)[0]!;
       void this.execute(item);

@@ -1,3 +1,6 @@
+import { stripVTControlCharacters } from "node:util";
+import { redactSecrets } from "../runtime/redactSecrets.js";
+import { redactSecretsInText } from "../runtime/systemLogger.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -22,10 +25,19 @@ export interface CommandRunResult {
   stderr: string;
 }
 
+function mavenFailureLine(line: string): string | undefined {
+  const text = stripVTControlCharacters(line).trim();
+  const match = /^\[(?:ERROR|FATAL)\]\s*(.*)$/i.exec(text);
+  if (!match && (/^\[/.test(text) || !/could not|failed|exception|error|unable to/i.test(text))) return;
+  const detail = (match?.[1] ?? text).trim();
+  if (!detail || /^(?:BUILD FAILURE|->\s*\[Help|\[Help|Re-run Maven|To see the full stack trace|For more information about)/i.test(detail)) return;
+  return redactSecretsInText(redactSecrets(detail)).slice(0, 300);
+}
+
 export type CommandRunner = (
   command: string,
   args: string[],
-  options: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }
+  options: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; onLine?: (line: string) => void }
 ) => Promise<CommandRunResult>;
 
 interface ClasspathCacheEntry {
@@ -36,14 +48,10 @@ interface ClasspathCacheEntry {
   generatedAt: string;
 }
 
-function defaultCommandRunner(
-  command: string,
-  args: string[],
-  options: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }
-): Promise<CommandRunResult> {
+const defaultCommandRunner: CommandRunner = (command, args, options) => {
   return runBuildProcess({ bin: command, args, cwd: options.cwd }, options.env ?? process.env,
-    undefined, undefined, undefined, options.timeoutMs);
-}
+    undefined, options.onLine, undefined, options.timeoutMs);
+};
 
 function findExecutableOnPath(names: string[], env?: NodeJS.ProcessEnv): string | null {
   const pathVal = env?.PATH || env?.Path || process.env.PATH || process.env.Path || "";
@@ -690,7 +698,7 @@ export class FastCompiler {
     let cache = await this.loadValidClasspathCache(moduleDir, fingerprint);
     if (!cache) {
       const buildBin = this.resolveMavenBinary(service.projectRoot, options?.mavenBin);
-      await this.refreshMavenClasspathCache(
+      const failure = await this.refreshMavenClasspathCache(
         service,
         moduleDir,
         pomPath,
@@ -702,6 +710,7 @@ export class FastCompiler {
         options?.mavenLocalRepo
       );
       cache = await this.loadValidClasspathCache(moduleDir, fingerprint);
+      if (!cache && failure) throw new Error(`Unable to resolve Maven classpath for "${service.name}": ${failure}`);
     }
     if (!cache) {
       throw new Error(
@@ -754,7 +763,7 @@ export class FastCompiler {
     env: NodeJS.ProcessEnv,
     mavenSettingsPath?: string,
     mavenLocalRepo?: string
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const tmpOut = path.join(
       path.dirname(this.getClasspathCachePath(moduleDir)),
       `cp-${process.pid}-${Date.now()}.txt`
@@ -776,12 +785,21 @@ export class FastCompiler {
     );
 
     try {
+      let firstFailure: string | undefined;
+      const captureFailure = (line: string) => { firstFailure ??= mavenFailureLine(line); };
       const res = await this.runCommand(buildBin, args, {
         cwd: service.projectRoot,
         env,
         timeoutMs: 60000,
+        onLine: captureFailure,
       });
-      if (res.exitCode === 0 && (await pathExists(tmpOut))) {
+      if (res.exitCode !== 0) {
+        if (!firstFailure) {
+          for (const line of redactSecrets(res.stdout + "\n" + res.stderr).split(/\r?\n/)) captureFailure(line);
+        }
+        return firstFailure;
+      }
+      if (await pathExists(tmpOut)) {
         const cp = (await fsp.readFile(tmpOut, "utf8")).trim();
         const tree = await fsp.readFile(tmpOut + ".tree", "utf8").catch(() => "");
         const remaining = new Set(splitClasspath(cp).sort());

@@ -1,6 +1,9 @@
+import { readPom } from "../java/mavenReactorClasspath.js";
+import { springBootArguments } from "./jvmArgs.js";
 import { readProcessLines } from "./processLines.js";
 import { OperationHistory } from "./operationHistory.js";
 import { targetIdentity } from "./targetIdentity.js";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -64,7 +67,7 @@ import {
   splitClasspath,
   writeManifestClasspathJar,
 } from "../java/directJavaLaunch.js";
-import { ProjectRegistry, computeProjectNames, normalizeAlias } from "./projectRegistry.js";
+import { ProjectRegistry, directoryIdentity, computeProjectNames, normalizeAlias } from "./projectRegistry.js";
 import {
   isProcessAlive,
   isWindows,
@@ -230,6 +233,7 @@ export async function probeRuntime(service: Pick<DiscoveredService, "readiness" 
 export class ServiceManager {
   public readonly history = new OperationHistory();
   private readonly removalGeneration = new Map<string, number>();
+  private readonly directoryIds = new Map<string, string>();
   private readonly registeredProjects = new Set<string>();
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly projectLogs = new Map<string, RingLogBuffer>();
@@ -292,7 +296,9 @@ export class ServiceManager {
     });
     for (const p of initialProjects) {
       if (p.trim()) {
-        this.registeredProjects.add(path.resolve(p.trim()));
+        const root = path.resolve(p.trim());
+        try { this.directoryIds.set(root, directoryIdentity(root)); } catch { /* 离线项目保留在列表 */ }
+        this.registeredProjects.add(root);
       }
     }
   }
@@ -301,6 +307,7 @@ export class ServiceManager {
     if (!this.registry) return;
     const saved = await this.registry.load();
     for (const item of saved) {
+      if (item.identity) this.directoryIds.set(path.resolve(item.path), item.identity);
       this.registeredProjects.add(path.resolve(item.path));
     }
   }
@@ -331,8 +338,13 @@ export class ServiceManager {
   public registerProject(projectRoot: string): string {
     const resolved = path.resolve(projectRoot);
     const isNew = !this.registeredProjects.has(resolved);
-    this.registeredProjects.add(resolved);
     if (isNew) {
+      const id = directoryIdentity(resolved);
+      for (const [root, existing] of this.directoryIds) {
+        if (existing === id && root !== resolved) throw new Error("同一目录已使用另一工作树路径注册");
+      }
+      this.directoryIds.set(resolved, id);
+      this.registeredProjects.add(resolved);
       void this.registry?.add(resolved);
       this.emitProjects();
     }
@@ -358,6 +370,11 @@ export class ServiceManager {
       throw new Error(`Path is not a directory: ${resolved}`);
     }
 
+    const id = directoryIdentity(resolved);
+    for (const [root, existing] of this.directoryIds) {
+      if (existing === id && root !== resolved) throw new Error("同一目录已使用另一工作树路径注册");
+    }
+    this.directoryIds.set(resolved, id);
     const normalizedAlias = normalizeAlias(alias);
     if (normalizedAlias) {
       const conflict = await this.aliasConflict(normalizedAlias, resolved);
@@ -433,6 +450,7 @@ export class ServiceManager {
 
     this.removalGeneration.set(resolved, (this.removalGeneration.get(resolved) ?? 0) + 1);
     const existed = this.registeredProjects.delete(resolved);
+    this.directoryIds.delete(resolved);
     this.projectLogs.delete(resolved);
     this.discoveryCache.delete(resolved);
     this.middlewareProbe.clear(resolved);
@@ -705,11 +723,14 @@ export class ServiceManager {
    * 2. Else if serviceName is "<projectName>/<name>", resolve strictly to that project.
    * 3. Else search all registered projects; error if ambiguous.
    */
-  public async resolveServiceRef(input: TargetSelector): Promise<ResolvedServiceRef> {
+  public async resolveServiceRef(input: TargetSelector, options?: { allowProjectLogs?: boolean }): Promise<ResolvedServiceRef> {
     if (input.targetId) {
       const parts = input.targetId.split("/");
       const root = decodeURIComponent(parts[0]);
       if (parts.length !== 2 || !this.getRegisteredProjects().includes(root)) throw new Error("目标标识无效");
+      for (const selector of [input.projectRoot, input.projectId, input.project]) {
+        if (selector && this.resolveProjectRef(selector) !== root) throw new Error("目标标识与工作树不一致");
+      }
       const name = decodeURIComponent(parts[1]);
       if (name === "@project") return { projectRoot: root, ...targetIdentity(root, this.getProjectName(root), name) };
       return this.resolveServiceRef({ projectRoot: root, serviceName: name });
@@ -720,9 +741,13 @@ export class ServiceManager {
     const identities = this.listProjectIdentities();
 
     const findInProject = async (projectRoot: string, name: string): Promise<ResolvedServiceRef> => {
+      const projectName = this.getProjectName(projectRoot);
+      if (options?.allowProjectLogs && (name === "@project" || name === projectName + "/@project")) {
+        if (!this.registeredProjects.has(projectRoot)) throw new Error("项目未导入");
+        return { projectRoot, ...targetIdentity(projectRoot, projectName, "@project") };
+      }
       const services = await this.loadDiscovered(projectRoot);
       this.discoveryCache.set(projectRoot, services);
-      const projectName = this.getProjectName(projectRoot);
       let match = services.find((s) => s.name === name);
       if (!match && name.startsWith(projectName + "/")) {
         match = services.find((s) => s.name === name.slice(projectName.length + 1));
@@ -1090,8 +1115,22 @@ export class ServiceManager {
     return this.attachProjectIdentity(results);
   }
 
+  private assertBuildRoot(projectRoot: string) {
+    if (!this.registeredProjects.has(projectRoot)) throw new Error("项目未导入");
+    const identity = directoryIdentity(projectRoot);
+    const previous = this.directoryIds.get(projectRoot);
+    if (previous && previous !== identity) throw new Error("项目目录已被替换，请重新导入");
+    this.directoryIds.set(projectRoot, identity);
+  }
+
   public async runBuild(projectRoot: string, serviceName: string | undefined, action: BuildAction, options: BuildRequest, signal: AbortSignal, setCancellable?: (enabled: boolean) => void) {
+    this.assertBuildRoot(projectRoot);
     const targets = serviceName ? [await this.resolveService(projectRoot, serviceName)] : await this.loadDiscovered(projectRoot);
+    const realRoot = await fs.realpath(projectRoot);
+    for (const target of targets) {
+      const relative = path.relative(realRoot, await fs.realpath(target.moduleDir));
+      if (relative.split(path.sep)[0] === ".." || path.isAbsolute(relative)) throw new Error("模块不在授权工作树内");
+    }
     if (!targets.length) throw new Error("项目中没有可操作的服务");
     const logName = serviceName ?? "@project";
     let buffer = serviceName ? this.logs(this.getOrCreateInstance(targets[0])) : this.projectLogs.get(projectRoot);
@@ -1100,11 +1139,28 @@ export class ServiceManager {
       this.projectLogs.set(projectRoot, buffer);
     }
     const log = (line: string, stream: "stdout" | "stderr" = "stdout") => buffer.push(`[${buildLabels[action]}] ${line}`, stream);
+    let staticMaven = false;
+    if (targets.some(s => s.buildTool === "maven")) {
+      const jps = await scanJpsProcesses();
+      for (const svc of await this.loadDiscovered(projectRoot)) {
+        if (svc.buildTool !== "maven" && svc.buildTool !== "gradle") continue;
+        if (["starting", "running", "external_running", "stopping"].includes((await this.buildRuntimeInfo(svc, jps)).status)) {
+          staticMaven = true;
+          break;
+        }
+      }
+    }
     const completed = new Set<string>();
     let message = "已完成";
     try {
       for (const service of targets) {
         signal.throwIfAborted();
+        if (staticMaven && service.buildTool === "maven") {
+          if (!await readPom(path.join(service.moduleDir, "pom.xml"))) throw new Error("无法解析 Maven 项目描述");
+          const readiness = await inspectReadiness(service);
+          log(service.name + " 静态检查：POM 可解析，" + (readiness.needsBuild ? "缺少编译产物" : "已有编译产物"));
+          continue;
+        }
         const env = await this.envManager?.resolveEffectiveEnv(service);
         if (action === "incremental_build" && service.buildTool === "maven" && (serviceName || service.modulePath === ".")) {
           const plan = await this.fastCompiler.planIncrementalJavac(service.moduleDir, env?.javaHome, env?.mavenSettingsPath, env?.mavenLocalRepo);
@@ -1138,8 +1194,9 @@ export class ServiceManager {
       }
       signal.throwIfAborted();
       if (completed.size) message = "已完成";
+      if (staticMaven) message = "检测到 Java 服务正在运行，Maven 仅做静态检查。请手动重启相关服务";
       log(message);
-      return { projectRoot, serviceName: logName, message };
+      return { projectRoot, serviceName: logName, mode: staticMaven ? "static" : action, message };
     } catch (error) {
       log(String(error), "stderr");
       throw error;
@@ -1284,7 +1341,7 @@ export class ServiceManager {
         args,
         cwd: service.workingDirectory ?? service.moduleDir,
         env: mergedEnv,
-        shell: isWindows(),
+        shell: false,
       };
     }
 
@@ -1359,10 +1416,10 @@ export class ServiceManager {
       args.push(`-Dspring-boot.run.profiles=${options.profile}`);
     }
     if (jvmArgs.length > 0) {
-      args.push(`-Dspring-boot.run.jvmArguments=${jvmArgs.join(" ")}`);
+      args.push(`-Dspring-boot.run.jvmArguments=${springBootArguments(jvmArgs)}`);
     }
     if (service.programArgs && service.programArgs.length > 0) {
-      args.push(`-Dspring-boot.run.arguments=${service.programArgs.join(" ")}`);
+      args.push(`-Dspring-boot.run.arguments=${springBootArguments(service.programArgs)}`);
     }
     if (service.workingDirectory) {
       args.push(`-Dspring-boot.run.workingDirectory=${service.workingDirectory}`);
@@ -1373,7 +1430,7 @@ export class ServiceManager {
       args,
       cwd: service.projectRoot,
       env: mergedEnv,
-      shell: isWindows(),
+      shell: false,
     };
   }
 
@@ -1774,6 +1831,13 @@ export class ServiceManager {
           inst.status = code === 0 ? "stopped" : "failed";
           if (code !== 0) {
             inst.lastError = `Process exited unexpectedly (code=${code}, signal=${signal})`;
+            const target = targetIdentity(service.projectRoot, this.getProjectName(service.projectRoot), service.name);
+            const runtime = this.history.begin("op_" + randomUUID(), target, "runtime");
+            runtime.state = "running";
+            this.history.context.run(runtime.opId, () => {
+              for (const line of this.logs(inst).getRecentErrorExcerpt(25)) this.history.append(line);
+            });
+            this.history.finish(runtime, true, { message: inst.lastError, exitCode: code });
           }
           this.logs(inst).push(
             `[asm-mcp] Process exited (code=${code}, signal=${signal})`,
@@ -1999,13 +2063,16 @@ export class ServiceManager {
     projectRootInput: string,
     serviceName: string
   ): Promise<LogErrorsResult> {
-    const service = await this.resolveService(projectRootInput, serviceName);
-    const inst = this.getOrCreateInstance(service);
-    const groups = inst.logBuffer ? [...inst.logBuffer.getErrorGroups()] : [];
-    if (this.pluginManager) {
+    const service = serviceName === "@project" ? undefined : await this.resolveService(projectRootInput, serviceName);
+    const projectRoot = service?.projectRoot ?? this.resolveProjectRef(projectRootInput);
+    if (!service && !this.registeredProjects.has(projectRoot)) throw new Error("项目未导入");
+    const name = service?.name ?? "@project";
+    const buffer = service ? this.getOrCreateInstance(service).logBuffer : this.projectLogs.get(projectRoot);
+    const groups = [...(buffer?.getErrorGroups() ?? [])];
+    if (service && this.pluginManager) {
       const parsers = this.pluginManager.getLogParsers();
       if (parsers.length > 0) {
-        const allEntries = inst.logBuffer ? inst.logBuffer.query({ lines: 2000 }).entries : [];
+        const allEntries = buffer ? buffer.query({ lines: 2000 }).entries : [];
         for (const parser of parsers) {
           try {
             if (parser.matches && !parser.matches(service)) continue;
@@ -2027,15 +2094,15 @@ export class ServiceManager {
       }
     }
     const totalErrors = groups.reduce((sum, g) => sum + g.count, 0);
-    const projectName = this.getProjectName(service.projectRoot);
+    const projectName = this.getProjectName(projectRoot);
     const fileStats = this.logStore
-      ? await this.logStore.getStats(projectName, service.name)
+      ? await this.logStore.getStats(projectName, name)
       : undefined;
     return {
-      serviceName: service.name,
+      serviceName: name,
       projectName,
-      serviceId: `${projectName}/${service.name}`,
-      projectRoot: service.projectRoot,
+      serviceId: `${projectName}/${name}`,
+      projectRoot,
       totalErrors,
       uniqueErrors: groups.length,
       groups,
@@ -2215,6 +2282,7 @@ export class ServiceManager {
   }
 
   public async compileService(options: CompileServiceOptions): Promise<CompileServiceResult> {
+    this.assertBuildRoot(path.resolve(options.projectRoot));
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const projectName = this.getProjectName(service.projectRoot);
     return buildExecution.run({ ...buildExecution.getStore(), log: (line, stream) => this.logs(this.getOrCreateInstance(service)).push(line, stream) }, () => this.fastCompiler.compileService(service, `${projectName}/${service.name}`, {
@@ -2225,6 +2293,7 @@ export class ServiceManager {
   }
 
   public async hotReloadService(options: HotReloadServiceOptions): Promise<HotReloadServiceResult> {
+    this.assertBuildRoot(path.resolve(options.projectRoot));
     const service = await this.resolveService(options.projectRoot, options.serviceName);
     const runtime = await this.buildRuntimeInfo(service);
     const effEnv = this.envManager ? await this.envManager.resolveEffectiveEnv(service) : undefined;

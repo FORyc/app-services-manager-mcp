@@ -221,6 +221,7 @@ export class VersionManager {
     const base: VersionInfo = {
       currentVersion: this.currentVersion,
       nodeVersion: process.version,
+      nodePath: process.execPath,
       platform: process.platform,
       arch: process.arch,
       updateRepo: repo,

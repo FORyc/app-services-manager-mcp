@@ -170,9 +170,12 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   const { client } = options;
   const defaultProjects = (options.defaultProjects ?? []).map((p) => path.resolve(p));
 
+  const registered = new Set<string>();
   async function ensureDefaultProjectsRegistered(): Promise<void> {
     for (const proj of defaultProjects) {
+      if (registered.has(proj)) continue;
       await client.registerProject(proj);
+      registered.add(proj);
     }
   }
 
@@ -187,7 +190,7 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
 
   const server = new McpServer({
     name: "app-services-manager-mcp",
-    version: "0.11.2",
+    version: "0.12.0",
   });
 
   // Agent call audit: wrap every registered tool handler to record who called what, with which
@@ -195,14 +198,10 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   const pendingAudits = new Set<Promise<void>>();
   const resolveClientName = (): string => {
     const clientEnv = getAppEnv("CLIENT")?.trim();
-    if (clientEnv) return clientEnv;
-    try {
-      const info = server.server.getClientVersion();
-      if (info?.name) return info.version ? `${info.name}/${info.version}` : info.name;
-    } catch {
-      // ignore
-    }
-    return "mcp-client";
+    const info = server.server.getClientVersion();
+    const name = clientEnv || info?.name || "未知客户端";
+    const known = /claude/i.test(name) ? "Claude Code" : /codex/i.test(name) ? "Codex" : /^(pi|pi-coding-agent)(?:$|[ /])/i.test(name) ? "Pi" : name;
+    return info?.version && !clientEnv ? known + "/" + info.version : known;
   };
   const originalTool = server.tool.bind(server) as (...a: unknown[]) => unknown;
   (server as unknown as { tool: (...a: unknown[]) => unknown }).tool = (...toolArgs: unknown[]) => {
@@ -311,17 +310,28 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
   const projectFields = { idempotencyKey: z.string().min(1).optional(), requestId: z.string().optional(), projectId: z.string().optional(), project: z.string().optional(), projectRoot: z.string().optional(), projectName: z.string().optional() };
   const serviceFields = { targetId: z.string().optional(), service: z.string().optional(), name: z.string().optional(), serviceId: z.string().optional(), serviceName: z.string().optional() };
   const buildFields = { mode: z.enum(["full", "incremental"]).optional(), clean: z.boolean().optional(), skipTests: z.boolean().optional() };
+  function boundBuild<T extends TargetSelector>(args: T) {
+    if (defaultProjects.length !== 1) return args;
+    const root = defaultProjects[0];
+    if (args.projectRoot && path.resolve(args.projectRoot) !== root) throw new Error("请求目录与 MCP 绑定工作树不一致");
+    return { ...args, projectRoot: root };
+  }
+
+  server.tool("get_system_logs", "查询系统日志", { limit: z.number().int().min(1).max(200).default(50) },
+    async ({ limit }) => formatJsonResult(await client.readAuditLogs(false, limit)));
+  server.tool("get_agent_calls", "查询已脱敏的 Agent 请求记录", { limit: z.number().int().min(1).max(200).default(50) },
+    async ({ limit }) => formatJsonResult(await client.readAuditLogs(true, limit)));
   server.tool("install_dependencies", "安装项目或服务依赖", { ...projectFields, ...serviceFields }, async args => {
     await ensureDefaultProjectsRegistered();
-    return formatJsonResult(await client.runBuild(args.targetId || args.service || args.name || args.serviceId || args.serviceName ? "services" : "projects", "install", args));
+    return formatJsonResult(await client.runBuild(args.targetId || args.service || args.name || args.serviceId || args.serviceName ? "services" : "projects", "install", boundBuild(args)));
   });
   server.tool("build_project", "全量或增量编译项目", { ...projectFields, targetId: z.string().optional(), ...buildFields }, async args => {
     await ensureDefaultProjectsRegistered();
-    return formatJsonResult(await client.runBuild("projects", "build", args));
+    return formatJsonResult(await client.runBuild("projects", "build", boundBuild(args)));
   });
   server.tool("build_service", "全量或增量编译服务", { ...projectFields, ...serviceFields, ...buildFields }, async args => {
     await ensureDefaultProjectsRegistered();
-    return formatJsonResult(await client.runBuild("services", "build", args));
+    return formatJsonResult(await client.runBuild("services", "build", boundBuild(args)));
   });
 
   // 1. list_services
@@ -858,8 +868,8 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     },
     async (args) => {
       try {
-        const target = await resolveTarget(args);
-        const result = await client.compileService(args.serviceName, {
+        const target = await resolveTarget(boundBuild(args));
+        const result = await client.compileService(target.serviceName, {
           idempotencyKey: args.idempotencyKey,
           projectRoot: target.projectRoot,
           serviceName: target.serviceName,
@@ -905,8 +915,8 @@ export function createSpringMcpServer(options: SpringMcpServerOptions): McpServe
     },
     async (args) => {
       try {
-        const target = await resolveTarget(args);
-        const result = await client.hotReloadService(args.serviceName, {
+        const target = await resolveTarget(boundBuild(args));
+        const result = await client.hotReloadService(target.serviceName, {
           idempotencyKey: args.idempotencyKey,
           projectRoot: target.projectRoot,
           serviceName: target.serviceName,

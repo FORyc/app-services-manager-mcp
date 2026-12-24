@@ -1,5 +1,8 @@
 import { spawn, execFile, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { createRequire } from "node:module";
 import fs from "node:fs/promises";
+
+const spawnCommand: typeof spawn = createRequire(import.meta.url)("cross-spawn");
 
 export function isWindows(): boolean {
   return process.platform === "win32";
@@ -61,7 +64,7 @@ export function spawnManagedProcess(
     shell: options.shell ?? false,
   };
 
-  return spawn(command, args, spawnOpts);
+  return spawnCommand(command, args, spawnOpts);
 }
 
 function sleep(ms: number): Promise<void> {

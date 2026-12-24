@@ -85,8 +85,8 @@ fn wait_for_port_release(port: u16, timeout: Duration) -> bool {
 
 #[derive(Debug, Clone)]
 enum DaemonHealth {
-    Healthy { version: String },
-    ShuttingDown { version: Option<String> },
+    Healthy { version: String, protocol: Option<u32> },
+    ShuttingDown,
     Unhealthy,
     Unreachable,
 }
@@ -199,28 +199,6 @@ fn set_bootstrap_error(port: u16, res: &DaemonStartResult) {
     }
 }
 
-/// Return the newest `<dir>/<version>/<suffix>` binary (versions compared numerically).
-fn newest_versioned_binary(dir: PathBuf, suffix: &str) -> Option<PathBuf> {
-    fn version_key(name: &str) -> Vec<u64> {
-        name.trim_start_matches('v')
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect()
-    }
-    let mut versions: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| {
-            let key = version_key(&e.file_name().to_string_lossy());
-            (key, e.path().join(suffix))
-        })
-        .filter(|(_, p)| p.is_file())
-        .collect();
-    versions.sort_by(|a, b| a.0.cmp(&b.0));
-    versions.pop().map(|(_, p)| p)
-}
-
 /// Strip Windows extended-length verbatim path prefix (`\\?\`) before passing paths to Node.js.
 /// Tauri's `resource_dir()` and `std::fs::canonicalize()` return `\\?\C:\...` on Windows,
 /// which can break Node's ESM loader and relative `node_modules` resolution.
@@ -238,210 +216,123 @@ fn normalize_path_for_node(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Look up an executable on PATH (used when GUI launchers provide a usable PATH).
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        #[cfg(target_os = "windows")]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let candidate = dir.join(format!("{}.{}", name, ext));
-                if candidate.is_file() {
-                    return Some(normalize_path_for_node(candidate));
-                }
-            }
-        }
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(normalize_path_for_node(candidate));
-        }
+fn versioned_nodes(candidates: &mut Vec<PathBuf>, dir: PathBuf, suffix: &str) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut bins: Vec<_> = entries.flatten().map(|e| e.path().join(suffix)).collect();
+        bins.sort_by(|a, b| b.cmp(a));
+        candidates.extend(bins);
     }
-    None
 }
 
-/// Resolve the Node.js executable across platforms.
-/// GUI apps launched from Finder / Applications / Linux desktop launchers often get a
-/// minimal PATH that excludes Homebrew (/opt/homebrew/bin), /usr/local/bin, nvm, fnm, or volta.
-/// `SPRING_MCP_NODE` can be set to force a specific Node.js binary.
-fn resolve_node_binary() -> PathBuf {
+fn node_candidates(cli: &std::path::Path) -> Vec<PathBuf> {
+    let win = cfg!(windows);
+    let exe = if win { "node.exe" } else { "node" };
+    let suffix = if win { exe } else { "bin/node" };
+    let mut bins = vec![cli.with_file_name("asm-runtime").join(exe)];
+    if let Some(paths) = std::env::var_os("PATH") {
+        bins.extend(std::env::split_paths(&paths).filter(|p| p.is_absolute()).map(|p| p.join(exe)));
+    }
+    versioned_nodes(&mut bins, state_dir().join("runtimes/node"), suffix);
+    let env_dir = |key| std::env::var_os(key).map(PathBuf::from);
+    if let Some(dir) = env_dir("NVM_SYMLINK") { bins.push(dir.join(exe)); }
+    if let Some(dir) = env_dir("NVM_HOME") { versioned_nodes(&mut bins, dir, suffix); }
+    let home = home_dir().unwrap_or_default();
+    let nvm = env_dir("NVM_DIR").unwrap_or_else(|| home.join(".nvm"));
+    versioned_nodes(&mut bins, nvm.join("versions/node"), suffix);
+    let mut fnm = vec![home.join(".fnm"), home.join(".local/share/fnm")];
+    let mut volta = vec![home.join(".volta")];
+    if let Some(dir) = env_dir("FNM_DIR") { fnm.push(dir); }
+    if let Some(dir) = env_dir("VOLTA_HOME") { volta.push(dir); }
+    if win {
+        for dir in [env_dir("APPDATA"), env_dir("LOCALAPPDATA")].into_iter().flatten() {
+            versioned_nodes(&mut bins, dir.join("nvm"), exe);
+            fnm.push(dir.join("fnm"));
+            volta.push(dir.join("Volta"));
+            bins.push(dir.join("Programs/nodejs/node.exe"));
+        }
+        for dir in [env_dir("ProgramFiles"), env_dir("ProgramFiles(x86)")].into_iter().flatten() {
+            bins.push(dir.join("nodejs/node.exe"));
+        }
+        for dir in ["C:/nvm4w", "D:/nvm4w"] { versioned_nodes(&mut bins, dir.into(), exe); }
+        for app in ["nodejs","nodejs-lts"] { bins.push(home.join("scoop/apps").join(app).join("current/node.exe")); }
+    } else {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin"] {
+            bins.push(PathBuf::from(dir).join(exe));
+        }
+        bins.push(home.join(".asdf/shims/node"));
+        bins.push(home.join(".local/bin/node"));
+    }
+    for dir in fnm {
+        versioned_nodes(&mut bins, dir.join("node-versions"), &format!("installation/{suffix}"));
+    }
+    for dir in volta {
+        versioned_nodes(&mut bins, dir.join("tools/image/node"), suffix);
+        bins.push(dir.join("bin").join(exe));
+    }
+    bins
+}
+
+fn probe_node(bin: &std::path::Path, deadline: Instant) -> Result<(PathBuf, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["-p", "process.version + String.fromCharCode(10) + process.execPath"])
+        .env_remove("NODE_OPTIONS").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().map_err(|e| format!("无法执行（{}）", e))?;
+    let mut stdout = child.stdout.take().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut data = String::new();
+        let result = stdout.by_ref().take(8192).read_to_string(&mut data);
+        let _ = send.send(result.map(|_| data));
+    });
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() { return Err(format!("版本探测退出（{}）", status)); }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("版本探测超时".into());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let output = recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "版本探测超时")?.map_err(|_| "版本信息读取失败")?;
+    let mut lines = output.lines();
+    let version = lines.next().unwrap_or("");
+    let digits = version.strip_prefix('v').and_then(|s| s.split('.').next());
+    let major = digits.and_then(|s| s.parse::<u32>().ok()).ok_or("无法识别 Node.js 版本")?;
+    if major < 20 { return Err(format!("当前为 {version}，需要 Node.js 20 或更高版本")); }
+    let actual = PathBuf::from(lines.next().ok_or("缺少实际可执行路径")?);
+    if !actual.is_absolute() || !actual.is_file() { return Err("实际可执行路径无效".into()); }
+    Ok((normalize_path_for_node(actual.canonicalize().map_err(|e| e.to_string())?), version.into()))
+}
+
+fn resolve_node_binary(cli: &std::path::Path) -> Result<(PathBuf, String), String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
     if let Some(custom) = app_env("NODE") {
-        let custom = PathBuf::from(custom);
-        if custom.is_file() {
-            return custom;
+        let bin = PathBuf::from(&custom);
+        if !bin.is_absolute() || !bin.is_file() {
+            return Err("指定的 Node.js 路径无效。请指定可执行文件的绝对路径，或清除 APP_SERVICES_MCP_NODE 和 SPRING_MCP_NODE 后重新打开以自动选择。".into());
+        }
+        return probe_node(&bin, deadline).map_err(|e| format!("指定的 Node.js 无法使用：{e}。清除 APP_SERVICES_MCP_NODE 和 SPRING_MCP_NODE 后重新打开可恢复自动选择。"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut reason = "未发现可执行文件".to_string();
+    for bin in node_candidates(cli) {
+        if Instant::now() >= deadline { break; }
+        if !bin.is_absolute() || !bin.is_file() { continue; }
+        let Ok(real) = bin.canonicalize() else { continue; };
+        if !seen.insert(real.clone()) { continue; }
+        match probe_node(&real, deadline) {
+            Ok(runtime) => return Ok(runtime),
+            Err(e) => reason = e,
         }
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        let mut candidates: Vec<PathBuf> = vec![
-            PathBuf::from("/opt/homebrew/bin/node"),
-            PathBuf::from("/usr/local/bin/node"),
-        ];
-        if let Ok(home) = std::env::var("HOME") {
-            let home_path = PathBuf::from(home);
-            candidates.push(home_path.join(".volta/bin/node"));
-            // Check latest nvm version if installed
-            let nvm_dir = home_path.join(".nvm/versions/node");
-            if let Ok(entries) = std::fs::read_dir(nvm_dir) {
-                let mut versions: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|x| x.path().join("bin/node")))
-                    .filter(|p| p.exists())
-                    .collect();
-                versions.sort();
-                if let Some(latest) = versions.pop() {
-                    candidates.insert(0, latest);
-                }
-            }
-            // Check fnm
-            let fnm_dir = home_path.join(".fnm/node-versions");
-            if let Ok(entries) = std::fs::read_dir(fnm_dir) {
-                let mut versions: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|x| x.path().join("installation/bin/node")))
-                    .filter(|p| p.exists())
-                    .collect();
-                versions.sort();
-                if let Some(latest) = versions.pop() {
-                    candidates.insert(0, latest);
-                }
-            }
-        }
-        for c in candidates {
-            if c.exists() {
-                return c;
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // 1. PATH (terminal launches, AppImage AppRun, etc.)
-        if let Some(node) = find_on_path("node") {
-            return node;
-        }
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            let home_path = PathBuf::from(home);
-            // 2. Managed runtimes installed by the built-in environment manager
-            let managed = app_env("STATE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_state_dir)
-                .join("runtimes/node");
-            let _ = &home_path;
-            if let Some(node) = newest_versioned_binary(managed, "bin/node") {
-                candidates.push(node);
-            }
-            // 3. Version managers: nvm / fnm / volta / asdf
-            let nvm_dir = std::env::var("NVM_DIR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home_path.join(".nvm"))
-                .join("versions/node");
-            if let Some(node) = newest_versioned_binary(nvm_dir, "bin/node") {
-                candidates.push(node);
-            }
-            for fnm_dir in [
-                home_path.join(".local/share/fnm/node-versions"),
-                home_path.join(".fnm/node-versions"),
-            ] {
-                if let Some(node) = newest_versioned_binary(fnm_dir, "installation/bin/node") {
-                    candidates.push(node);
-                }
-            }
-            candidates.push(home_path.join(".volta/bin/node"));
-            candidates.push(home_path.join(".asdf/shims/node"));
-            candidates.push(home_path.join(".local/bin/node"));
-        }
-        // 4. System packages / snap
-        candidates.push(PathBuf::from("/usr/local/bin/node"));
-        candidates.push(PathBuf::from("/usr/bin/node"));
-        candidates.push(PathBuf::from("/snap/bin/node"));
-        for c in candidates {
-            if c.is_file() {
-                return c;
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(found) = find_on_path("node") {
-            return found;
-        }
-        // nvm-windows active symlink (e.g. C:\Program Files\nodejs or D:\nvm4w\nodejs)
-        if let Ok(nvm_symlink) = std::env::var("NVM_SYMLINK") {
-            let candidate = PathBuf::from(nvm_symlink).join("node.exe");
-            if candidate.is_file() {
-                return normalize_path_for_node(candidate);
-            }
-        }
-        // nvm-windows installed versions (e.g. D:\nvm4w\v22.14.0\node.exe)
-        if let Ok(nvm_home) = std::env::var("NVM_HOME") {
-            if let Some(found) = newest_versioned_binary(PathBuf::from(nvm_home), "node.exe") {
-                return normalize_path_for_node(found);
-            }
-        }
-        // Managed Node runtime downloaded into <stateDir>\runtimes\node\<ver>\node.exe
-        if let Some(found) = newest_versioned_binary(
-            default_state_dir().join("runtimes").join("node"),
-            "node.exe",
-        ) {
-            return normalize_path_for_node(found);
-        }
-        let mut direct_candidates: Vec<PathBuf> = Vec::new();
-        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Ok(pf) = std::env::var(env_key) {
-                direct_candidates.push(PathBuf::from(pf).join("nodejs").join("node.exe"));
-            }
-        }
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-            let la = PathBuf::from(local_app);
-            direct_candidates.push(la.join("Programs").join("nodejs").join("node.exe"));
-            direct_candidates.push(la.join("Volta").join("bin").join("node.exe"));
-        }
-        if let Some(home) = home_dir() {
-            direct_candidates.push(home.join(".volta").join("bin").join("node.exe"));
-            direct_candidates.push(home.join("scoop").join("apps").join("nodejs").join("current").join("node.exe"));
-            direct_candidates.push(home.join("scoop").join("apps").join("nodejs-lts").join("current").join("node.exe"));
-        }
-        direct_candidates.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
-        direct_candidates.push(PathBuf::from(r"C:\nvm4w\nodejs\node.exe"));
-        direct_candidates.push(PathBuf::from(r"D:\nvm4w\nodejs\node.exe"));
-        for candidate in direct_candidates {
-            if candidate.is_file() {
-                return normalize_path_for_node(candidate);
-            }
-        }
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let ad = PathBuf::from(appdata);
-            if let Some(found) = newest_versioned_binary(ad.join("nvm"), "node.exe") {
-                return normalize_path_for_node(found);
-            }
-            if let Some(found) = newest_versioned_binary(
-                ad.join("fnm").join("node-versions"),
-                "installation/node.exe",
-            ) {
-                return normalize_path_for_node(found);
-            }
-        }
-        if let Some(home) = home_dir() {
-            if let Some(found) = newest_versioned_binary(
-                home.join(".fnm").join("node-versions"),
-                "installation/node.exe",
-            ) {
-                return normalize_path_for_node(found);
-            }
-        }
-        for nvm_root in [r"C:\nvm4w", r"D:\nvm4w"] {
-            if let Some(found) = newest_versioned_binary(PathBuf::from(nvm_root), "node.exe") {
-                return normalize_path_for_node(found);
-            }
-        }
-        return PathBuf::from("node.exe");
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    PathBuf::from("node")
+    Err(format!("未找到兼容的后台 Node.js（{reason}）。请修复桌面安装或将 APP_SERVICES_MCP_NODE 指向 Node.js 20 或更高版本。"))
 }
 
 /// Scan `<lib_dir>/<product>/dist/cli.js` (and `_up_/_up_/dist/cli.js`) for the bundled CLI.
@@ -794,11 +685,11 @@ fn probe_daemon_health(port: u16) -> DaemonHealth {
             let shutting =
                 json_bool_field(&body, "shuttingDown").unwrap_or(false) || status == 503;
             if shutting {
-                return DaemonHealth::ShuttingDown { version };
+                return DaemonHealth::ShuttingDown;
             }
             if (200..300).contains(&status) {
                 match version {
-                    Some(v) => DaemonHealth::Healthy { version: v },
+                    Some(v) => DaemonHealth::Healthy { version: v, protocol: json_u32_field(&body, "protocolVersion") },
                     None => DaemonHealth::Unhealthy,
                 }
             } else {
@@ -812,7 +703,7 @@ fn probe_daemon_health(port: u16) -> DaemonHealth {
 fn is_daemon_http_ready(port: u16, expected_version: &str) -> bool {
     matches!(
         probe_daemon_health(port),
-        DaemonHealth::Healthy { version } if version == expected_version
+        DaemonHealth::Healthy { version, protocol } if protocol.map_or(version == expected_version, |v| v == 1)
     )
 }
 
@@ -861,20 +752,6 @@ fn kill_pid(pid: u32) -> bool {
             .status();
         true
     }
-}
-
-/// Ask the existing Daemon to exit so this shell can spawn the bundled CLI.
-/// POST /api/shutdown, wait up to ~5s for the port to free, then kill PID from state files.
-fn replace_outdated_daemon(port: u16) -> bool {
-    let _ = post_to_daemon_checked(port, "/api/shutdown", "{}", Duration::from_secs(2));
-    if wait_for_port_release(port, Duration::from_secs(5)) {
-        return true;
-    }
-    if let Some(pid) = read_daemon_pid_from_state() {
-        let _ = kill_pid(pid);
-        let _ = wait_for_port_release(port, Duration::from_secs(2));
-    }
-    !is_daemon_reachable(port)
 }
 
 /// POST to the Daemon and return true when it answers with a 2xx status.
@@ -1009,14 +886,24 @@ struct DaemonStartResult {
     stderr_tail: String,
 }
 
-fn read_log_tail(path: &PathBuf, max_lines: usize) -> String {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return String::new(),
-    };
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n").trim().to_string()
+fn bootstrap_exit_reason(path: &PathBuf) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return "未取得退出原因".into(); };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(size.saturating_sub(16384)));
+    let mut bytes = Vec::new();
+    let _ = file.take(16384).read_to_end(&mut bytes);
+    let tail = String::from_utf8_lossy(&bytes);
+    for (code, reason) in [
+        ("EADDRINUSE", "监听端口已被占用"),
+        ("MODULE_NOT_FOUND", "启动脚本或依赖模块缺失"),
+        ("SyntaxError", "启动脚本解析失败"),
+        ("EACCES", "读取文件或监听端口时权限不足"),
+        ("EPERM", "操作权限不足"),
+    ] {
+        if tail.contains(code) { return format!("{reason}（{code}）"); }
+    }
+    "退出原因未识别，可在本机查看启动日志".into()
 }
 
 fn apply_bootstrap_result(app: &AppHandle, port: u16, start_result: &DaemonStartResult) {
@@ -1088,10 +975,9 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
     let bootstrap_log = log_dir.join("daemon-bootstrap.log");
 
     let expected_version = env!("CARGO_PKG_VERSION");
-    let mut upgraded_from: Option<String> = None;
     set_bootstrap_stage(port, "检测环境…");
     match probe_daemon_health(port) {
-        DaemonHealth::Healthy { version } if version == expected_version => {
+        DaemonHealth::Healthy { version, protocol } if protocol.map_or(version == expected_version, |v| v == 1) => {
             tauri_log(
                 "INFO",
                 "tauri.daemon_already_running",
@@ -1112,79 +998,38 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
             };
         }
         DaemonHealth::Unreachable if !is_daemon_reachable(port) => {}
-        other => {
-            let from_version = match &other {
-                DaemonHealth::Healthy { version } => version.clone(),
-                DaemonHealth::ShuttingDown { version } => {
-                    version.clone().unwrap_or_else(|| "unknown".to_string())
-                }
-                _ => "unknown".to_string(),
+        health => {
+            let reason = match health {
+                DaemonHealth::Healthy { .. } => "已有 Daemon 协议不兼容",
+                DaemonHealth::ShuttingDown => "已有 Daemon 正在退出",
+                _ => "端口已被占用，未取得有效 Daemon 健康响应",
             };
-            let event = match &other {
-                DaemonHealth::ShuttingDown { .. } => "tauri.daemon_shutting_down",
-                DaemonHealth::Healthy { .. } => "tauri.daemon_version_mismatch",
-                _ => "tauri.daemon_unhealthy",
+            return DaemonStartResult {
+                ok: false, node_bin: String::new(), cli_script: String::new(), bootstrap_log,
+                error: Some(format!("{reason}（端口 {port}）。请检查后重试。")),
+                stderr_tail: String::new(),
             };
-            tauri_log(
-                "INFO",
-                event,
-                "Existing Daemon is shutting down, version-mismatched, or unhealthy; waiting for the port to free",
-                Some(&format!(
-                    "{{\"fromVersion\":\"{}\",\"toVersion\":\"{}\",\"port\":{}}}",
-                    json_escape(&from_version),
-                    json_escape(expected_version),
-                    port
-                )),
-            );
-            set_bootstrap_stage(port, "等待旧服务释放…");
-            let _ = replace_outdated_daemon(port);
-            upgraded_from = Some(from_version);
         }
     }
 
-    let node_bin = normalize_path_for_node(resolve_node_binary());
-    let cli_script = locate_cli_script(resource_dir).map(normalize_path_for_node);
-    let node_str = node_bin.display().to_string();
-    let cli_str = cli_script
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "asm-mcp (PATH fallback)".to_string());
+    let failed = |message: String| DaemonStartResult {
+        ok: false, node_bin: String::new(), cli_script: String::new(),
+        bootstrap_log: bootstrap_log.clone(), error: Some(message), stderr_tail: String::new(),
+    };
+    let Some(cli) = locate_cli_script(resource_dir).map(normalize_path_for_node) else {
+        return failed("未找到后台启动脚本 dist/cli.js。请修复桌面安装后重试。".into());
+    };
+    let (node_bin, version) = match resolve_node_binary(&cli) {
+        Ok(runtime) => runtime,
+        Err(error) => return failed(error),
+    };
+    let node_str = format!("{} ({})", node_bin.display(), version);
+    let cli_str = cli.display().to_string();
     patch_bootstrap_paths(&node_str, &cli_str, &bootstrap_log);
     set_bootstrap_stage(port, "启动 Daemon…");
-
-    if cli_script.is_none() {
-        tauri_log(
-            "WARN",
-            "tauri.cli_not_found",
-            "Bundled dist/cli.js not found; falling back to 'asm-mcp' / 'spring-mcp' on PATH",
-            None,
-        );
-    }
-    let mut cmd = if let Some(cli) = cli_script.clone() {
-        let mut c = Command::new(&node_bin);
-        c.arg("--max-old-space-size=128");
-        c.arg(&cli).arg("daemon").arg("--port").arg(port.to_string());
-        if let Some(parent) = cli.parent() {
-            c.current_dir(parent);
-        }
-        c
-    } else {
-        let bin = find_on_path("asm-mcp")
-            .or_else(|| find_on_path("app-services-manager-mcp"))
-            .or_else(|| find_on_path("spring-mcp"))
-            .unwrap_or_else(|| PathBuf::from(if cfg!(target_os = "windows") { "asm-mcp.cmd" } else { "asm-mcp" }));
-        let mut c = Command::new(bin);
-        c.arg("daemon").arg("--port").arg(port.to_string());
-        let mut node_options = std::env::var("NODE_OPTIONS").unwrap_or_default();
-        if !node_options.contains("max-old-space-size") {
-            if !node_options.is_empty() {
-                node_options.push(' ');
-            }
-            node_options.push_str("--max-old-space-size=128");
-            c.env("NODE_OPTIONS", node_options);
-        }
-        c
-    };
+    let mut cmd = Command::new(&node_bin);
+    cmd.arg("--max-old-space-size=128").arg(&cli).arg("daemon").arg("--port").arg(port.to_string());
+    if let Some(parent) = cli.parent() { cmd.current_dir(parent); }
 
     cmd.stdin(Stdio::null());
     match OpenOptions::new()
@@ -1237,7 +1082,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
         }
         Err(err) => {
             let err_msg = format!(
-                "无法启动 Node.js 后台进程（请确认已安装 Node.js >= 20）：{}",
+                "无法创建已验证的 Node.js 后台进程：{}",
                 err
             );
             let meta = format!(
@@ -1258,28 +1103,12 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
         }
     }
 
-    let log_upgraded = || {
-        if let Some(from_version) = upgraded_from.as_deref() {
-            tauri_log(
-                "INFO",
-                "tauri.daemon_upgraded",
-                "Replaced outdated Daemon with the bundled CLI",
-                Some(&format!(
-                    "{{\"fromVersion\":\"{}\",\"toVersion\":\"{}\",\"port\":{}}}",
-                    json_escape(from_version),
-                    json_escape(expected_version),
-                    port
-                )),
-            );
-        }
-    };
-
     set_bootstrap_stage(port, "校验就绪…");
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         if is_daemon_http_ready(port, expected_version) {
             tauri_log("INFO", "tauri.daemon_ready", "Daemon HTTP health became ready after spawn", None);
-            log_upgraded();
+
             return DaemonStartResult {
                 ok: true,
                 node_bin: node_str,
@@ -1296,7 +1125,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
             .and_then(|mut slot| slot.as_mut().and_then(|c| c.try_wait().ok().flatten()));
         if let Some(status) = exited {
             if is_daemon_http_ready(port, expected_version) {
-                log_upgraded();
+
                 return DaemonStartResult {
                     ok: true,
                     node_bin: node_str,
@@ -1306,7 +1135,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
                     stderr_tail: String::new(),
                 };
             }
-            let tail = read_log_tail(&bootstrap_log, 20);
+            let tail = bootstrap_exit_reason(&bootstrap_log);
             let err_msg = format!("后台 Node.js 进程启动后立即退出（exit status: {}）", status);
             let meta = format!(
                 "{{\"node\":\"{}\",\"cli\":\"{}\",\"status\":\"{}\",\"tail\":\"{}\"}}",
@@ -1328,7 +1157,7 @@ fn ensure_daemon_running(port: u16, resource_dir: Option<PathBuf>) -> DaemonStar
         thread::sleep(Duration::from_millis(120));
     }
 
-    let tail = read_log_tail(&bootstrap_log, 20);
+    let tail = bootstrap_exit_reason(&bootstrap_log);
     let err_msg = format!("后台服务在 12 秒内未能监听端口 {}", port);
     let meta = format!(
         "{{\"node\":\"{}\",\"cli\":\"{}\",\"port\":{},\"tail\":\"{}\"}}",
@@ -1592,6 +1421,11 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
+                    if let Some(web) = window.app_handle().get_webview_window("main") {
+                        if web.eval("window.asmRequestClose ? window.asmRequestClose() : window.__TAURI__.core.invoke('quit_app')").is_ok() {
+                            return;
+                        }
+                    }
                     request_quit(window.app_handle(), port);
                 }
             }

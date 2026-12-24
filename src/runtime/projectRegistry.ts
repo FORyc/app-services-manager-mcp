@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { statSync, realpathSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { ProjectRegistryFile, RegisteredProject } from "../types.js";
 
@@ -12,9 +13,23 @@ export function normalizeAlias(alias: string | undefined | null): string | undef
   return trimmed;
 }
 
+export function directoryIdentity(root: string): string {
+  const real = realpathSync.native(root);
+  const stat = statSync(real, { bigint: true });
+  if (!stat.isDirectory()) throw new Error("项目目录无效");
+  const dotGit = path.join(real, ".git");
+  let linked = false;
+  try { linked = statSync(dotGit).isFile(); } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const git = linked ? realpathSync.native(path.resolve(real, readFileSync(dotGit, "utf8").trim().replace(/^gitdir:\s*/, ""))) : "";
+  return JSON.stringify([real, String(stat.dev), String(stat.ino), git]);
+}
+
 export class ProjectRegistry {
   private readonly filePath: string;
   private readonly enabled: boolean;
+  private writing = Promise.resolve();
   private projects = new Map<string, RegisteredProject>();
 
   constructor(options: { stateDir: string; enabled?: boolean }) {
@@ -42,6 +57,7 @@ export class ProjectRegistry {
               alias = undefined;
             }
             this.projects.set(resolved, {
+              identity: item.identity,
               path: resolved,
               addedAt: item.addedAt || new Date().toISOString(),
               alias,
@@ -57,13 +73,15 @@ export class ProjectRegistry {
 
   private async save(): Promise<void> {
     if (!this.enabled) return;
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    const payload: ProjectRegistryFile = {
-      projects: this.list(),
-    };
-    const tmpPath = `${this.filePath}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
-    await fs.rename(tmpPath, this.filePath);
+    const data = JSON.stringify({ projects: this.list() }, null, 2) + "\n";
+    const write = this.writing.then(async () => {
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+      const tmpPath = this.filePath + ".tmp";
+      await fs.writeFile(tmpPath, data, "utf8");
+      await fs.rename(tmpPath, this.filePath);
+    });
+    this.writing = write.catch(() => undefined);
+    await write;
   }
 
   public list(): RegisteredProject[] {
@@ -85,13 +103,16 @@ export class ProjectRegistry {
     const normalizedAlias = normalizeAlias(alias);
     const existing = this.projects.get(resolved);
     if (existing) {
-      if (alias !== undefined && normalizedAlias !== existing.alias) {
-        existing.alias = normalizedAlias;
+      const identity = directoryIdentity(resolved);
+      if (identity !== existing.identity || (alias !== undefined && normalizedAlias !== existing.alias)) {
+        existing.identity = identity;
+        if (alias !== undefined) existing.alias = normalizedAlias;
         await this.save();
       }
       return existing;
     }
     const entry: RegisteredProject = {
+      identity: directoryIdentity(resolved),
       path: resolved,
       addedAt: new Date().toISOString(),
       ...(normalizedAlias ? { alias: normalizedAlias } : {}),

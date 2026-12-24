@@ -1,12 +1,13 @@
 {
   "name": "app-services-manager-mcp",
-  "version": "0.11.2",
+  "version": "0.12.0",
   "description": "Agent-friendly multi-language local application service manager and MCP server (persistent daemon + thin MCP layer + low-memory desktop console). Built-in service adapters: Java/Spring Boot, Frontend (Vite/Next.js/...), Python (uv/venv/poetry) and Go.",
   "repository": {
     "type": "git",
     "url": "https://github.com/FORyc/app-services-manager-mcp.git"
   },
   "type": "module",
+  "files": ["dist", "!dist/node_modules", "templates"],
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
@@ -15,6 +16,8 @@
     "spring-mcp": "dist/cli.js"
   },
   "scripts": {
+    "build:mcp": "tsc && node scripts/copy-ui.mjs",
+    "smoke:npm": "node scripts/smoke-npm.mjs",
     "build": "tsc && node scripts/copy-ui.mjs && node scripts/bundle-runtime-deps.mjs && node scripts/prepare-desktop-resources.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

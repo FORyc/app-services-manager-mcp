@@ -1,3 +1,4 @@
+import { resolveDaemonNode } from "../runtime/daemonNode.js";
 import type { BuildRequest } from "../runtime/projectBuilder.js";
 import { getAppEnv } from "../runtime/appPaths.js";
 import fs from "node:fs/promises";
@@ -107,8 +108,12 @@ export class DaemonClient {
       const res = await fetch(`${this.baseUrl}/ping`, {
         signal: AbortSignal.timeout(1000),
       });
-      return res.ok;
-    } catch {
+      if (!res.ok) return false;
+      const info = await res.json() as { protocolVersion?: number };
+      if (info.protocolVersion !== undefined && info.protocolVersion !== 1) throw new RangeError("Daemon 协议不兼容，请使用匹配版本");
+      return true;
+    } catch (error) {
+      if (error instanceof RangeError) throw error;
       return false;
     }
   }
@@ -127,6 +132,14 @@ export class DaemonClient {
   }
 
   public async ensureDaemonRunning(): Promise<void> {
+    if (this.connecting) return this.connecting;
+    this.connecting = this.connectDaemon().finally(() => { this.connecting = undefined; });
+    return this.connecting;
+  }
+
+  private connecting?: Promise<void>;
+
+  private async connectDaemon(): Promise<void> {
     if (await this.ping()) return;
 
     // Check if daemon is running on a port recorded in state file
@@ -150,7 +163,7 @@ export class DaemonClient {
     const cliJs = path.resolve(currentDir, "..", "cli.js");
     const cliTs = path.resolve(currentDir, "..", "cli.ts");
 
-    let command = process.execPath;
+    const command = resolveDaemonNode();
     let args: string[];
 
     try {
@@ -172,6 +185,10 @@ export class DaemonClient {
         APP_SERVICES_MCP_STATE_DIR: this.stateDir,
         SPRING_MCP_STATE_DIR: this.stateDir,
       },
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("spawn", resolve);
     });
     child.unref();
 
@@ -249,6 +266,10 @@ export class DaemonClient {
 
   public async restartService(options: StartServiceOptions): Promise<StartServiceResult> {
     return this.requestJson<StartServiceResult>("POST", "/services/restart", options);
+  }
+
+  public async readAuditLogs(agent: boolean, limit: number) {
+    return this.requestJson("GET", "/api/system-logs" + (agent ? "/agent-calls" : "") + "?limit=" + limit);
   }
 
   public async getOperationLogs(projectRoot: string, serviceName: string, opId: string | undefined, cursor = 0, limit = 80) {

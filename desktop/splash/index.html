@@ -288,7 +288,7 @@
         diagPort.textContent = "47891";
       }
       diagLog.textContent = status.bootstrapLog || "—";
-      diagTail.textContent = status.stderrTail || "（无启动输出，可能是未找到 Node.js 或进程被拦截）";
+      diagTail.textContent = status.stderrTail || "（无可用的退出诊断）";
     }
 
     function withTauriShell(url) {

@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonServer } from "../src/daemon/server.js";
 import { DaemonClient } from "../src/daemon/client.js";
 import { createSpringMcpServer } from "../src/mcp/server.js";
+import { ServiceManager } from "../src/runtime/serviceManager.js";
 import { TaskQueue } from "../src/runtime/taskQueue.js";
 import { buildExecution, runBuildProcess, executeBuildCommand, inspectReadiness, readinessCounts, resolveBuildCommands } from "../src/runtime/projectBuilder.js";
 import type { DiscoveredService } from "../src/types.js";
@@ -72,6 +73,17 @@ it("解析 Maven 单模块、反应堆和 Gradle，并检测主类产物", async
   await write(wrapper);
   expect((await resolveBuildCommands(svc, "full_build", false))[0]).toMatchObject({ bin: path.join(root, wrapper), args: ["clean", "build", "-x", "test"] });
   expect((await resolveBuildCommands(svc, "incremental_build", false))[0].args).toEqual(["classes", "-x", "test"]);
+});
+
+it("同级聚合器引用相邻服务时从顶层反应堆安装", async () => {
+  for (const dir of ["apps", "components", "api", "common"]) await fs.mkdir(path.join(root, dir));
+  const pom = (...modules: string[]) => "<project><modules>" + modules.map(m => "<module>" + m + "</module>").join("") + "</modules></project>";
+  await write("pom.xml", pom("apps", "components"));
+  await write("apps/pom.xml", pom("../api"));
+  await write("components/pom.xml", pom("../common"));
+  const svc = { ...service("spring-boot", "maven"), moduleDir: path.join(root, "api"), modulePath: "api" };
+  expect((await resolveBuildCommands(svc, "install", false))[0]).toMatchObject({ cwd: root, args: ["-pl", "api", "-am", "clean", "install", "-DskipTests"] });
+  expect((await resolveBuildCommands(svc, "full_build", true))[0].args).toEqual(["clean", "install", "-DskipTests"]);
 });
 
 it.each([
@@ -255,3 +267,12 @@ it("通过守护进程执行项目和服务操作，并注册 MCP 工具", async
     await daemon.stop();
   }
 }, 60000);
+
+it("注册目录被同路径新目录替换后拒绝构建", async () => {
+  const workspace = path.join(root, "worktree");
+  await fs.mkdir(workspace);
+  const manager = new ServiceManager([workspace], { stateDir: path.join(root, "state") });
+  await fs.rename(workspace, workspace + "-old");
+  await fs.mkdir(workspace);
+  await expect(manager.runBuild(workspace, undefined, "full_build", {}, new AbortController().signal)).rejects.toThrow("被替换");
+});

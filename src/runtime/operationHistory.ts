@@ -3,7 +3,7 @@ import type { QueueTaskKind, ResolvedTarget } from "../types.js";
 import { redactSecrets } from "./redactSecrets.js";
 
 type Target = Pick<ResolvedTarget, "projectId" | "serviceId" | "targetId">;
-type Stage = "install" | "build" | "start" | "unknown";
+type Stage = "install" | "build" | "start" | "runtime" | "unknown";
 export interface OperationFailureSummary extends Target {
   opId: string;
   stage: Stage;
@@ -16,7 +16,7 @@ export interface OperationFailureSummary extends Target {
 interface Operation {
   target: Target;
   opId: string;
-  action: QueueTaskKind;
+  action: QueueTaskKind | "runtime";
   state: "queued" | "running" | "finished";
   outcome: "failed" | "cancelled" | "completed" | null;
   lines: string[];
@@ -29,7 +29,7 @@ export class OperationHistory {
   readonly context = new AsyncLocalStorage<string>();
   private readonly records = new Map<string, Operation>();
 
-  begin(opId: string, target: Target, action: QueueTaskKind) {
+  begin(opId: string, target: Target, action: QueueTaskKind | "runtime") {
     if (this.records.size >= 100) {
       const oldest = [...this.records.values()].find(item => item.state !== "running");
       if (oldest) this.records.delete(oldest.opId);
@@ -44,7 +44,7 @@ export class OperationHistory {
     const op = this.records.get(this.context.getStore() ?? "");
     if (!op || op.state !== "running") return;
     const line = redactSecrets(message).slice(0, 2048);
-    if (!op.firstFatalError && !line.startsWith("[asm-mcp] Starting ") && /\b(?:fatal|error|exception|APPLICATION FAILED TO START|Application run failed|Process exited prematurely|EADDRINUSE|EACCES|ENOENT)\b/i.test(line)) op.firstFatalError = line;
+    if (!op.firstFatalError && !/antx-autoconfig|log4j:warn/i.test(line) && !line.startsWith("[asm-mcp] Starting ") && /\b(?:fatal|error|exception|APPLICATION FAILED TO START|Application run failed|Process exited prematurely|EADDRINUSE|EACCES|ENOENT)\b/i.test(line)) op.firstFatalError = line;
     if (op.lines.length >= 300) op.lines.shift();
     op.lines.push(line);
     op.count++;
@@ -72,10 +72,10 @@ export class OperationHistory {
     op.outcome = failed ? "failed" : "completed";
     if (!failed) return;
     const stage = error && typeof error === "object" && "failureStage" in error && error.failureStage === "build" ? "build" : op.action === "install" ? "install" : ["full_build", "incremental_build", "compile"].includes(op.action) ? "build"
-      : ["start", "restart"].includes(op.action) ? "start" : "unknown";
+      : op.action === "runtime" ? "runtime" : ["start", "restart"].includes(op.action) ? "start" : "unknown";
     const message = error && typeof error === "object" && "message" in error && typeof error.message === "string"
       ? redactSecrets(error.message).trim() : "";
-    if ((op.firstFatalError === null || (stage === "start" && !/^fatal\b/i.test(op.firstFatalError))) && message) op.firstFatalError = message.replace(/\s+/g, " ").slice(0, 300);
+    if (!op.firstFatalError && message) op.firstFatalError = message.replace(/\s+/g, " ").slice(0, 300);
     const detail = [op.firstFatalError, message].join(" ");
     const suggestion = /EADDRINUSE|address already in use/i.test(detail) ? "检查端口占用进程"
       : /EACCES|permission denied/i.test(detail) ? "检查当前用户的访问权限" : null;
@@ -86,7 +86,8 @@ export class OperationHistory {
   snapshot(targetId: string) {
     const recent = [...this.records.values()].reverse().filter(r => r.target.targetId === targetId);
     const op = recent[0];
-    return { lastOperation: op ? { opId: op.opId, action: op.action, state: op.state, outcome: op.outcome } : null,
+    const build = recent.find(record => ["install", "full_build", "incremental_build", "compile"].includes(record.action));
+    return { lastBuild: build ? { opId: build.opId, state: build.state, outcome: build.outcome } : null, lastOperation: op ? { opId: op.opId, action: op.action, state: op.state, outcome: op.outcome } : null,
       lastFailure: this.pendingStart(targetId) ? null : recent.find(r => r.state === "finished" && r.outcome !== "cancelled")?.failure ?? null };
   }
 

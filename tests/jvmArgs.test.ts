@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseJvmArgs } from "../src/runtime/jvmArgs.js";
+import { parseJvmArgs, springBootArguments } from "../src/runtime/jvmArgs.js";
 import { tokenizeArgs } from "../src/discovery/ideaConfig.js";
 
 describe("JVM argument splitting (whitespace + quotes + lines)", () => {
@@ -49,4 +49,9 @@ describe("JVM argument splitting (whitespace + quotes + lines)", () => {
   it("reuses tokenizeArgs for a single line", () => {
     expect(tokenizeArgs('-Dfoo="bar baz"')).toEqual(["-Dfoo=bar baz"]);
   });
+});
+
+it("多个堆参数和带空格路径经 Spring Boot 属性仍可逐项还原", () => {
+  const args = ["-Xms512m", "-Xmx1024m", "--label=two words", String.raw`-Dpath=C:\sample dir\data`];
+  expect(tokenizeArgs(springBootArguments(args))).toEqual(args);
 });

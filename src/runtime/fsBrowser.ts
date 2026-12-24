@@ -148,7 +148,7 @@ function runPickerCommand(
   timeoutMs = 120_000
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+    execFile(cmd, args, { timeout: timeoutMs, windowsHide: true, encoding: "utf8" }, (err, stdout, stderr) => {
       if (err) {
         const exitCode = typeof (err as { code?: unknown }).code === "number"
           ? ((err as { code: number }).code)
@@ -171,33 +171,24 @@ function runPickerCommand(
   });
 }
 
-/**
- * Launch the OS native folder picker dialog (Windows / macOS / Linux).
- * Gracefully degrades if running in a headless environment.
- */
+const windowsDialog = [
+  "Add-Type -AssemblyName System.Windows.Forms;",
+  "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;",
+  "$dlg.Description = '选择项目根目录';",
+  "$dlg.ShowNewFolderButton = $false;",
+  "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }",
+].join(" ");
+
+export async function pickWindowsFolder(dialog = windowsDialog): Promise<PickFolderResult> {
+  const script = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); " + dialog;
+  const res = await runPickerCommand("powershell.exe", ["-NoProfile", "-STA", "-Command", script]);
+  if (!res.ok) return { error: "无法打开 Windows 文件夹选择器：" + res.stderr };
+  if (!res.stdout) return { canceled: true };
+  return { path: path.resolve(res.stdout) };
+}
+
 export async function pickNativeFolder(): Promise<PickFolderResult> {
-  if (process.platform === "win32") {
-    const psScript = [
-      "Add-Type -AssemblyName System.Windows.Forms;",
-      "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;",
-      "$dlg.Description = '选择 Spring Boot 项目根目录';",
-      "$dlg.ShowNewFolderButton = $false;",
-      "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {",
-      "  Write-Output $dlg.SelectedPath",
-      "}",
-    ].join(" ");
-    const res = await runPickerCommand("powershell.exe", [
-      "-NoProfile",
-      "-STA",
-      "-Command",
-      psScript,
-    ]);
-    if (!res.ok && res.stderr) {
-      return { error: `Windows folder dialog unavailable: ${res.stderr}` };
-    }
-    if (!res.stdout) return { canceled: true };
-    return { path: path.resolve(res.stdout) };
-  }
+  if (process.platform === "win32") return pickWindowsFolder();
 
   if (process.platform === "darwin") {
     const res = await runPickerCommand("osascript", [

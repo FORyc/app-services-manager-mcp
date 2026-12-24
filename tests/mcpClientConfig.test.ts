@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -147,7 +148,7 @@ describe("MCP client probe / backup / incremental merge", () => {
   });
   it("解析绝对 stdio 入口路径", () => {
     const cmd = resolveServeCommand();
-    expect(cmd.command).toBe(process.execPath);
+    expect(cmd.command).toBe(realpathSync.native(process.execPath));
     expect(cmd.args).toHaveLength(1);
     expect(path.isAbsolute(cmd.args[0])).toBe(true);
     expect(path.basename(cmd.args[0])).toBe("mcp-stdio.js");
