@@ -30,7 +30,10 @@ export class OperationHistory {
   private readonly records = new Map<string, Operation>();
 
   begin(opId: string, target: Target, action: QueueTaskKind) {
-    if (this.records.size >= 100) this.records.delete(this.records.keys().next().value!);
+    if (this.records.size >= 100) {
+      const oldest = [...this.records.values()].find(item => item.state !== "running");
+      if (oldest) this.records.delete(oldest.opId);
+    }
     const record: Operation = { opId, target, action, state: "queued", outcome: null,
       lines: [], count: 0, firstFatalError: null, failure: null };
     this.records.set(opId, record);
@@ -47,19 +50,32 @@ export class OperationHistory {
     op.count++;
   }
 
+  pendingStart(targetId: string) {
+    return [...this.records.values()].reverse().find(op => op.target.targetId === targetId &&
+      op.state === "running" && (op.action === "start" || op.action === "restart"));
+  }
+
+  finishStart(id: string | undefined, ok: boolean, message: string, cancelled: boolean, exitCode: number | null) {
+    const op = id && this.records.get(id);
+    if (op && (op.action === "start" || op.action === "restart")) {
+      this.finish(op, !ok, { message, exitCode, code: cancelled ? "QUEUE_CANCELLED" : undefined });
+    }
+  }
+
   finish(op: Operation, failed: boolean, error?: unknown) {
+    if (op.state === "finished") return;
     op.state = "finished";
-    if (error && typeof error === "object" && "code" in error && error.code === "QUEUE_CANCELLED") {
+    if (error && typeof error === "object" && (("code" in error && error.code === "QUEUE_CANCELLED") || ("cancelled" in error && error.cancelled))) {
       op.outcome = "cancelled";
       return;
     }
     op.outcome = failed ? "failed" : "completed";
     if (!failed) return;
-    const stage = op.action === "install" ? "install" : ["full_build", "incremental_build", "compile"].includes(op.action) ? "build"
+    const stage = error && typeof error === "object" && "failureStage" in error && error.failureStage === "build" ? "build" : op.action === "install" ? "install" : ["full_build", "incremental_build", "compile"].includes(op.action) ? "build"
       : ["start", "restart"].includes(op.action) ? "start" : "unknown";
     const message = error && typeof error === "object" && "message" in error && typeof error.message === "string"
       ? redactSecrets(error.message).trim() : "";
-    if (op.firstFatalError === null && message) op.firstFatalError = message.replace(/\s+/g, " ").slice(0, 300);
+    if ((op.firstFatalError === null || (stage === "start" && !/^fatal\b/i.test(op.firstFatalError))) && message) op.firstFatalError = message.replace(/\s+/g, " ").slice(0, 300);
     const detail = [op.firstFatalError, message].join(" ");
     const suggestion = /EADDRINUSE|address already in use/i.test(detail) ? "检查端口占用进程"
       : /EACCES|permission denied/i.test(detail) ? "检查当前用户的访问权限" : null;
@@ -71,7 +87,7 @@ export class OperationHistory {
     const recent = [...this.records.values()].reverse().filter(r => r.target.targetId === targetId);
     const op = recent[0];
     return { lastOperation: op ? { opId: op.opId, action: op.action, state: op.state, outcome: op.outcome } : null,
-      lastFailure: recent.find(r => r.state === "finished" && r.outcome !== "cancelled")?.failure ?? null };
+      lastFailure: this.pendingStart(targetId) ? null : recent.find(r => r.state === "finished" && r.outcome !== "cancelled")?.failure ?? null };
   }
 
   page(opId: string, cursor = 0, limit = 80, targetId?: string) {

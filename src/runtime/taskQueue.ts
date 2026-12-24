@@ -1,4 +1,5 @@
 import { targetIdentity } from "./targetIdentity.js";
+import { buildExecution } from "./projectBuilder.js";
 import os from "node:os";
 import path from "node:path";
 import type { QueueTask, QueueTaskSpec, TaskQueueConfig, TaskQueueSnapshot } from "../types.js";
@@ -86,7 +87,7 @@ export function inferOutcome(result: unknown): { failed: boolean; message?: stri
   const r = result as Record<string, unknown>;
   const message = typeof r.message === "string" ? r.message : undefined;
   if (r.ok === false) return { failed: true, message };
-  if (r.ready === false) return { failed: true, message };
+  if (r.ready === false && !r.monitoring && !r.cancelled) return { failed: true, message };
   if (r.stopped === false && r.previousStatus !== undefined) return { failed: true, message };
   return { failed: false, message };
 }
@@ -271,7 +272,10 @@ export class TaskQueue {
     this.runningByService.add(key);
     this.emitChange();
     try {
-      const result = await item.run(controller.signal, setCancellable);
+      const result = await buildExecution.run({
+        kind: task.kind, signal: controller.signal, setCancellable,
+        progress: value => { task.progress = value; this.emitChange(); },
+      }, item.run, controller.signal, setCancellable);
       controller.signal.throwIfAborted();
       const outcome = inferOutcome(result);
       task.status = outcome.failed ? "failed" : "succeeded";
@@ -286,6 +290,7 @@ export class TaskQueue {
       task.durationMs = Date.parse(task.finishedAt) - Date.parse(task.startedAt!);
       item.reject(err);
     } finally {
+      delete task.progress;
       this.running.delete(task.id);
       this.cancellable.delete(task.id);
       this.runningByService.delete(key);

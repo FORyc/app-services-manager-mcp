@@ -176,8 +176,8 @@ describe("GET/POST /api/agent-activity + SSE", () => {
   });
 });
 
-describe("MCP start_service ready:false is recorded as activity error", () => {
-  it("marks agent activity error when readiness times out", async () => {
+describe("MCP 慢启动反馈", () => {
+  it("等待到期时保持后台监测", async () => {
     const stateDir = await makeTempDir("asm-ready-false-");
     const projectDir = await makeTempDir("asm-ready-false-proj-");
     await fs.writeFile(
@@ -217,7 +217,7 @@ describe("MCP start_service ready:false is recorded as activity error", () => {
       if (startAct) break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    expect(startAct?.status).toBe("error");
+    expect(startAct?.status).toBe("ok");
     await mcpClient.close();
     await client.stopService(projectDir, "hang").catch(() => undefined);
   });
